@@ -81,7 +81,11 @@ impl<'a> FragmentWriter<'a> {
         } else {
             self.opcode
         };
-        if last { FIN | opcode } else { opcode }
+        if last {
+            FIN | opcode
+        } else {
+            opcode
+        }
     }
 }
 

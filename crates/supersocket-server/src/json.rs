@@ -77,7 +77,11 @@ impl<S: SessionState, C: JsonCommand<S>> AsyncCommand<CommandPackage, S> for Jso
 #[doc(hidden)]
 pub fn decode<T: DeserializeOwned>(body: &str) -> Result<T, serde_json::Error> {
     let body = body.trim();
-    serde_json::from_str(if body.is_empty() { "null" } else { body })
+    serde_json::from_str(if body.is_empty() {
+        "null"
+    } else {
+        body
+    })
 }
 
 #[cfg(test)]

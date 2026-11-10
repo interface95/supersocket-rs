@@ -197,6 +197,13 @@ internals to the targets in `fuzz/fuzz_targets/`. They compile only under `--cfg
   intra-doc links must resolve.
 - Every feature must compile alone and with none enabled (`cargo hack`). Gate optional code
   with `#[cfg(feature = "...")]`.
+- Formatting: `rustfmt.toml` keeps `if`/`else` and `let ... else` blocks on several lines. rustfmt
+  does not check blank lines, so in new or rewritten code separate paragraphs by hand: after a
+  block's `}` (unless the next line is `}`, `else` or a match arm), between the phases of a function
+  (validate, prepare, run, finish), above a standalone comment that is not first in its block, and
+  between arrange, act and assert in tests. No blank line between a variable and the `if` that
+  checks it, inside a run of similar assignments, or between a comment and its code. Do not
+  reformat existing code only for this.
 - Stay within Rust 1.85 (`deny.toml` ignores a `time` advisory because the fix needs 1.88).
   Async closures (`async |session, package| { .. }`) are used throughout.
 - Integration tests mostly use `#[tokio::test(flavor = "multi_thread", worker_threads = 4)]`;

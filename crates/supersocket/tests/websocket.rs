@@ -352,7 +352,11 @@ impl RawClient {
     /// Sends a frame whose first byte is `first`, masked unless `masked` is false.
     async fn send(&mut self, first: u8, payload: &[u8], masked: bool) {
         let mut frame = vec![first];
-        let mask_bit = if masked { 0x80 } else { 0 };
+        let mask_bit = if masked {
+            0x80
+        } else {
+            0
+        };
         match payload.len() {
             length @ 0..=125 => frame.push(mask_bit | length as u8),
             length => {

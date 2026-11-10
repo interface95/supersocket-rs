@@ -659,7 +659,11 @@ impl Url {
             query if query.starts_with('?') => format!("/{query}"),
             path => path.to_owned(),
         };
-        let default_port = if secure { 443 } else { 80 };
+        let default_port = if secure {
+            443
+        } else {
+            80
+        };
         let parse_port = |port: &str| port.parse::<u16>().map_err(|_| invalid("invalid port"));
         let (host, port) = match authority.strip_prefix('[') {
             Some(rest) => {

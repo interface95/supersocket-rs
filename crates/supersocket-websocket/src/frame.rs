@@ -31,7 +31,11 @@ pub(crate) fn encode_header(
     header: &mut [u8; MAX_HEADER_SIZE],
 ) -> usize {
     header[0] = first;
-    let mask_bit = if mask.is_some() { 0x80 } else { 0 };
+    let mask_bit = if mask.is_some() {
+        0x80
+    } else {
+        0
+    };
     let mut size = match length {
         0..=125 => {
             header[1] = mask_bit | length as u8;

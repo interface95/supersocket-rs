@@ -633,7 +633,11 @@ async fn package_handling_timeout_includes_work_before_the_first_await() {
                     // Simulate synchronous decoding or validation in the first poll. "split"
                     // spends part of its budget here and the rest awaiting I/O; the other two
                     // have already exceeded their deadline by the time they yield.
-                    let synchronous = if package.text == "split" { 30 } else { 80 };
+                    let synchronous = if package.text == "split" {
+                        30
+                    } else {
+                        80
+                    };
                     let started = Instant::now();
                     while started.elapsed() < Duration::from_millis(synchronous) {
                         std::hint::spin_loop();

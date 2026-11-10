@@ -39,7 +39,11 @@ impl AsyncRead for Chunked<'_> {
 /// With `deflate`, per-message compression is offered, so that frames with RSV1 are decompressed
 /// when the handshake negotiates it.
 pub fn pipeline(server: bool, max_size: usize, chunk: usize, deflate: bool, data: &[u8]) {
-    let role = if server { Role::Server } else { Role::Client };
+    let role = if server {
+        Role::Server
+    } else {
+        Role::Client
+    };
     #[cfg(feature = "deflate")]
     let deflate = deflate.then(|| crate::CompressionOptions {
         threshold: 0,

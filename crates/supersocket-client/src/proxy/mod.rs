@@ -241,8 +241,16 @@ fn base64(input: &[u8]) -> String {
         let symbol = |shift: u32| ALPHABET[(group >> shift) as usize & 63] as char;
         output.push(symbol(18));
         output.push(symbol(12));
-        output.push(if chunk.len() > 1 { symbol(6) } else { '=' });
-        output.push(if chunk.len() > 2 { symbol(0) } else { '=' });
+        output.push(if chunk.len() > 1 {
+            symbol(6)
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            symbol(0)
+        } else {
+            '='
+        });
     }
     output
 }

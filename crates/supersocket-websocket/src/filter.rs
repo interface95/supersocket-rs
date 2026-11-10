@@ -580,7 +580,16 @@ mod tests {
             for (code, lengths) in [(126, &[0u64, 125][..]), (127, &[0, 125, 126, 65535][..])] {
                 for &length in lengths {
                     let masked = role == Role::Server;
-                    let mut buf = BytesMut::from(&[0x82, code | if masked { 0x80 } else { 0 }][..]);
+                    let mut buf = BytesMut::from(
+                        &[
+                            0x82,
+                            code | if masked {
+                                0x80
+                            } else {
+                                0
+                            },
+                        ][..],
+                    );
                     if code == 126 {
                         buf.extend_from_slice(&(length as u16).to_be_bytes());
                     } else {

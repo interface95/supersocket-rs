@@ -1,0 +1,3 @@
+# Blocks of `if`/`else` expressions and `let ... else` are never kept on one line.
+single_line_if_else_max_width = 0
+single_line_let_else_max_width = 0

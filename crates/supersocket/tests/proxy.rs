@@ -150,7 +150,16 @@ async fn socks5_proxy(
             client.read_exact(&mut given_password).await?;
             let accepted =
                 given_username == username.as_bytes() && given_password == password.as_bytes();
-            client.write_all(&[1, if accepted { 0 } else { 1 }]).await?;
+            client
+                .write_all(&[
+                    1,
+                    if accepted {
+                        0
+                    } else {
+                        1
+                    },
+                ])
+                .await?;
             if !accepted {
                 return Ok(());
             }

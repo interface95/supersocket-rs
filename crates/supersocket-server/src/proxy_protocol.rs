@@ -81,7 +81,11 @@ pub(crate) async fn read_header<R: AsyncRead + Unpin>(
         let parsed = parse(&buf).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
         if let Some((header, length)) = parsed {
             let _ = buf.split_to(length);
-            let rest = if buf.is_empty() { BytesMut::new() } else { buf };
+            let rest = if buf.is_empty() {
+                BytesMut::new()
+            } else {
+                buf
+            };
             let info = ProxyInfo {
                 version: header.version,
                 command: header.command,
