@@ -99,19 +99,34 @@ const QUEUE_CAPACITY: usize = 64;
 /// Once the server accepts from it, a task of its own receives the datagrams and delivers them
 /// to their sessions, so that the sessions go on while the server waits for a connection slot
 /// for a new one. A new session that finds the server busy loses its first datagram, as a
-/// network would lose it.
+/// network would lose it. After [`stop_accepting`](supersocket_server::Server::stop_accepting),
+/// the socket stays open for existing sessions until the last one ends.
 pub struct UdpListener<K: SessionKey = ByAddress> {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     /// Taken by the receive task when it starts.
     keying: Option<K>,
+    /// Only custom keys can associate more than one address with a session.
+    moving_peers: bool,
     sessions: Arc<Sessions<K::Key>>,
     max_datagram_size: usize,
     queue_capacity: usize,
     send_size: usize,
     /// The sessions the receive task opened, once it runs.
-    opened: Option<mpsc::Receiver<(BoxStream, ConnectionInfo)>>,
-    receiving: Option<tokio::task::AbortHandle>,
+    opened: Option<mpsc::Receiver<Opened<K::Key>>>,
+    receiving: Option<Arc<ReceiveTask>>,
+}
+
+type Opened<Key> = (Box<UdpStream<Key>>, ConnectionInfo);
+
+/// Owned only by the listener and accepted streams. Queued streams must never keep their
+/// own receive task alive when the listener goes away.
+struct ReceiveTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ReceiveTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// How many new sessions may wait for the server to accept them.
@@ -124,9 +139,23 @@ struct Sessions<K> {
 
 struct Entry {
     incoming: mpsc::Sender<Bytes>,
-    /// Where the peer's latest datagram came from, which is where replies go.
-    remote: Arc<Mutex<SocketAddr>>,
+    /// Shared with the stream only when a peer can change its address.
+    remote: Option<Arc<Mutex<SocketAddr>>>,
     generation: u64,
+}
+
+impl Entry {
+    fn try_send(&self, remote: SocketAddr, datagram: &[u8]) -> Result<(), TrySendError<()>> {
+        // Even when the queue is full, replies follow the peer to its latest address.
+        if let Some(reply_to) = &self.remote {
+            *reply_to.lock().unwrap() = remote;
+        }
+
+        // Copy only datagrams that have a slot in the session's queue.
+        let slot = self.incoming.try_reserve()?;
+        slot.send(Bytes::copy_from_slice(datagram));
+        Ok(())
+    }
 }
 
 impl UdpListener {
@@ -144,6 +173,7 @@ impl UdpListener {
             socket: Arc::new(socket),
             local_addr,
             keying: Some(ByAddress),
+            moving_peers: false,
             sessions: Arc::new(Sessions {
                 map: Mutex::new(HashMap::new()),
             }),
@@ -158,11 +188,21 @@ impl UdpListener {
 
 impl<K: SessionKey> UdpListener<K> {
     /// Decides which session a datagram belongs to with `keying` instead of the peer's address.
-    pub fn keyed_by<N: SessionKey>(mut self, keying: N) -> UdpListener<N> {
+    /// Previously accepted streams can finish reading their queued datagrams.
+    pub fn keyed_by<N: SessionKey>(self, keying: N) -> UdpListener<N> {
+        // Unlike stopping acceptance, changing keys reuses the socket for a new receiver.
+        // A live stream must not keep the old receiver competing for its datagrams.
+        if let Some(receiving) = self.receiving {
+            receiving.0.abort();
+            drop(self.opened);
+            self.sessions.map.lock().unwrap().clear();
+        }
+
         UdpListener {
-            socket: self.socket.clone(),
+            socket: self.socket,
             local_addr: self.local_addr,
             keying: Some(keying),
+            moving_peers: true,
             sessions: Arc::new(Sessions {
                 map: Mutex::new(HashMap::new()),
             }),
@@ -170,7 +210,7 @@ impl<K: SessionKey> UdpListener<K> {
             queue_capacity: self.queue_capacity,
             send_size: self.send_size,
             opened: None,
-            receiving: self.receiving.take(),
+            receiving: None,
         }
     }
 
@@ -207,13 +247,14 @@ impl<K: SessionKey> UdpListener<K> {
     }
 
     /// Starts the task that receives the datagrams, the first time the server accepts.
-    fn start_receiving(&mut self) -> &mut mpsc::Receiver<(BoxStream, ConnectionInfo)> {
+    fn start_receiving(&mut self) -> &mut mpsc::Receiver<Opened<K::Key>> {
         if self.opened.is_none() {
             let (opened, receiver) = mpsc::channel(OPENED_CAPACITY);
             let receiving = Receiving {
                 socket: self.socket.clone(),
                 local_addr: self.local_addr,
                 keying: self.keying.take().expect("the receive task starts once"),
+                moving_peers: self.moving_peers,
                 sessions: self.sessions.clone(),
                 buf: vec![0; self.max_datagram_size],
                 queue_capacity: self.queue_capacity,
@@ -221,7 +262,7 @@ impl<K: SessionKey> UdpListener<K> {
                 next_generation: 0,
                 opened,
             };
-            self.receiving = Some(tokio::spawn(receiving.run()).abort_handle());
+            self.receiving = Some(Arc::new(ReceiveTask(tokio::spawn(receiving.run()))));
             self.opened = Some(receiver);
         }
         self.opened.as_mut().expect("just started")
@@ -235,15 +276,12 @@ impl<K: SessionKey> Listener for UdpListener<K> {
 
     async fn accept(&mut self) -> io::Result<Option<(BoxStream, ConnectionInfo)>> {
         // Receiving from a channel is cancel safe; `None` means the receive task ended.
-        Ok(self.start_receiving().recv().await)
-    }
-}
+        let Some((mut stream, connection)) = self.start_receiving().recv().await else {
+            return Ok(None);
+        };
 
-impl<K: SessionKey> Drop for UdpListener<K> {
-    fn drop(&mut self) {
-        if let Some(receiving) = &self.receiving {
-            receiving.abort();
-        }
+        stream.receiving = self.receiving.clone();
+        Ok(Some((stream, connection)))
     }
 }
 
@@ -262,6 +300,7 @@ struct Receiving<K: SessionKey> {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     keying: K,
+    moving_peers: bool,
     sessions: Arc<Sessions<K::Key>>,
     buf: Vec<u8>,
     queue_capacity: usize,
@@ -269,7 +308,7 @@ struct Receiving<K: SessionKey> {
     /// Tells sessions with the same key apart, so that a session that ends removes only its own
     /// entry.
     next_generation: u64,
-    opened: mpsc::Sender<(BoxStream, ConnectionInfo)>,
+    opened: mpsc::Sender<Opened<K::Key>>,
 }
 
 impl<K: SessionKey> Receiving<K> {
@@ -286,35 +325,47 @@ impl<K: SessionKey> Receiving<K> {
             if length == 0 {
                 continue;
             }
-            let datagram = Bytes::copy_from_slice(&self.buf[..length]);
-            let key = self.keying.key(remote, &datagram);
+
+            let datagram = &self.buf[..length];
+            let key = self.keying.key(remote, datagram);
             let mut sessions = self.sessions.map.lock().unwrap();
-            let datagram = match sessions.get(&key) {
-                Some(entry) => {
-                    // The peer may have moved: replies go to where its latest datagram came from.
-                    let mut reply_to = entry.remote.lock().unwrap();
-                    if *reply_to != remote {
-                        *reply_to = remote;
+            if let Some(entry) = sessions.get(&key) {
+                match entry.try_send(remote, datagram) {
+                    Ok(()) => continue,
+                    Err(TrySendError::Full(())) => {
+                        drop(sessions);
+                        tracing::debug!(%remote, "dropping a datagram, the session is busy");
+                        continue;
                     }
-                    drop(reply_to);
-                    match entry.incoming.try_send(datagram) {
-                        Ok(()) => continue,
-                        Err(TrySendError::Full(_)) => {
-                            tracing::debug!(%remote, "dropping a datagram, the session is busy");
-                            continue;
-                        }
-                        // The session ended but is not removed yet; it is replaced.
-                        Err(TrySendError::Closed(datagram)) => datagram,
-                    }
+
+                    // The session ended but is not removed yet; it is replaced.
+                    Err(TrySendError::Closed(())) => {}
                 }
-                None => datagram,
+            }
+
+            // A busy server needs neither a new session nor its datagram queue.
+            let slot = match self.opened.try_reserve() {
+                Ok(slot) => slot,
+                Err(TrySendError::Full(())) => {
+                    drop(sessions);
+                    tracing::debug!(%remote, "dropping a datagram, the server is not accepting");
+                    continue;
+                }
+
+                // A cancelled task may still be inside the key callback. After rekeying it
+                // must exit before reading another ready datagram from the shared socket.
+                Err(TrySendError::Closed(())) if sessions.is_empty() => return,
+
+                // The listener stopped accepting. Unknown peers cannot interrupt live sessions.
+                Err(TrySendError::Closed(())) => continue,
             };
             let (sender, receiver) = mpsc::channel(self.queue_capacity);
+
             // The first datagram of a session always fits: its queue is new.
-            let _ = sender.try_send(datagram);
+            let _ = sender.try_send(Bytes::copy_from_slice(datagram));
             let generation = self.next_generation;
             self.next_generation += 1;
-            let reply_to = Arc::new(Mutex::new(remote));
+            let reply_to = self.moving_peers.then(|| Arc::new(Mutex::new(remote)));
             sessions.insert(
                 key.clone(),
                 Entry {
@@ -328,25 +379,27 @@ impl<K: SessionKey> Receiving<K> {
                 incoming: receiver,
                 current: Bytes::new(),
                 socket: self.socket.clone(),
-                remote: reply_to,
+                receiving: None,
+                remote: reply_to.map_or(ReplyTo::Fixed(remote), ReplyTo::Latest),
+                writable: None,
                 send_size: self.send_size,
                 sessions: self.sessions.clone(),
                 key,
                 generation,
             };
             let connection = ConnectionInfo::new(remote, self.local_addr);
-            match self.opened.try_send((Box::new(stream), connection)) {
-                Ok(()) => {}
-                // The server is not accepting: the session is dropped, which removes it again.
-                Err(TrySendError::Full(_)) => {
-                    tracing::debug!(%remote, "dropping a datagram, the server is not accepting");
-                }
-                // The listener is gone.
-                Err(TrySendError::Closed(_)) => return,
-            }
+            slot.send((Box::new(stream), connection));
         }
     }
 }
+
+/// Address-keyed sessions always reply to the same peer and never need an address lock.
+enum ReplyTo {
+    Fixed(SocketAddr),
+    Latest(Arc<Mutex<SocketAddr>>),
+}
+
+type Writable = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// The virtual connection of one session: reads the datagrams queued for it, writes datagrams to
 /// its peer.
@@ -355,8 +408,11 @@ struct UdpStream<Key: Eq + Hash> {
     /// The rest of the datagram being read.
     current: Bytes,
     socket: Arc<UdpSocket>,
-    /// Where the peer's latest datagram came from; the listener updates it.
-    remote: Arc<Mutex<SocketAddr>>,
+    /// Set on acceptance, so draining can outlive the listener.
+    receiving: Option<Arc<ReceiveTask>>,
+    remote: ReplyTo,
+    /// Only a blocked writer needs its own readiness subscription on the shared socket.
+    writable: Option<Writable>,
     send_size: usize,
     sessions: Arc<Sessions<Key>>,
     key: Key,
@@ -384,7 +440,13 @@ impl<Key: Eq + Hash> AsyncRead for UdpStream<Key> {
         // One read never spans two datagrams, so a filter without framing sees their bounds.
         let length = this.current.len().min(buf.remaining());
         buf.put_slice(&this.current[..length]);
-        this.current.advance(length);
+        if length == this.current.len() {
+            // An idle peer must not pin the allocation of its last datagram.
+            this.current = Bytes::new();
+        } else {
+            this.current.advance(length);
+        }
+
         Poll::Ready(Ok(()))
     }
 }
@@ -396,10 +458,34 @@ impl<Key: Eq + Hash> AsyncWrite for UdpStream<Key> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+
         // A batch larger than a datagram should carry goes out as several datagrams.
         let chunk = &buf[..buf.len().min(this.send_size)];
-        let remote = *this.remote.lock().unwrap();
-        this.socket.poll_send_to(cx, chunk, remote)
+        loop {
+            if let Some(waiting) = &mut this.writable {
+                let result = ready!(waiting.as_mut().poll(cx));
+                this.writable = None;
+                result?;
+            }
+
+            let budget = ready!(tokio::task::coop::poll_proceed(cx));
+            let remote = match &this.remote {
+                ReplyTo::Fixed(remote) => *remote,
+                ReplyTo::Latest(remote) => *remote.lock().unwrap(),
+            };
+            match this.socket.try_send_to(chunk, remote) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // poll_send_to only remembers the most recent writer's waker. Each
+                    // session waits independently and retries with the latest peer address.
+                    let socket = this.socket.clone();
+                    this.writable = Some(Box::pin(async move { socket.writable().await }));
+                }
+                result => {
+                    budget.made_progress();
+                    return Poll::Ready(result);
+                }
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -421,5 +507,206 @@ impl<Key: Eq + Hash> Drop for UdpStream<Key> {
         {
             sessions.remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_full_queue_keeps_its_data_but_tracks_the_latest_sender() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 9001));
+        let second = SocketAddr::from(([127, 0, 0, 1], 9002));
+        let remote = Arc::new(Mutex::new(first));
+        let (incoming, mut receiver) = mpsc::channel(1);
+        let entry = Entry {
+            incoming,
+            remote: Some(remote.clone()),
+            generation: 0,
+        };
+
+        entry.try_send(first, b"first").unwrap();
+        let dropped = entry.try_send(second, b"second");
+
+        assert_eq!(dropped, Err(TrySendError::Full(())));
+        assert_eq!(*remote.lock().unwrap(), second);
+        assert_eq!(&receiver.try_recv().unwrap()[..], b"first");
+
+        drop(receiver);
+        assert_eq!(entry.try_send(first, b"new"), Err(TrySendError::Closed(())));
+    }
+
+    fn stream(listener: &UdpListener, incoming: mpsc::Receiver<Bytes>) -> UdpStream<SocketAddr> {
+        UdpStream {
+            incoming,
+            current: Bytes::new(),
+            socket: listener.socket.clone(),
+            receiving: None,
+            remote: ReplyTo::Fixed(listener.local_addr()),
+            writable: None,
+            send_size: DEFAULT_SEND_SIZE,
+            sessions: listener.sessions.clone(),
+            key: listener.local_addr(),
+            generation: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn changing_keys_retires_the_previous_receiver_even_with_a_live_stream() {
+        struct PausedKey {
+            entered: mpsc::UnboundedSender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl SessionKey for PausedKey {
+            type Key = SocketAddr;
+
+            fn key(&self, peer: SocketAddr, datagram: &[u8]) -> SocketAddr {
+                if datagram == b"pause" {
+                    tokio::task::block_in_place(|| {
+                        self.entered.send(()).unwrap();
+                        self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    });
+                }
+
+                peer
+            }
+        }
+
+        let (entered, mut paused) = mpsc::unbounded_channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .keyed_by(PausedKey {
+                entered,
+                resume: wait,
+            });
+        let address = listener.local_addr();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"old", address).await.unwrap();
+        let (mut old, _) = listener.accept().await.unwrap().unwrap();
+        peer.send_to(b"pause", address).await.unwrap();
+        timeout(Duration::from_secs(2), paused.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut listener = listener.keyed_by(ByAddress);
+        peer.send_to(b"new", address).await.unwrap();
+        let mut buf = [0; 3];
+
+        // Make sure the new packet is ready before the old callback gets to return.
+        timeout(Duration::from_secs(2), listener.socket.peek_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"new");
+        resume.send(()).unwrap();
+
+        assert_eq!(
+            timeout(Duration::from_secs(2), paused.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        let (mut new, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the old receiver consumed the new datagram")
+            .unwrap()
+            .unwrap();
+
+        timeout(Duration::from_secs(2), async {
+            old.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"old");
+            assert_eq!(old.read(&mut buf).await.unwrap(), 0);
+            new.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"new");
+        })
+        .await
+        .expect("timed out draining the old stream or reading the new datagram");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_the_last_accepted_stream_releases_the_socket_despite_queued_peers() {
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let socket = Arc::downgrade(&listener.socket);
+        let address = listener.local_addr();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let queued = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        first.send_to(b"first", address).await.unwrap();
+        let accepted = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        queued.send_to(b"queued", address).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while listener.start_receiving().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(listener);
+        drop(accepted);
+
+        timeout(Duration::from_secs(2), async {
+            while socket.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a queued peer kept the receive task alive");
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_writers_resume_when_the_socket_becomes_writable() {
+        // On one runtime thread both writers can register before the first readiness event.
+        let listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut first = stream(&listener, mpsc::channel(1).1);
+        let mut second = stream(&listener, mpsc::channel(1).1);
+
+        let a = tokio::spawn(async move { first.write_all(b"one").await });
+        let b = tokio::spawn(async move { second.write_all(b"two").await });
+
+        timeout(Duration::from_secs(2), async {
+            a.await.unwrap().unwrap();
+            b.await.unwrap().unwrap();
+        })
+        .await
+        .expect("a blocked UDP writer was not woken");
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_releases_the_last_datagram_after_the_final_read() {
+        let listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (sender, incoming) = mpsc::channel(2);
+        let payload = Bytes::from(vec![42; 8192]);
+        sender.try_send(payload.clone()).unwrap();
+        sender.try_send(Bytes::from_static(b"next")).unwrap();
+        let mut stream = stream(&listener, incoming);
+        let mut buf = [0; 8192];
+
+        assert_eq!(stream.read(&mut buf[..2048]).await.unwrap(), 2048);
+        assert!(!payload.is_unique());
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 6144);
+
+        assert_eq!(&buf[..6144], &payload[2048..]);
+        assert!(
+            payload.is_unique(),
+            "the stream retained a consumed datagram"
+        );
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 4);
+        assert_eq!(&buf[..4], b"next");
     }
 }

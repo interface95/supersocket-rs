@@ -484,10 +484,28 @@ impl WebSocketSender {
     }
 
     async fn send_frame(&self, first: u8, payload: &[u8]) -> io::Result<()> {
-        let mut frame = BytesMut::new();
-        let mask = random_bytes::<4>();
-        encode_frame(first, payload, Some(mask), &mut frame);
-        self.sender.send(&frame).await
+        let mask = random_bytes();
+
+        // Mask large frames outside the queue lock so concurrent senders wait less.
+        // An empty batch takes ownership of the frame, otherwise it appends the bytes.
+        if payload.len() >= 4096 {
+            let mut frame = BytesMut::new();
+            encode_frame(first, payload, mask, &mut frame);
+            return self
+                .sender
+                .send_with(move |pending| {
+                    pending.unsplit(frame);
+                    Ok(())
+                })
+                .await;
+        }
+
+        self.sender
+            .send_with(|buf| {
+                encode_frame(first, payload, mask, buf);
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -501,9 +519,11 @@ impl FrameSink for WebSocketSender {
     }
 
     fn try_send_frame(&self, first: u8, payload: &[u8]) -> io::Result<()> {
-        let mut frame = BytesMut::new();
-        encode_frame(first, payload, Some(random_bytes::<4>()), &mut frame);
-        self.sender.try_send(&frame)
+        let mask = random_bytes();
+        self.sender.try_send_with(|buf| {
+            encode_frame(first, payload, mask, buf);
+            Ok(())
+        })
     }
 
     fn abandon(&self) {
@@ -522,17 +542,15 @@ impl fmt::Debug for WebSocketSender {
     }
 }
 
-/// Encodes a frame with the first byte `first` into `buf`, masked with `mask` when one is given.
-fn encode_frame(first: u8, payload: &[u8], mask: Option<[u8; 4]>, buf: &mut BytesMut) {
+/// Appends a masked client frame to `buf`.
+fn encode_frame(first: u8, payload: &[u8], mask: [u8; 4], buf: &mut BytesMut) {
     let mut header = [0; MAX_HEADER_SIZE];
-    let size = encode_header(first, payload.len(), mask, &mut header);
+    let size = encode_header(first, payload.len(), Some(mask), &mut header);
     buf.reserve(size + payload.len());
     buf.extend_from_slice(&header[..size]);
     let start = buf.len();
     buf.extend_from_slice(payload);
-    if let Some(mask) = mask {
-        apply_mask(&mut buf[start..], mask);
-    }
+    apply_mask(&mut buf[start..], mask);
 }
 
 /// The `Sec-WebSocket-Extensions` value offering compression.
@@ -742,6 +760,21 @@ mod tests {
         ] {
             assert!(Url::parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn appending_a_masked_frame_preserves_already_queued_bytes() {
+        let mut buf = BytesMut::from(&b"queued"[..]);
+        let mask = [1, 2, 3, 4];
+
+        encode_frame(FIN | OP_TEXT, b"hello", mask, &mut buf);
+
+        assert_eq!(&buf[..6], b"queued");
+        assert_eq!(&buf[6..12], &[0x81, 0x85, 1, 2, 3, 4]);
+        assert_eq!(
+            &buf[12..],
+            &[b'h' ^ 1, b'e' ^ 2, b'l' ^ 3, b'l' ^ 4, b'o' ^ 1]
+        );
     }
 
     #[test]

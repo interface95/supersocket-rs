@@ -1,12 +1,10 @@
-use std::{
-    collections::HashMap, fmt::Debug, future::Future, hash::Hash, sync::Arc, time::Duration,
-};
+use std::{collections::HashMap, fmt::Debug, future::Future, hash::Hash, sync::Arc};
 
 use supersocket_proto::{CommandPackage, ProtocolError};
 
 use crate::{
     BoxFuture, HandlerResult,
-    server::{DynPackageHandler, PackageError, ServerBuilder, handle_with_limit},
+    server::{DynPackageHandler, ServerBuilder},
     session::{Session, SessionState},
 };
 
@@ -236,19 +234,54 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
                 }
             };
         };
+
         if self.filters.is_empty() {
             return command.execute(&session, package).await;
         }
+
+        self.run_filtered(&session, package, key, command.as_ref())
+            .await
+    }
+
+    async fn run_filtered(
+        &self,
+        session: &Session<S>,
+        package: P,
+        key: &P::Key,
+        command: &dyn DynCommand<P, S>,
+    ) -> HandlerResult {
         for filter in &self.filters {
-            if !filter.on_executing(&session, &package).await {
+            if !filter.on_executing(session, &package).await {
                 return Ok(());
             }
         }
-        let result = command.execute(&session, package).await;
+
+        let result = command.execute(session, package).await;
         for filter in self.filters.iter().rev() {
-            filter.on_executed(&session, key, &result).await;
+            filter.on_executed(session, key, &result).await;
         }
+
         result
+    }
+}
+
+impl<P: KeyedPackage, S: SessionState> DynPackageHandler<P, S> for Commands<P, S> {
+    fn handle<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult> {
+        let Some((key, command)) = self.commands.get_key_value(package.key()) else {
+            return match &self.unknown {
+                Some(handler) => handler(session.clone(), package),
+                None => {
+                    tracing::debug!(key = ?package.key(), "no command for key");
+                    Box::pin(std::future::ready(Ok(())))
+                }
+            };
+        };
+
+        if self.filters.is_empty() {
+            return command.execute(session, package);
+        }
+
+        Box::pin(self.run_filtered(session, package, key, command.as_ref()))
     }
 }
 
@@ -309,37 +342,17 @@ where
     S: SessionState,
     M: Fn(P) -> Result<Option<K>, ProtocolError> + Send + Sync + 'static,
 {
-    fn handle<'a>(
-        &'a self,
-        session: Session<S>,
-        package: P,
-        limit: Duration,
-    ) -> BoxFuture<'a, Result<(), PackageError>> {
-        Box::pin(handle_with_limit(limit, move || async move {
-            match (self.mapper)(package) {
-                Ok(Some(mapped)) => self.commands.dispatch(session, mapped).await,
-                Ok(None) => Ok(()),
-                Err(error) => Err(error.into()),
-            }
-        }))
+    fn handle<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult> {
+        match (self.mapper)(package) {
+            Ok(Some(mapped)) => self.commands.handle(session, mapped),
+            Ok(None) => Box::pin(std::future::ready(Ok(()))),
+            Err(error) => Box::pin(std::future::ready(Err(error.into()))),
+        }
     }
 }
 
 impl<P: KeyedPackage, S: SessionState> Default for Commands<P, S> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl<P: KeyedPackage, S: SessionState> DynPackageHandler<P, S> for Commands<P, S> {
-    fn handle<'a>(
-        &'a self,
-        session: Session<S>,
-        package: P,
-        limit: Duration,
-    ) -> BoxFuture<'a, Result<(), PackageError>> {
-        Box::pin(handle_with_limit(limit, move || {
-            self.dispatch(session, package)
-        }))
     }
 }

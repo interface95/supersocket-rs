@@ -214,7 +214,7 @@ mod enabled {
                 reset: self.negotiated.reset_decompressor,
                 context: None,
                 history: VecDeque::new(),
-                scratch: vec![0; SCRATCH_SIZE],
+                scratch: Vec::new(),
             }
         }
 
@@ -496,7 +496,7 @@ mod enabled {
         context: Option<Decompress>,
         /// Restores the LZ77 window after validating a message boundary ends the raw stream.
         history: VecDeque<u8>,
-        /// Where the bytes that restore the window are inflated to and discarded.
+        /// Allocated only for shared windows or streams containing a final block.
         scratch: Vec<u8>,
     }
 
@@ -549,7 +549,7 @@ mod enabled {
         decompressor: &mut Decompress,
         history: &VecDeque<u8>,
         output: &[u8],
-        scratch: &mut [u8],
+        scratch: &mut Vec<u8>,
     ) -> Result<(), DecodeError> {
         let output = &output[output.len().saturating_sub(WINDOW_SIZE)..];
         let previous = history.len().min(WINDOW_SIZE - output.len());
@@ -558,6 +558,8 @@ mod enabled {
         if length == 0 {
             return Ok(());
         }
+
+        scratch.resize(SCRATCH_SIZE, 0);
         let mut header = [0; 5];
         header[1..3].copy_from_slice(&length.to_le_bytes());
         header[3..5].copy_from_slice(&(!length).to_le_bytes());
@@ -602,7 +604,7 @@ mod enabled {
         input: &[u8],
         limit: usize,
         history: &VecDeque<u8>,
-        scratch: &mut [u8],
+        scratch: &mut Vec<u8>,
     ) -> Result<Vec<u8>, DecodeError> {
         let capacity = input
             .len()
@@ -1022,6 +1024,20 @@ mod enabled {
                 },
                 response: String::new(),
             }
+        }
+
+        #[test]
+        fn window_scratch_is_only_allocated_when_restoring_a_window() {
+            let mut decoder = negotiated(true).decoder();
+            let hello = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+            let final_block = [0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+
+            assert_eq!(decoder.scratch.capacity(), 0);
+            assert_eq!(decoder.decode(&hello, 1024).unwrap(), b"Hello");
+            assert_eq!(decoder.scratch.capacity(), 0);
+
+            assert_eq!(decoder.decode(&final_block, 1024).unwrap(), b"Hello");
+            assert_eq!(decoder.scratch.len(), SCRATCH_SIZE);
         }
 
         #[test]

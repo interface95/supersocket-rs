@@ -2,15 +2,15 @@
 
 mod common;
 
-use std::{net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use common::{WAIT, next_reason, track_close_reasons};
 use supersocket::{
-    ListenAddr, ServerBuilder,
+    BoxStream, ConnectionInfo, ListenAddr, Listener, ServerBuilder,
     prelude::*,
     udp::{SessionKey, UdpListener},
 };
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 /// Echoes every line together with the address of the session.
 fn echo() -> ServerBuilder<TextPackage> {
@@ -220,4 +220,54 @@ async fn sessions_go_on_while_the_server_waits_for_a_connection_slot() {
     );
     assert_eq!(server.info().session_count(), 1);
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_accepting_keeps_serving_existing_udp_sessions_until_shutdown() {
+    // Fields drop in declaration order. The signal closes only after the listener is gone.
+    struct Observed {
+        listener: UdpListener,
+        _dropped: mpsc::Receiver<()>,
+    }
+
+    impl Listener for Observed {
+        fn local_addr(&self) -> ListenAddr {
+            Listener::local_addr(&self.listener)
+        }
+
+        async fn accept(&mut self) -> io::Result<Option<(BoxStream, ConnectionInfo)>> {
+            self.listener.accept().await
+        }
+    }
+
+    let listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr();
+    let (closed, signal) = mpsc::channel(1);
+    let server = echo()
+        .listener(Observed {
+            listener,
+            _dropped: signal,
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let active = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = active.local_addr().unwrap();
+    assert_eq!(
+        exchange(&active, address, "first\r\n").await,
+        format!("first from {peer}")
+    );
+
+    server.stop_accepting();
+    timeout(WAIT, closed.closed()).await.unwrap();
+    other.send_to(b"ignored\r\n", address).await.unwrap();
+
+    assert_eq!(
+        exchange(&active, address, "last\r\n").await,
+        format!("last from {peer}")
+    );
+    assert_eq!(server.info().session_count(), 1);
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    assert_eq!(server.info().session_count(), 0);
 }

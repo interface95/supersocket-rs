@@ -1,11 +1,4 @@
-use std::{
-    fmt,
-    future::poll_fn,
-    io,
-    mem::MaybeUninit,
-    pin::Pin,
-    task::{Poll, ready},
-};
+use std::{fmt, future::poll_fn, io, mem::MaybeUninit, pin::Pin, task::Poll};
 
 use bytes::{BufMut, BytesMut};
 use supersocket_proto::{BoxFilter, ProtocolError};
@@ -144,10 +137,7 @@ where
         if self.buf.len() >= available {
             return Err(ReadError::TooLarge { limit });
         }
-        // Everything received has been consumed: drop the buffer so an idle connection holds none.
-        if self.buf.is_empty() {
-            self.buf = BytesMut::new();
-        }
+
         // Never buffer more than the limit, so that no package can exceed it.
         let room = available - self.buf.len();
         Ok(read_some(
@@ -276,9 +266,28 @@ async fn read_some<R: AsyncRead + Unpin>(
     poll_fn(|cx| {
         let mut stack = [MaybeUninit::<u8>::uninit(); STACK_READ_SIZE];
         let mut read_buf = ReadBuf::uninit(&mut stack[..size]);
-        ready!(Pin::new(&mut *reader).poll_read(cx, &mut read_buf))?;
-        buf.extend_from_slice(read_buf.filled());
-        Poll::Ready(Ok(read_buf.filled().len()))
+        let data = match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) if !read_buf.filled().is_empty() => read_buf.filled(),
+            idle => {
+                // Release the previous allocation before yielding, including on cancellation.
+                *buf = BytesMut::new();
+                return idle.map_ok(|()| 0);
+            }
+        };
+
+        // After advance/split_to, capacity describes only the tail. Request one byte past it
+        // so a small read cannot pin a large allocation just because it fits in the tail.
+        let tail = buf.capacity();
+        if tail <= STACK_READ_SIZE
+            && buf.try_reclaim(data.len().max(tail + 1))
+            && buf.capacity() <= STACK_READ_SIZE
+        {
+            buf.extend_from_slice(data);
+        } else {
+            *buf = BytesMut::from(data);
+        }
+
+        Poll::Ready(Ok(data.len()))
     })
     .await
 }
@@ -330,6 +339,50 @@ mod tests {
         assert_eq!(reader.fill().await.unwrap(), 7);
         assert!(reader.try_next().unwrap().is_none());
         assert_eq!(reader.fill().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn ready_reads_reuse_small_buffers_but_idle_readers_release_them() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut reader = lines(stream, ReadOptions::default());
+        reader.buf = BytesMut::with_capacity(1024);
+        reader.buf.extend_from_slice(b"one\r\n");
+        assert_eq!(reader.try_next().unwrap().unwrap().text, "one");
+
+        peer.write_all(b"two\r\n").await.unwrap();
+        assert_eq!(reader.fill().await.unwrap(), 5);
+        assert!(reader.buf.capacity() >= 1019);
+        assert_eq!(reader.try_next().unwrap().unwrap().text, "two");
+
+        tokio::select! {
+            biased;
+            result = reader.fill() => panic!("expected pending, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        assert_eq!(reader.buf.capacity(), 0);
+        peer.write_all(b"three\r\n").await.unwrap();
+        assert_eq!(reader.next().await.unwrap().unwrap().text, "three");
+        drop(peer);
+        assert!(reader.next().await.unwrap().is_none());
+        assert_eq!(reader.buf.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_small_ready_read_does_not_pin_an_oversized_buffer() {
+        for consumed in [5, STACK_READ_SIZE * 2 - 5] {
+            let mut reader = lines(&b"two\r\n"[..], ReadOptions::default());
+            reader.buf = BytesMut::with_capacity(STACK_READ_SIZE * 2);
+            reader.buf.resize(consumed - 2, b'x');
+            reader.buf.extend_from_slice(b"\r\n");
+            assert_eq!(reader.try_next().unwrap().unwrap().text.len(), consumed - 2);
+
+            assert_eq!(reader.fill().await.unwrap(), 5);
+
+            let allocation = Vec::from(reader.into_parts().1);
+            assert_eq!(allocation, b"two\r\n");
+            assert!(allocation.capacity() <= STACK_READ_SIZE);
+        }
     }
 
     #[tokio::test]

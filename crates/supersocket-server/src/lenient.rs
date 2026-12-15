@@ -129,7 +129,7 @@ fn to_duration<E: serde::de::Error>(scalar: Scalar) -> Result<Duration, E> {
         Scalar::Float(seconds) if seconds.is_finite() && seconds >= 0.0 => {
             Duration::try_from_secs_f64(seconds).map_err(E::custom)
         }
-        Scalar::Text(text) => humantime::parse_duration(text.trim())
+        Scalar::Text(text) => awhile::parse_duration(text.trim())
             .map_err(|error| E::custom(format!("invalid duration {text:?}: {error}"))),
         other => Err(E::custom(format!(
             "expected a duration such as \"30s\", found {}",
@@ -139,7 +139,7 @@ fn to_duration<E: serde::de::Error>(scalar: Scalar) -> Result<Duration, E> {
 }
 
 fn format_duration(duration: Duration) -> String {
-    humantime::format_duration(duration).to_string()
+    awhile::format_duration(duration).to_string()
 }
 
 pub(crate) mod duration {

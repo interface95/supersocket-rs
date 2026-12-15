@@ -10,8 +10,8 @@ use crate::{
     CloseCode, CloseFrame, Message,
     deflate::{self, Accepted, DecodeError, Decoder, Setup},
     frame::{
-        MAX_CONTROL_PAYLOAD, OP_BINARY, OP_CLOSE, OP_CONTINUATION, OP_PING, OP_PONG, OP_TEXT, RSV1,
-        apply_mask,
+        MAX_CONTROL_PAYLOAD, MAX_HEADER_SIZE, OP_BINARY, OP_CLOSE, OP_CONTINUATION, OP_PING,
+        OP_PONG, OP_TEXT, RSV1, apply_mask,
     },
     handshake::{Head, HeadError, MAX_HEAD_SIZE, head_length, parse_head},
 };
@@ -220,25 +220,62 @@ impl FrameFilter {
         Ok(())
     }
 
-    fn frame(
-        &mut self,
-        fin: bool,
-        opcode: u8,
-        payload: BytesMut,
-        compressed: bool,
-    ) -> Result<Option<Package>, Violation> {
-        let package = match opcode {
-            OP_PING => Package::Ping(payload.freeze()),
-            OP_PONG => Package::Pong,
+    fn frame(&mut self, header: Header, buf: &mut BytesMut) -> Result<Package, Violation> {
+        let length = header.length as usize;
+        let opcode = header.opcode;
+        let compressed = header.rsv == RSV1;
+        if let Some(mask) = header.mask {
+            apply_mask(&mut buf[..length], mask);
+        }
+
+        match opcode {
+            OP_PING => Ok(Package::Ping(buf.split_to(length).freeze())),
+            OP_PONG => {
+                buf.advance(length);
+                Ok(Package::Pong)
+            }
             OP_CLOSE => {
-                let frame = parse_close(&payload)?;
+                let frame = parse_close(&buf[..length]);
+                buf.advance(length);
                 self.done = true;
-                Package::Close(frame)
+                frame.map(Package::Close)
             }
-            OP_TEXT | OP_BINARY if fin => {
-                Package::Message(self.finish(opcode, payload, compressed)?)
+            OP_CONTINUATION => {
+                let partial = self.partial.as_mut().expect("checked by `check`");
+                partial.payload.extend_from_slice(&buf[..length]);
+                buf.advance(length);
+                if !header.fin {
+                    partial.check_text()?;
+                    return Ok(Package::Fragment);
+                }
+
+                // Finishing a text message already validates the entire joined string.
+                let partial = self.partial.take().expect("checked by `check`");
+                self.finish(partial.opcode, partial.payload, partial.compressed)
+                    .map(Package::Message)
             }
-            OP_TEXT | OP_BINARY => {
+            OP_TEXT if header.fin && !compressed && length < buf.len() => {
+                // A pipelined text message needs its own string. Skip sharing the read buffer.
+                let text = std::str::from_utf8(&buf[..length]).map(str::to_owned);
+                buf.advance(length);
+                Ok(Package::Message(Message::Text(
+                    text.map_err(|_| INVALID_TEXT)?,
+                )))
+            }
+            _ => {
+                // Splitting off the entire payload would share its allocation with an empty reader.
+                let payload = if buf.len() == length {
+                    std::mem::take(buf)
+                } else {
+                    buf.split_to(length)
+                };
+
+                if header.fin {
+                    return self
+                        .finish(opcode, payload, compressed)
+                        .map(Package::Message);
+                }
+
                 let mut partial = Partial {
                     opcode,
                     payload,
@@ -247,24 +284,9 @@ impl FrameFilter {
                 };
                 partial.check_text()?;
                 self.partial = Some(partial);
-                return Ok(None);
+                Ok(Package::Fragment)
             }
-            _ => {
-                let partial = self.partial.as_mut().expect("checked by `check`");
-                partial.payload.extend_from_slice(&payload);
-                partial.check_text()?;
-                if !fin {
-                    return Ok(None);
-                }
-                let partial = self.partial.take().expect("checked by `check`");
-                Package::Message(self.finish(
-                    partial.opcode,
-                    partial.payload,
-                    partial.compressed,
-                )?)
-            }
-        };
-        Ok(Some(package))
+        }
     }
 
     /// Turns the complete payload of a message into the message, decompressing it first when it
@@ -309,18 +331,15 @@ impl PipelineFilter for FrameFilter {
         if let Err(violation) = self.check(&header) {
             return Ok(Some(self.fail(violation)));
         }
+
         // `check` bounded the length by the maximum size.
-        let length = header.length as usize;
-        if buf.len() < header.size + length {
+        if buf.len() < header.size + header.length as usize {
             return Ok(None);
         }
+
         buf.advance(header.size);
-        let mut payload = buf.split_to(length);
-        if let Some(mask) = header.mask {
-            apply_mask(&mut payload, mask);
-        }
-        match self.frame(header.fin, header.opcode, payload, header.rsv == RSV1) {
-            Ok(package) => Ok(Some(WebSocketPackage(package.unwrap_or(Package::Fragment)))),
+        match self.frame(header, buf) {
+            Ok(package) => Ok(Some(WebSocketPackage(package))),
             Err(violation) => Ok(Some(self.fail(violation))),
         }
     }
@@ -347,8 +366,14 @@ fn message(opcode: u8, payload: BytesMut) -> Result<Message, Violation> {
     if opcode == OP_BINARY {
         return Ok(Message::Binary(payload.freeze()));
     }
-    // A message joined from fragments owns its buffer, which then becomes the string's.
-    String::from_utf8(Vec::from(payload))
+
+    // Reuse the read allocation, but avoid keeping a large batch for a small final message.
+    let mut text = Vec::from(payload);
+    if text.capacity() / 2 > text.len() + MAX_HEADER_SIZE {
+        text.shrink_to_fit();
+    }
+
+    String::from_utf8(text)
         .map(Message::Text)
         .map_err(|_| INVALID_TEXT)
 }
@@ -437,7 +462,7 @@ impl Header {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{FIN, MAX_HEADER_SIZE, encode_header};
+    use crate::frame::{FIN, encode_header};
 
     const MASK: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
 
@@ -533,6 +558,59 @@ mod tests {
         let package = filter.filter(&mut buf).unwrap().unwrap();
         assert_eq!(text(&package.0), "Hello");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_complete_text_frame_reuses_its_read_buffer() {
+        let mut filter = FrameFilter::new(Role::Server, 1024, None);
+        let frame = client_frame(FIN | OP_TEXT, "héllo".as_bytes());
+        let mut buf = BytesMut::from(frame.as_slice());
+        let allocation = buf.as_ptr();
+
+        let package = filter.filter(&mut buf).unwrap().unwrap();
+
+        assert_eq!(text(&package.0), "héllo");
+        assert_eq!(text(&package.0).as_ptr(), allocation);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn pipelined_messages_preserve_the_next_masked_frame() {
+        let mut filter = FrameFilter::new(Role::Server, 1024, None);
+        let first = client_frame(FIN | OP_TEXT, b"first");
+        let second = client_frame(FIN | OP_BINARY, b"second");
+        let mut buf = BytesMut::from(first.as_slice());
+        buf.extend_from_slice(&second);
+
+        let package = filter.filter(&mut buf).unwrap().unwrap();
+
+        assert_eq!(text(&package.0), "first");
+        assert_eq!(&buf[..], second);
+
+        let next = filter.filter(&mut buf).unwrap().unwrap();
+
+        assert!(matches!(next.0, Package::Message(Message::Binary(data)) if data == "second"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_small_trailing_text_message_does_not_retain_a_large_batch() {
+        let mut filter = FrameFilter::new(Role::Server, 128 * 1024, None);
+        let first = client_frame(FIN | OP_TEXT, &vec![b'a'; 64 * 1024]);
+        let mut buf = BytesMut::from(first.as_slice());
+        buf.extend_from_slice(&client_frame(FIN | OP_TEXT, b"end"));
+
+        let first = filter.filter(&mut buf).unwrap().unwrap();
+        assert_eq!(text(&first.0).len(), 64 * 1024);
+        drop(first);
+
+        let next = filter.filter(&mut buf).unwrap().unwrap();
+        let Package::Message(Message::Text(text)) = next.0 else {
+            panic!("expected trailing text");
+        };
+
+        assert_eq!(text, "end");
+        assert!(text.capacity() < 1024);
     }
 
     #[test]
@@ -650,6 +728,21 @@ mod tests {
         // A character cut off at the end of the message.
         assert_eq!(
             violation(&[client_frame(0x81, &[b'a', 0xC3])]),
+            CloseCode::INVALID_PAYLOAD
+        );
+
+        // Neither a following frame nor a final continuation may hide incomplete UTF-8.
+        let invalid = client_frame(FIN | OP_TEXT, &[0xC3]);
+        let following = client_frame(FIN | OP_TEXT, b"ignored");
+        assert_eq!(
+            violation(&[[invalid, following].concat()]),
+            CloseCode::INVALID_PAYLOAD
+        );
+        assert_eq!(
+            violation(&[
+                client_frame(OP_TEXT, b"start"),
+                client_frame(FIN | OP_CONTINUATION, &[0xC3]),
+            ]),
             CloseCode::INVALID_PAYLOAD
         );
     }

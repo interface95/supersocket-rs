@@ -90,7 +90,6 @@ impl SendQueue {
             }
             drained.await;
         }
-        self.data_available.notify_one();
         Ok(())
     }
 
@@ -107,7 +106,6 @@ impl SendQueue {
         if !self.enqueue(parts)? {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.data_available.notify_one();
         Ok(())
     }
 
@@ -128,7 +126,6 @@ impl SendQueue {
             }
             drained.await;
         }
-        self.data_available.notify_one();
         Ok(())
     }
 
@@ -143,7 +140,6 @@ impl SendQueue {
         if !self.enqueue_with(&mut write)? {
             return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
         }
-        self.data_available.notify_one();
         Ok(())
     }
 
@@ -153,10 +149,14 @@ impl SendQueue {
         if state.closed || state.sealed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        // What is queued and what is being written both count; a peer that stopped reading
-        // leaves a batch in flight for good.
+
+        Ok(!self.is_full(state))
+    }
+
+    fn is_full(&self, state: &State) -> bool {
+        // A peer that stopped reading leaves a batch in flight for good.
         let waiting = state.pending.len() + state.in_flight;
-        Ok(waiting == 0 || waiting < self.limit)
+        waiting != 0 && waiting >= self.limit
     }
 
     /// Runs `write` on the send buffer when there is room, taking it out of `write`; `Ok(false)`
@@ -176,17 +176,24 @@ impl SendQueue {
         }
         let before = state.pending.len();
         let write = write.take().expect("the writer is used once");
-        match catch_unwind(AssertUnwindSafe(|| write(&mut state.pending))) {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(error)) => {
-                state.pending.truncate(before);
-                Err(error)
-            }
-            Err(panic) => {
-                state.pending.truncate(before);
-                drop(state);
-                resume_unwind(panic)
-            }
+        let result = catch_unwind(AssertUnwindSafe(|| write(&mut state.pending)));
+        if !matches!(result, Ok(Ok(()))) {
+            state.pending.truncate(before);
+        }
+
+        let first = before == 0 && !state.pending.is_empty();
+        if state.pending.is_empty() {
+            state.pending = BytesMut::new();
+        }
+
+        drop(state);
+        if first {
+            self.data_available.notify_one();
+        }
+
+        match result {
+            Ok(result) => result.map(|()| true),
+            Err(panic) => resume_unwind(panic),
         }
     }
 
@@ -197,6 +204,11 @@ impl SendQueue {
             return Ok(false);
         }
         let size: usize = parts.iter().map(|part| part.len()).sum();
+        if size == 0 {
+            return Ok(true);
+        }
+
+        let first = state.pending.is_empty();
         if state.pending.capacity() == 0 {
             // The writer took the previous batch, so this starts a new one. Give it room for a
             // batch of small messages at once instead of growing a few bytes at a time; the
@@ -210,6 +222,13 @@ impl SendQueue {
         for part in parts {
             state.pending.extend_from_slice(part);
         }
+
+        // Only the transition from empty to nonempty needs to wake the single writer.
+        if first {
+            drop(state);
+            self.data_available.notify_one();
+        }
+
         Ok(true)
     }
 
@@ -269,23 +288,30 @@ impl SendQueue {
         send_timeout: Option<Duration>,
     ) -> io::Result<()> {
         loop {
-            let chunk = {
+            let (chunk, wake_senders) = {
                 let mut state = self.state.lock().unwrap();
-                // The previous batch is written.
+                let was_full = self.is_full(&state);
                 state.in_flight = 0;
+                let wake_senders = was_full && !self.is_full(&state);
                 if state.pending.is_empty() {
                     if state.closed {
                         break;
                     }
-                    None
+
+                    (None, wake_senders)
                 } else {
                     let chunk = std::mem::take(&mut state.pending);
                     state.in_flight = chunk.len();
-                    Some(chunk)
+                    (Some(chunk), wake_senders)
                 }
             };
-            // Room may have opened up: the previous batch is written.
-            self.drained.notify_waiters();
+
+            // Moving pending bytes into the writer does not free space. Only completing a
+            // batch can take a full queue back below the limit.
+            if wake_senders {
+                self.drained.notify_waiters();
+            }
+
             let Some(chunk) = chunk else {
                 self.data_available.notified().await;
                 continue;
@@ -334,6 +360,87 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_batch_only_needs_one_writer_notification() {
+        let queue = SendQueue::new(1024);
+        queue.send(b"one").await.unwrap();
+        queue.data_available.notified().await;
+
+        queue.try_send(b"two").unwrap();
+        queue
+            .send_with(|buf| {
+                buf.extend_from_slice(b"three");
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .unwrap();
+
+        tokio::select! {
+            biased;
+            () = queue.data_available.notified() => panic!("redundant writer notification"),
+            () = std::future::ready(()) => {}
+        }
+
+        assert_eq!(&queue.state.lock().unwrap().pending[..], b"onetwothree");
+    }
+
+    #[test]
+    fn empty_and_failed_sends_do_not_retain_a_buffer() {
+        let queue = SendQueue::new(1024);
+        queue.try_send(&[]).unwrap();
+        assert_eq!(queue.state.lock().unwrap().pending.capacity(), 0);
+
+        queue.try_send_with(|_| Ok::<_, io::Error>(())).unwrap();
+        assert_eq!(queue.state.lock().unwrap().pending.capacity(), 0);
+
+        let error = queue
+            .try_send_with(|buf| {
+                buf.reserve(65536);
+                buf.extend_from_slice(b"invalid");
+                Err(io::Error::other("encoding failed"))
+            })
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "encoding failed");
+        assert_eq!(queue.state.lock().unwrap().pending.capacity(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_senders_resume_after_each_full_batch() {
+        for limit in [0, 1, 32] {
+            let queue = Arc::new(SendQueue::new(limit));
+            let (stream, mut peer) = tokio::io::duplex(8);
+            let mut senders = Vec::new();
+            for id in 0..64u8 {
+                let queue = queue.clone();
+                senders.push(tokio::spawn(async move {
+                    queue.send_vectored(&[&[id], &[id]]).await.unwrap();
+                }));
+            }
+
+            let writer = tokio::spawn({
+                let queue = queue.clone();
+                async move { queue.run_writer(stream, None).await }
+            });
+            let mut received = [0; 128];
+            tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut received))
+                .await
+                .expect("a sender missed the drain notification")
+                .unwrap();
+            for sender in senders {
+                sender.await.unwrap();
+            }
+
+            queue.close();
+            writer.await.unwrap().unwrap();
+            let mut messages: Vec<_> = received.chunks_exact(2).collect();
+            messages.sort_unstable();
+            for (id, message) in messages.into_iter().enumerate() {
+                assert_eq!(message, [id as u8; 2]);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn writes_everything_then_shuts_down() {

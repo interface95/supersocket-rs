@@ -376,7 +376,9 @@ async fn pending_registration_is_cancelled_on_shutdown_and_rolls_back() {
     check_cancelled_registration(true).await;
 }
 
-struct FailedWriter;
+struct FailedWriter {
+    panic_on_write: bool,
+}
 
 impl AsyncRead for FailedWriter {
     fn poll_read(
@@ -394,6 +396,7 @@ impl AsyncWrite for FailedWriter {
         _cx: &mut Context<'_>,
         _buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        assert!(!self.panic_on_write, "transport panicked");
         Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
     }
 
@@ -408,6 +411,15 @@ impl AsyncWrite for FailedWriter {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_failure_closes_session_even_if_transport_shutdown_stalls() {
+    check_writer_failure(false, CloseReason::SocketError).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_writer_does_not_leave_the_session_waiting_for_input() {
+    check_writer_failure(true, CloseReason::InternalError).await;
+}
+
+async fn check_writer_failure(panic_on_write: bool, expected: CloseReason) {
     let (builder, mut reasons) =
         common::track_close_reasons(echo_with_address().on_connected(async |session| {
             session.send(b"hello").await.unwrap();
@@ -415,13 +427,13 @@ async fn write_failure_closes_session_even_if_transport_shutdown_stalls() {
     let server = builder.build().unwrap();
     server.start().unwrap();
     server
-        .serve_connection(FailedWriter, ConnectionInfo::default())
+        .serve_connection(FailedWriter { panic_on_write }, ConnectionInfo::default())
         .unwrap();
     let reason = tokio::time::timeout(Duration::from_secs(1), reasons.recv())
         .await
         .expect("a failed writer must close the session before transport shutdown")
         .unwrap();
-    assert_eq!(reason, CloseReason::SocketError);
+    assert_eq!(reason, expected);
     assert_eq!(server.info().session_count(), 0);
     server.shutdown().await;
 }

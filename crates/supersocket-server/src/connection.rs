@@ -20,7 +20,7 @@ use tracing::Instrument;
 use crate::{
     options::PackageHandling,
     proxy_protocol,
-    server::{Endpoint, ErrorAction, ServerInner},
+    server::{Endpoint, ErrorAction, ServerInner, handle_with_limit},
     session::{CloseReason, ConnectionInfo, Session, SessionState},
 };
 
@@ -748,9 +748,11 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
         return;
     };
     let limit = server.info.options().package_handling_timeout;
-    let Err(error) = handler.handle(session.clone(), package, limit).await else {
+
+    let Err(error) = handle_with_limit(limit, || handler.handle(session, package)).await else {
         return;
     };
+
     let action = match &server.on_error {
         Some(on_error) => catch_panic(async { on_error(session.clone(), error).await })
             .await

@@ -203,9 +203,15 @@ impl SseEvent {
         if let Some(retry) = self.retry {
             Self::write_retry(retry, buf);
         }
-        for line in self.data.split('\n') {
+
+        Self::write_data(&self.data, buf);
+    }
+
+    fn write_data(data: &str, buf: &mut BytesMut) {
+        for line in data.split('\n') {
             Self::write_field("data", line.strip_suffix('\r').unwrap_or(line), buf);
         }
+
         buf.extend_from_slice(b"\n");
     }
 
@@ -219,13 +225,12 @@ impl SseEvent {
     fn write_field(name: &str, value: &str, buf: &mut BytesMut) {
         buf.extend_from_slice(name.as_bytes());
         buf.extend_from_slice(b": ");
-        for byte in value.bytes() {
-            buf.extend_from_slice(if byte == b'\n' || byte == b'\r' {
-                b" "
-            } else {
-                std::slice::from_ref(&byte)
-            });
+        let start = buf.len();
+        buf.extend_from_slice(value.as_bytes());
+        for index in memchr::memchr2_iter(b'\n', b'\r', value.as_bytes()) {
+            buf[start + index] = b' ';
         }
+
         buf.extend_from_slice(b"\n");
     }
 }
@@ -250,7 +255,12 @@ impl<S: SessionState> SseWriter<S> {
 
     /// Sends an event of the default type carrying `data`.
     pub async fn data(&self, data: &str) -> io::Result<()> {
-        self.send(&SseEvent::new(data)).await
+        self.session
+            .send_with(|buf| {
+                SseEvent::write_data(data, buf);
+                Ok(())
+            })
+            .await
     }
 
     /// Sends a comment line, which clients ignore: a heartbeat.
@@ -294,6 +304,21 @@ impl<S> fmt::Debug for SseWriter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_preserves_utf8_and_replaces_embedded_line_breaks() {
+        let mut buf = BytesMut::from("prefix\n");
+        let event = SseEvent::new("首行\r\n内\r嵌\n\n")
+            .event("\r\n")
+            .id("a\nb\rc");
+
+        event.write_to(&mut buf);
+
+        assert_eq!(
+            &buf[..],
+            "prefix\nevent:   \nid: a b c\ndata: 首行\ndata: 内 嵌\ndata: \ndata: \n\n".as_bytes()
+        );
+    }
 
     #[test]
     fn events_are_written_field_by_field() {

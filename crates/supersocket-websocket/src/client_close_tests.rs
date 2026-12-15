@@ -43,6 +43,46 @@ async fn client_on(stream: impl Stream) -> WebSocketClient {
 }
 
 #[tokio::test]
+async fn masked_frames_keep_their_order_across_the_large_payload_boundary() {
+    use tokio::io::AsyncReadExt;
+
+    let (transport, mut peer) = tokio::io::duplex(128 * 1024);
+    let client = client_on(transport).await;
+    let frames = [
+        (4096, &b"\x82\xfe\x10\x00"[..]),
+        (4095, &b"\x82\xfe\x0f\xff"[..]),
+        (65536, &b"\x82\xff\x00\x00\x00\x00\x00\x01\x00\x00"[..]),
+    ];
+    let total = frames.iter().map(|(len, head)| len + head.len() + 4).sum();
+    let mut wire = vec![0; total];
+
+    // The first large frame starts the batch. The second large frame must append to it.
+    for (len, _) in frames {
+        client.send_binary(&vec![b'x'; len]).await.unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut remaining = wire.as_slice();
+    for (len, head) in frames {
+        let (header, rest) = remaining.split_at(head.len());
+        assert_eq!(header, head);
+        let (mask, rest) = rest.split_at(4);
+        let (payload, rest) = rest.split_at(len);
+        for (index, byte) in payload.iter().enumerate() {
+            assert_eq!(*byte ^ mask[index % 4], b'x');
+        }
+
+        remaining = rest;
+    }
+
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
 async fn cancelling_receive_does_not_cancel_transport_closure() {
     use std::{future::poll_fn, pin::pin};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

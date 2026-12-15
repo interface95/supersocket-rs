@@ -31,7 +31,7 @@ impl Default for HttpOptions {
 pub struct HttpFilter {
     options: HttpOptions,
     state: State,
-    /// How much of the buffer was searched for the end of the head.
+    /// Prefix already searched for the end of the head or the current chunk line.
     searched: usize,
 }
 
@@ -81,8 +81,10 @@ impl HttpFilter {
         if length > self.options.max_head_size {
             return Err(ProtocolError::new("the request head is too large"));
         }
-        let head = buf.split_to(length);
-        let request = parse_head(&head)?;
+
+        let request = parse_head(&buf[..length]);
+        buf.advance(length);
+        let request = request?;
         match body_framing(&request)? {
             Framing::Chunked => {
                 self.state = State::Chunked {
@@ -118,16 +120,20 @@ impl HttpFilter {
         body: &mut BytesMut,
         phase: &mut Chunk,
         buf: &mut BytesMut,
+        searched: &mut usize,
     ) -> Result<bool, ProtocolError> {
         loop {
             match phase {
                 Chunk::Size => {
-                    let Some(line) = take_line(buf)? else {
+                    let Some(size) = take_line(buf, searched, |line| {
+                        let size = line.split([';', ' ']).next().unwrap_or("");
+                        usize::from_str_radix(size, 16)
+                            .map_err(|_| ProtocolError::new("invalid chunk size"))
+                    })?
+                    else {
                         return Ok(false);
                     };
-                    let size = line.split([';', ' ']).next().unwrap_or("");
-                    let size = usize::from_str_radix(size, 16)
-                        .map_err(|_| ProtocolError::new("invalid chunk size"))?;
+
                     *phase = if size == 0 {
                         Chunk::Trailer
                     } else {
@@ -151,11 +157,11 @@ impl HttpFilter {
                     buf.advance(2);
                     *phase = Chunk::Size;
                 }
-                Chunk::Trailer => match take_line(buf)? {
+                Chunk::Trailer => match take_line(buf, searched, |line| Ok(line.is_empty()))? {
                     None => return Ok(false),
                     // Trailer fields are ignored; the empty line ends the body.
-                    Some(line) if line.is_empty() => return Ok(true),
-                    Some(_) => {}
+                    Some(true) => return Ok(true),
+                    Some(false) => {}
                 },
             }
         }
@@ -189,7 +195,7 @@ impl PipelineFilter for HttpFilter {
                     mut body,
                     mut phase,
                 } => {
-                    if Self::chunked(&mut body, &mut phase, buf)? {
+                    if Self::chunked(&mut body, &mut phase, buf, &mut self.searched)? {
                         request.body = body.freeze();
                         return Ok(Some(request));
                     }
@@ -253,24 +259,33 @@ fn body_framing(request: &HttpRequest) -> Result<Framing, ProtocolError> {
 /// The comma-separated values of every header field called `name`.
 fn header_values<'a>(request: &'a HttpRequest, name: &'a str) -> impl Iterator<Item = &'a str> {
     request
-        .headers()
-        .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
-        .flat_map(|(_, value)| value.split(','))
+        .values(name)
+        .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|value| !value.is_empty())
 }
 
-/// Takes one line off the front of `buf`, without its line break; `None` when it is incomplete.
-fn take_line(buf: &mut BytesMut) -> Result<Option<String>, ProtocolError> {
-    let Some(end) = memchr::memchr(b'\n', buf) else {
+/// Decode a complete chunk line in place, resuming at the first new byte after a short read.
+fn take_line<T>(
+    buf: &mut BytesMut,
+    searched: &mut usize,
+    decode: impl FnOnce(&str) -> Result<T, ProtocolError>,
+) -> Result<Option<T>, ProtocolError> {
+    let start = (*searched).min(buf.len());
+    let Some(offset) = memchr::memchr(b'\n', &buf[start..]) else {
+        *searched = buf.len();
         return Ok(None);
     };
-    let line = buf.split_to(end + 1);
-    let line = &line[..end];
+
+    let end = start + offset;
+    *searched = 0;
+    let line = &buf[..end];
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    std::str::from_utf8(line)
-        .map(|line| Some(line.to_owned()))
+    let result = std::str::from_utf8(line)
         .map_err(|_| ProtocolError::new("a chunk line is not UTF-8"))
+        .and_then(decode);
+    buf.advance(end + 1);
+    result.map(Some)
 }
 
 /// Parses a request head found by [`head_length`].
@@ -300,7 +315,8 @@ fn parse_head(head: &[u8]) -> Result<HttpRequest, ProtocolError> {
         "HTTP/1.0" => HttpVersion::Http10,
         _ => return Err(bad("unsupported HTTP version")),
     };
-    let mut headers = Vec::new();
+
+    let mut request = HttpRequest::new(method, target, version, head.len());
     for line in lines.take_while(|line| !line.is_empty()) {
         if line.starts_with([' ', '\t']) {
             return Err(bad("folded header line"));
@@ -311,15 +327,12 @@ fn parse_head(head: &[u8]) -> Result<HttpRequest, ProtocolError> {
         if name.is_empty() || name.contains([' ', '\t']) {
             return Err(bad("invalid header name"));
         }
-        headers.push((name.to_owned(), value.trim_matches([' ', '\t']).to_owned()));
+
+        request.push_header(name, value.trim_matches([' ', '\t']));
     }
-    Ok(HttpRequest {
-        method: method.to_owned(),
-        target: target.to_owned(),
-        version,
-        headers,
-        body: bytes::Bytes::new(),
-    })
+
+    request.release_padding();
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -360,6 +373,41 @@ mod tests {
     }
 
     #[test]
+    fn request_head_keeps_duplicate_headers_and_text_boundaries() {
+        let requests = feed(&[
+            "GET /路径?a=1 HTTP/1.1\r\nX-A: \t值 \r\nx-a:\t\r\nX-B: 3\r\n\r\n".as_bytes(),
+            "GET /路径?a=1 HTTP/1.1\nX-A:值\nx-a:\nX-B:3\n\n".as_bytes(),
+        ]);
+
+        let request = requests[0].clone();
+
+        assert_eq!(request, requests[1]);
+        assert_eq!(request.path(), "/路径");
+        assert_eq!(request.query(), Some("a=1"));
+        assert_eq!(request.header("x-A"), Some("值"));
+        assert_eq!(request.headers().nth(2), Some(("X-B", "3")));
+        assert_eq!(
+            request.headers().collect::<Vec<_>>(),
+            [("X-A", "值"), ("x-a", ""), ("X-B", "3")]
+        );
+        assert!(
+            format!("{request:?}")
+                .contains(r#"headers: [("X-A", "值"), ("x-a", ""), ("X-B", "3")]"#)
+        );
+    }
+
+    #[test]
+    fn padded_headers_have_the_same_semantics_as_unpadded_headers() {
+        let padding = "\t ".repeat(2048);
+        let padded = format!("GET / HTTP/1.1\r\nX: {padding}ok{padding}\r\n\r\n");
+
+        let requests = feed(&[padded.as_bytes(), b"GET / HTTP/1.1\r\nX:ok\r\n\r\n"]);
+
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[0].header("X"), Some("ok"));
+    }
+
+    #[test]
     fn reads_bodies_of_known_length_arriving_in_pieces() {
         let requests = feed(&[
             b"POST /echo HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello",
@@ -378,6 +426,45 @@ mod tests {
         ]);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].body_text(), Some("hello world"));
+    }
+
+    #[test]
+    fn chunk_lines_resume_search_and_leave_pipelined_bytes_intact() {
+        let mut filter = HttpFilter::default();
+        let mut buf = BytesMut::from(&b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..]);
+
+        for part in [
+            &b"1;ext="[..],
+            b"value\r",
+            b"\nx\r\n0\r\nTrailer:",
+            b" value\r",
+        ] {
+            buf.extend_from_slice(part);
+            assert!(filter.filter(&mut buf).unwrap().is_none());
+            assert_eq!(filter.searched, buf.len());
+        }
+
+        buf.extend_from_slice(b"\n\r\nGET /next HTTP/1.1\r\n\r\n");
+        let request = filter.filter(&mut buf).unwrap().unwrap();
+
+        assert_eq!(request.body_text(), Some("x"));
+        assert_eq!(filter.searched, 0);
+        assert_eq!(&buf[..], b"GET /next HTTP/1.1\r\n\r\n");
+    }
+
+    #[test]
+    fn chunk_lines_are_validated_before_ignoring_extensions_and_trailers() {
+        for tail in [&b"1;ext=\xff\r\n"[..], b"0\r\nTrailer: \xff\n"] {
+            let mut filter = HttpFilter::default();
+            let mut buf =
+                BytesMut::from(&b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..]);
+            buf.extend_from_slice(tail);
+
+            let error = filter.filter(&mut buf).unwrap_err();
+
+            assert_eq!(error.message(), "a chunk line is not UTF-8");
+            assert!(buf.is_empty());
+        }
     }
 
     #[test]

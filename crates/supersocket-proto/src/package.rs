@@ -12,7 +12,11 @@ pub struct TextPackage {
 impl TextPackage {
     /// Decodes UTF-8 text.
     pub fn decode(buf: Bytes) -> Result<Self, ProtocolError> {
-        String::from_utf8(buf.into())
+        Self::from_vec(buf.into())
+    }
+
+    pub(crate) fn from_vec(buf: Vec<u8>) -> Result<Self, ProtocolError> {
+        String::from_utf8(buf)
             .map(|text| Self { text })
             .map_err(|_| ProtocolError::new("text is not valid UTF-8"))
     }
@@ -33,13 +37,31 @@ pub struct CommandPackage {
 impl CommandPackage {
     /// Decodes a UTF-8 command line.
     pub fn decode(buf: Bytes) -> Result<Self, ProtocolError> {
+        Self::from_slice(&buf)
+    }
+
+    pub(crate) fn from_slice(buf: &[u8]) -> Result<Self, ProtocolError> {
         let text =
-            std::str::from_utf8(&buf).map_err(|_| ProtocolError::new("text is not valid UTF-8"))?;
+            std::str::from_utf8(buf).map_err(|_| ProtocolError::new("text is not valid UTF-8"))?;
+        Ok(Self::from_line(text))
+    }
+
+    /// Parses a command line that is already valid UTF-8, without a line terminator.
+    /// Only the first ASCII space separates the key and body. All other whitespace is kept.
+    ///
+    /// ```
+    /// use supersocket_proto::CommandPackage;
+    ///
+    /// let command = CommandPackage::from_line("ECHO  你好");
+    /// assert_eq!(command.key, "ECHO");
+    /// assert_eq!(command.body, " 你好");
+    /// ```
+    pub fn from_line(text: &str) -> Self {
         let (key, body) = text.split_once(' ').unwrap_or((text, ""));
-        Ok(Self {
+        Self {
             key: key.to_owned(),
             body: body.to_owned(),
-        })
+        }
     }
 
     /// The arguments: the body split at whitespace.

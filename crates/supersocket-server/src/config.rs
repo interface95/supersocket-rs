@@ -283,6 +283,34 @@ mod tests {
     }
 
     #[test]
+    fn text_duration_overflow_is_rejected_and_compound_units_round_trip() {
+        for field in ["package_handling_timeout", "send_timeout"] {
+            let text = format!(r#"{field} = "18446744073709551615s 1000000000ns""#);
+            assert!(matches!(
+                ServerOptions::from_toml_str(&text),
+                Err(ConfigError::Invalid(_))
+            ));
+        }
+
+        let options = ServerOptions::from_toml_str(
+            r#"
+                package_handling_timeout = "1h 2m 3.5s"
+                send_timeout = "2ms 3us 4ns"
+            "#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&options).unwrap();
+
+        assert_eq!(
+            options.package_handling_timeout,
+            Duration::from_millis(3_723_500)
+        );
+        assert_eq!(options.send_timeout, Some(Duration::from_nanos(2_003_004)));
+        assert_eq!(json["package_handling_timeout"], "1h 2m 3s 500ms");
+        assert_eq!(json["send_timeout"], "2ms 3us 4ns");
+    }
+
+    #[test]
     fn oversized_float_durations_are_errors_instead_of_panics() {
         for field in ["package_handling_timeout", "send_timeout"] {
             let text = format!("{field} = 1e100");

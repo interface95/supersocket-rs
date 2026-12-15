@@ -25,8 +25,8 @@ json = ["dep:serde_json"]
 [dependencies]
 supersocket-connection.workspace = true
 supersocket-proto.workspace = true
+awhile.workspace = true
 bytes.workspace = true
-humantime.workspace = true
 serde.workspace = true
 socket2.workspace = true
 thiserror.workspace = true

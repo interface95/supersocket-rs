@@ -22,36 +22,89 @@ impl fmt::Display for HttpVersion {
 
 /// An HTTP request, as [`HttpFilter`](crate::HttpFilter) produces it: the request line, the
 /// header fields and the whole body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
-    pub(crate) method: String,
-    pub(crate) target: String,
-    pub(crate) version: HttpVersion,
-    pub(crate) headers: Vec<(String, String)>,
+    // Store the parsed text together so short header names and values need no allocations
+    // of their own. Only normalized fields go here, keeping equality independent of padding.
+    text: String,
+    method_end: usize,
+    target_end: usize,
+    version: HttpVersion,
+    headers: Vec<Header>,
     pub(crate) body: Bytes,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Header {
+    start: usize,
+    name_len: usize,
+    end: usize,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method())
+            .field("target", &self.target())
+            .field("version", &self.version)
+            .field("headers", &self.headers().collect::<Vec<_>>())
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
 impl HttpRequest {
+    pub(crate) fn new(method: &str, target: &str, version: HttpVersion, head_len: usize) -> Self {
+        let mut text = String::with_capacity(head_len);
+        text.push_str(method);
+        text.push_str(target);
+        Self {
+            method_end: method.len(),
+            target_end: text.len(),
+            text,
+            version,
+            headers: Vec::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    pub(crate) fn push_header(&mut self, name: &str, value: &str) {
+        let start = self.text.len();
+        self.text.push_str(name);
+        self.text.push_str(value);
+        self.headers.push(Header {
+            start,
+            name_len: name.len(),
+            end: self.text.len(),
+        });
+    }
+
+    pub(crate) fn release_padding(&mut self) {
+        // A head padded with optional whitespace can be much larger than the parsed fields.
+        if !self.headers.is_empty() && self.text.capacity() / 2 > self.text.len() {
+            self.text.shrink_to_fit();
+        }
+    }
+
     /// The method, such as `GET` or `POST`, as the client wrote it.
     pub fn method(&self) -> &str {
-        &self.method
+        &self.text[..self.method_end]
     }
 
     /// The request target as the client wrote it, such as `/items?page=2`.
     pub fn target(&self) -> &str {
-        &self.target
+        &self.text[self.method_end..self.target_end]
     }
 
     /// The path of the target: what comes before the query, such as `/items`.
     pub fn path(&self) -> &str {
-        self.target
-            .split_once('?')
-            .map_or(self.target.as_str(), |(path, _)| path)
+        let target = self.target();
+        target.split_once('?').map_or(target, |(path, _)| path)
     }
 
     /// The query of the target, without the `?`, such as `page=2`.
     pub fn query(&self) -> Option<&str> {
-        self.target.split_once('?').map(|(_, query)| query)
+        self.target().split_once('?').map(|(_, query)| query)
     }
 
     /// The HTTP version.
@@ -60,27 +113,33 @@ impl HttpRequest {
     }
 
     /// The value of the first header field called `name`, compared ignoring case.
+    #[inline]
     pub fn header(&self, name: &str) -> Option<&str> {
+        self.values(name).next()
+    }
+
+    pub(crate) fn values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
         self.headers
             .iter()
-            .find(|(field, _)| field.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+            .filter(move |header| {
+                header.name_len == name.len()
+                    && self.text[header.start..header.start + name.len()].eq_ignore_ascii_case(name)
+            })
+            .map(|header| &self.text[header.start + header.name_len..header.end])
     }
 
     /// Every header field, in the order received.
     pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
         self.headers
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .map(|header| self.text[header.start..header.end].split_at(header.name_len))
     }
 
     /// Whether the comma-separated values of the header fields called `name` include `token`,
     /// ignoring case.
     pub fn has_token(&self, name: &str, token: &str) -> bool {
-        self.headers
-            .iter()
-            .filter(|(field, _)| field.eq_ignore_ascii_case(name))
-            .flat_map(|(_, value)| value.split(','))
+        self.values(name)
+            .flat_map(|value| value.split(','))
             .any(|value| value.trim().eq_ignore_ascii_case(token))
     }
 

@@ -110,7 +110,7 @@ impl ProxyConnector for Socks5Connector {
     }
 
     fn validate_target(&self, target: &Endpoint) -> io::Result<()> {
-        endpoint_request(target).map(drop)
+        host_length(target).map(|_| ())
     }
 
     async fn connect_proxy(
@@ -165,16 +165,25 @@ enum Step {
 fn password_request(Credentials { username, password }: &Credentials) -> io::Result<Vec<u8>> {
     let username_length = u8::try_from(username.len()).map_err(|_| too_long("the username"))?;
     let password_length = u8::try_from(password.len()).map_err(|_| too_long("the password"))?;
-    let mut request = vec![1, username_length];
-    request.extend(username.as_bytes());
+    let mut request = Vec::with_capacity(3 + username.len() + password.len());
+    request.extend([1, username_length]);
+    request.extend_from_slice(username.as_bytes());
     request.push(password_length);
-    request.extend(password.as_bytes());
+    request.extend_from_slice(password.as_bytes());
     Ok(request)
+}
+
+fn host_length(target: &Endpoint) -> io::Result<u8> {
+    u8::try_from(target.host().len()).map_err(|_| too_long("the host name"))
 }
 
 /// The connect request for `target`.
 fn endpoint_request(target: &Endpoint) -> io::Result<Vec<u8>> {
-    let mut request = vec![VERSION, 1, 0];
+    let length = host_length(target)?;
+
+    // Four header bytes, a port, and either a length-prefixed name or up to 16 IP bytes.
+    let mut request = Vec::with_capacity(6 + (1 + usize::from(length)).max(16));
+    request.extend([VERSION, 1, 0]);
     match target.ip() {
         Some(IpAddr::V4(ip)) => {
             request.push(1);
@@ -185,13 +194,11 @@ fn endpoint_request(target: &Endpoint) -> io::Result<Vec<u8>> {
             request.extend(ip.octets());
         }
         None => {
-            let host = target.host().as_bytes();
-            let length = u8::try_from(host.len()).map_err(|_| too_long("the host name"))?;
-            request.push(3);
-            request.push(length);
-            request.extend(host);
+            request.extend([3, length]);
+            request.extend_from_slice(target.host().as_bytes());
         }
     }
+
     request.extend(target.port().to_be_bytes());
     Ok(request)
 }
@@ -321,6 +328,28 @@ mod tests {
 
     use super::*;
     use crate::proxy::in_memory;
+
+    #[test]
+    fn host_length_is_checked_in_bytes_before_dialing_and_encoding() {
+        let connector = Socks5Connector::new("127.0.0.1:1").unwrap();
+        let host = Endpoint::new("客".repeat(85), 8080);
+        let overlong = Endpoint::new(format!("{}a", host.host()), 8080);
+
+        connector.validate_target(&host).unwrap();
+        let request = endpoint_request(&host).unwrap();
+
+        assert_eq!(&request[..5], &[5, 1, 0, 3, 255]);
+        assert_eq!(&request[5..260], host.host().as_bytes());
+        assert_eq!(&request[260..], &8080u16.to_be_bytes());
+        assert_eq!(
+            connector.validate_target(&overlong).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            endpoint_request(&overlong).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     async fn read_all(filter: Socks5AuthFilter, bytes: &[u8]) -> Vec<Socks5Pack> {
         let mut reader = PackageReader::new(bytes, Box::new(filter), ReadOptions::default());

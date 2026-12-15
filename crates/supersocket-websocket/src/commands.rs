@@ -3,7 +3,6 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use bytes::Bytes;
 use supersocket_proto::{CommandPackage, ProtocolError};
 use supersocket_server::{
     AsyncCommand, CommandFilter, Commands, HandlerResult, KeyedPackage, Session,
@@ -147,7 +146,7 @@ impl<P: KeyedPackage, S: Send + Sync + 'static> WebSocketCommands<P, S> {
 /// the rest the body. Binary messages are skipped.
 pub(crate) fn text_command(message: Message) -> Result<Option<CommandPackage>, ProtocolError> {
     match message {
-        Message::Text(text) => CommandPackage::decode(Bytes::from(text)).map(Some),
+        Message::Text(text) => Ok(Some(CommandPackage::from_line(&text))),
         Message::Binary(_) => Ok(None),
     }
 }
@@ -200,5 +199,26 @@ impl<S: Send + Sync + 'static> SubprotocolBuilder<S> {
         configure(&mut commands);
         self.handler = Some(commands.into_handler(mapper));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_commands_preserve_unicode_and_split_only_on_the_first_space() {
+        for (text, key, body) in [
+            ("", "", ""),
+            ("你好  世界\t🌍", "你好", " 世界\t🌍"),
+            ("\tPING\u{a0}pong", "\tPING\u{a0}pong", ""),
+            (" leading", "", "leading"),
+        ] {
+            let command = text_command(Message::from(text)).unwrap().unwrap();
+
+            assert_eq!((command.key.as_str(), command.body.as_str()), (key, body));
+        }
+
+        assert!(text_command(Message::from(&b"PING"[..])).unwrap().is_none());
     }
 }

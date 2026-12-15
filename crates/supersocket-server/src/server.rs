@@ -144,16 +144,11 @@ pub trait PackageHandler<P, S = ()>: Send + Sync + 'static {
 }
 
 type FilterFactory<P> = Arc<dyn Fn() -> BoxFilter<P> + Send + Sync>;
-/// Handles one package within a time limit. The returned future runs the application's code
-/// together with the timeout and panic catching, so they share the one allocation each package
-/// needs, and it borrows the handler instead of cloning shared state for every package.
+
+/// The dispatcher can return a command's future directly. The caller owns the time limit and
+/// panic boundary, including synchronous work done while constructing the future.
 pub(crate) trait DynPackageHandler<P, S>: Send + Sync {
-    fn handle<'a>(
-        &'a self,
-        session: Session<S>,
-        package: P,
-        limit: Duration,
-    ) -> BoxFuture<'a, Result<(), PackageError>>;
+    fn handle<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult>;
 
     /// The [`PackageHandler::closing`] hook, if the handler has one.
     fn closing<'a>(
@@ -208,15 +203,8 @@ where
     S: SessionState,
     H: PackageHandler<P, S>,
 {
-    fn handle<'a>(
-        &'a self,
-        session: Session<S>,
-        package: P,
-        limit: Duration,
-    ) -> BoxFuture<'a, Result<(), PackageError>> {
-        Box::pin(handle_with_limit(limit, move || async move {
-            self.0.handle(&session, package).await
-        }))
+    fn handle<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult> {
+        Box::pin(self.0.handle(session, package))
     }
 
     fn closing<'a>(
@@ -224,7 +212,10 @@ where
         session: &'a Session<S>,
         reason: CloseReason,
     ) -> Option<BoxFuture<'a, ()>> {
-        Some(Box::pin(self.0.closing(session, reason)))
+        // Construct the user's future inside the caller's panic boundary as well.
+        Some(Box::pin(
+            async move { self.0.closing(session, reason).await },
+        ))
     }
 }
 
@@ -237,15 +228,11 @@ where
     F: Fn(Session<S>, P) -> Fut + Send + Sync,
     Fut: Future<Output = HandlerResult> + Send + 'static,
 {
-    fn handle<'a>(
-        &'a self,
-        session: Session<S>,
-        package: P,
-        limit: Duration,
-    ) -> BoxFuture<'a, Result<(), PackageError>> {
-        Box::pin(handle_with_limit(limit, move || (self.0)(session, package)))
+    fn handle<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult> {
+        Box::pin((self.0)(session.clone(), package))
     }
 }
+
 type ConnectedHandler<S> = Arc<dyn Fn(Session<S>) -> BoxFuture<'static, ()> + Send + Sync>;
 type ClosedHandler<S> =
     Arc<dyn Fn(Session<S>, CloseReason) -> BoxFuture<'static, ()> + Send + Sync>;

@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::BytesMut;
-use supersocket_connection::{BoxStream, Rewind, SendQueue};
+use supersocket_connection::{BoxStream, Rewind, SendQueue, catch_panic};
 use supersocket_proto::PackageEncoder;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -671,22 +671,33 @@ impl<S> Session<S> {
         mut writer: Box<dyn AsyncWrite + Send + Unpin>,
     ) -> Option<Box<dyn AsyncWrite + Send + Unpin>> {
         let send_timeout = self.inner.server.options().send_timeout;
-        if let Err(error) = self
-            .inner
-            .send_queue
-            .run_writer(&mut writer, send_timeout)
-            .await
-        {
-            let reason = if error.kind() == io::ErrorKind::TimedOut {
-                CloseReason::Timeout
-            } else {
-                CloseReason::SocketError
-            };
-            tracing::debug!(session = self.id(), %error, "send failed");
-            self.close(reason);
-            return None;
-        }
-        Some(writer)
+
+        // Pin here so the panic boundary only stores a reference to the writer future.
+        let written = {
+            let writing =
+                std::pin::pin!(self.inner.send_queue.run_writer(&mut writer, send_timeout));
+            catch_panic(writing).await
+        };
+        let reason = match written {
+            Ok(Ok(())) => return Some(writer),
+            Ok(Err(error)) => {
+                tracing::debug!(session = self.id(), %error, "send failed");
+                if error.kind() == io::ErrorKind::TimedOut {
+                    CloseReason::Timeout
+                } else {
+                    CloseReason::SocketError
+                }
+            }
+            Err(panic) => {
+                // A custom transport can unwind before the queue has woken blocked senders.
+                self.close_send_queue();
+                tracing::error!(session = self.id(), %panic, "session writer panicked");
+                CloseReason::InternalError
+            }
+        };
+
+        self.close(reason);
+        None
     }
 }
 

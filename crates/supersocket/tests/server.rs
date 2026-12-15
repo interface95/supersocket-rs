@@ -199,7 +199,7 @@ async fn command_filters_run_around_commands() {
     ));
     let mut client = Client::connect(address).await;
 
-    client.send(b"SECRET\r\n").await;
+    client.send(b"UNKNOWN\r\nSECRET\r\n").await;
     assert_eq!(client.line().await, "denied");
     client.send(b"LOGIN\r\nSECRET\r\n").await;
     assert_eq!(client.line().await, "ok");
@@ -217,6 +217,29 @@ async fn command_filters_run_around_commands() {
         ]
     );
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_dispatch_filters_known_commands_and_ignores_unknown_ones() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut commands = supersocket::Commands::new();
+    commands.add(Add).filter(Audit(events.clone()));
+    let commands = Arc::new(commands);
+    let (server, address) = start(
+        Server::builder(CommandLineFilter::default)
+            .on_package(move |session, package| {
+                let commands = commands.clone();
+                async move { commands.dispatch(session, package).await }
+            })
+            .on_error(async |_, _| ErrorAction::Close),
+    );
+    let mut client = Client::connect(address).await;
+
+    client.send(b"UNKNOWN\r\nADD 2 3\r\n").await;
+    assert_eq!(client.line().await, "5");
+    server.shutdown().await;
+
+    assert_eq!(*events.lock().unwrap(), ["before ADD", "after ADD ok=true"]);
 }
 
 #[derive(Debug, PartialEq)]
@@ -1057,6 +1080,48 @@ async fn packages_before_the_handshake_are_handled_in_order() {
     lines.sort();
     assert_eq!(lines, ["one after", "two after"]);
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synchronous_handler_panics_do_not_skip_error_or_close_callbacks() {
+    struct PanicsBeforeReturning;
+
+    impl PackageHandler<TextPackage> for PanicsBeforeReturning {
+        fn handle(
+            &self,
+            _session: &Session,
+            package: TextPackage,
+        ) -> impl Future<Output = HandlerResult> + Send {
+            assert_ne!(package.text, "panic");
+            std::future::ready(Ok(()))
+        }
+
+        fn closing(
+            &self,
+            _session: &Session,
+            reason: CloseReason,
+        ) -> impl Future<Output = ()> + Send {
+            assert_ne!(reason, CloseReason::ApplicationError);
+            std::future::ready(())
+        }
+    }
+
+    let (builder, mut reasons) = track_close_reasons(
+        Server::builder(LineFilter::default)
+            .package_handler(PanicsBeforeReturning)
+            .on_error(async |_, error| {
+                assert!(matches!(error, PackageError::Panicked(_)));
+                ErrorAction::Close
+            }),
+    );
+    let (server, address) = start(builder);
+    let mut client = Client::connect(address).await;
+
+    client.send(b"panic\r\n").await;
+    client.expect_closed().await;
+    server.shutdown().await;
+
+    assert_eq!(reasons.try_recv().unwrap(), CloseReason::ApplicationError);
 }
 
 struct Farewell;

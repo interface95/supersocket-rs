@@ -30,19 +30,16 @@ impl HttpConnector {
 
     /// The `CONNECT` request for `target`.
     fn request(&self, target: &Endpoint) -> io::Result<String> {
-        // The target goes into the request line, where spaces or line breaks would change it.
+        self.validate_target(target)?;
         let authority = target.to_string();
-        if authority.bytes().any(|byte| byte <= b' ' || byte == 0x7F) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid target {authority:?}"),
-            ));
-        }
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(Credentials { username, password }) = &self.credentials {
             let token = base64(format!("{username}:{password}").as_bytes());
-            request.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+            request.push_str("Proxy-Authorization: Basic ");
+            request.push_str(&token);
+            request.push_str("\r\n");
         }
+
         request.push_str("\r\n");
         Ok(request)
     }
@@ -54,7 +51,19 @@ impl ProxyConnector for HttpConnector {
     }
 
     fn validate_target(&self, target: &Endpoint) -> io::Result<()> {
-        self.request(target).map(drop)
+        // Only the host can introduce a space or line break into the request line.
+        if target
+            .host()
+            .bytes()
+            .any(|byte| byte <= b' ' || byte == 0x7F)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid target {:?}", target.to_string()),
+            ));
+        }
+
+        Ok(())
     }
 
     async fn connect_proxy(
@@ -63,21 +72,26 @@ impl ProxyConnector for HttpConnector {
         connection: Connection,
     ) -> io::Result<Connection> {
         let request = self.request(target)?;
+
         // The reply is a status line and headers, ended by an empty line.
         let mut connection =
             ProxyConnection::new(connection, TerminatorFilter::new(&b"\n"[..], decode_line));
         connection.send(request.as_bytes()).await?;
-        handle_response(&connection.receive().await?)?;
+        handle_response(&String::from_utf8_lossy(&connection.receive().await?))?;
         while !connection.receive().await?.is_empty() {}
+
         Ok(connection.detach())
     }
 }
 
 /// Decodes a line of the reply. Lines should end with `\r\n`, but like most HTTP clients this
 /// accepts a bare `\n` too.
-fn decode_line(line: Bytes) -> Result<String, ProtocolError> {
-    let line = line.strip_suffix(b"\r").unwrap_or(&line);
-    Ok(String::from_utf8_lossy(line).into_owned())
+fn decode_line(mut line: Bytes) -> Result<Bytes, ProtocolError> {
+    if line.ends_with(b"\r") {
+        line.truncate(line.len() - 1);
+    }
+
+    Ok(line)
 }
 
 /// Checks the status line of the reply: the proxy connected if the status is 2xx.
@@ -106,6 +120,25 @@ mod tests {
 
     use super::*;
     use crate::proxy::in_memory;
+
+    #[tokio::test]
+    async fn ignores_opaque_headers_and_preserves_tunnel_bytes() {
+        let connector = HttpConnector::new("127.0.0.1:1").unwrap();
+        let target = Endpoint::new("::1", 443);
+        let (connection, mut proxy) =
+            in_memory(b"HTTP/1.1 200 OK\r\nVia: \xff\nX: test\r\n\n\x00\xfe").await;
+
+        let connection = connector.connect_proxy(&target, connection).await.unwrap();
+        let (mut stream, _, _) = connection.into_parts();
+        let mut rest = [0; 2];
+        stream.read_exact(&mut rest).await.unwrap();
+
+        assert_eq!(rest, [0, 0xfe]);
+        let expected = b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n";
+        let mut request = [0; 128];
+        let length = proxy.read(&mut request).await.unwrap();
+        assert_eq!(&request[..length], expected);
+    }
 
     #[tokio::test]
     async fn targets_cannot_change_the_request() {

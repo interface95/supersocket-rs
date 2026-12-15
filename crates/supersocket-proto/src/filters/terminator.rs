@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use bytes::{Buf, Bytes, BytesMut};
 use memchr::memmem::Finder;
 
@@ -56,11 +58,33 @@ impl<P: Send + 'static> PipelineFilter for TerminatorFilter<P> {
 }
 
 /// Text lines ending with `\r\n`, decoded as [`TextPackage`].
-pub struct LineFilter(TerminatorFilter<TextPackage>);
+#[derive(Default)]
+pub struct LineFilter {
+    searched: usize,
+}
 
-impl Default for LineFilter {
-    fn default() -> Self {
-        Self(TerminatorFilter::new(&b"\r\n"[..], TextPackage::decode))
+impl LineFilter {
+    // Both line packages own their strings, so decode from the borrowed buffer without
+    // splitting out a reference-counted Bytes for every line.
+    fn decode<P>(
+        &mut self,
+        buf: &mut BytesMut,
+        decode: impl FnOnce(&[u8]) -> Result<P, ProtocolError>,
+    ) -> Result<Option<P>, ProtocolError> {
+        static CRLF: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\r\n"));
+
+        // Include a possible trailing CR from the previous read.
+        let start = self.searched.saturating_sub(1).min(buf.len());
+        let Some(offset) = CRLF.find(&buf[start..]) else {
+            self.searched = buf.len();
+            return Ok(None);
+        };
+
+        let end = start + offset;
+        let package = decode(&buf[..end]);
+        buf.advance(end + 2);
+        self.searched = 0;
+        package.map(Some)
     }
 }
 
@@ -68,28 +92,23 @@ impl PipelineFilter for LineFilter {
     type Package = TextPackage;
 
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<TextPackage>, ProtocolError> {
-        self.0.filter(buf)
+        self.decode(buf, |bytes| TextPackage::from_vec(bytes.to_owned()))
     }
 
     fn reset(&mut self) {
-        self.0.reset();
+        self.searched = 0;
     }
 }
 
 /// Command lines ending with `\r\n`, decoded as [`CommandPackage`].
-pub struct CommandLineFilter(TerminatorFilter<CommandPackage>);
-
-impl Default for CommandLineFilter {
-    fn default() -> Self {
-        Self(TerminatorFilter::new(&b"\r\n"[..], CommandPackage::decode))
-    }
-}
+#[derive(Default)]
+pub struct CommandLineFilter(LineFilter);
 
 impl PipelineFilter for CommandLineFilter {
     type Package = CommandPackage;
 
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<CommandPackage>, ProtocolError> {
-        self.0.filter(buf)
+        self.0.decode(buf, CommandPackage::from_slice)
     }
 
     fn reset(&mut self) {
@@ -131,6 +150,43 @@ mod tests {
             &[b"hel", b"lo\r", b"\nwor", b"ld\r", b"\n"],
         );
         assert_eq!(texts(packages), ["hello", "world"]);
+    }
+
+    #[test]
+    fn line_filters_only_split_at_crlf_across_all_read_boundaries() {
+        let input = "ECHO  你好\n\r!\r\r\n\r\nQUIT\r\n".as_bytes();
+        for split in 0..=input.len() {
+            let chunks = [&input[..split], &input[split..]];
+
+            let lines = feed(&mut LineFilter::default(), &chunks);
+            let commands = feed(&mut CommandLineFilter::default(), &chunks);
+
+            assert_eq!(texts(lines), ["ECHO  你好\n\r!\r", "", "QUIT"]);
+            assert_eq!(commands.len(), 3);
+            assert_eq!(commands[0].key, "ECHO");
+            assert_eq!(commands[0].body, " 你好\n\r!\r");
+            assert_eq!(commands[1].key, "");
+            assert_eq!(commands[2].key, "QUIT");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_consumes_only_the_bad_line() {
+        let input = &b"ECHO \xff\r\nPING\r\n"[..];
+        let mut lines = BytesMut::from(input);
+        let mut commands = BytesMut::from(input);
+
+        let line = LineFilter::default().filter(&mut lines).unwrap_err();
+        let command = CommandLineFilter::default()
+            .filter(&mut commands)
+            .unwrap_err();
+
+        assert_eq!(line.message(), "text is not valid UTF-8");
+        assert_eq!(command, line);
+        assert!(std::error::Error::source(&line).is_none());
+        assert!(std::error::Error::source(&command).is_none());
+        assert_eq!(&lines[..], b"PING\r\n");
+        assert_eq!(commands, lines);
     }
 
     #[test]

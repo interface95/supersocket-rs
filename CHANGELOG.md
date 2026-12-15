@@ -44,6 +44,15 @@ The first release.
   `last_sent_time` tell the two apart.
 - `ServerBuilder::commands_with` dispatches packages of any type to commands through a mapper,
   and with feature `json`, `JsonCommand` wrapped in `Json` runs commands whose body is JSON.
+- `CommandPackage::from_line` accepts text that is already valid UTF-8. The built-in line filters
+  decode directly from the input slice. Commands without global filters return their own future
+  to the server, which still enforces the handling deadline and catches panics.
+- Consecutive ready reads reuse small buffers. Idle readers release them. The send queue wakes
+  the writer once per batch and wakes blocked senders when capacity becomes available.
+- A panic while constructing the closing callback no longer skips session cleanup. A panicking
+  transport writer closes the session and wakes blocked senders.
+- Configuration uses `awhile` for duration strings and rejects overflowing values. JSON support
+  requires `serde_json` 1.0.157 or later.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
@@ -51,6 +60,8 @@ The first release.
   address; one socket, a virtual connection per session. A receive task of its own keeps the
   sessions going while the server waits for a connection slot, replies follow a peer that moved,
   and replies larger than `max_send_size` go out as several datagrams.
+- Busy sessions drop datagrams before copying. Each blocked writer waits independently on the
+  shared socket. Existing sessions keep receiving after `Server::stop_accepting`.
 
 ### HTTP (`supersocket-http`, feature `http`)
 
@@ -58,6 +69,8 @@ The first release.
   rejects requests with ambiguous body framing (RFC 9112); `HttpResponse` with
   `HttpSessionExt::respond`, which also tells HTTP/1.0 clients when a connection is kept; and
   Server-Sent Events through `SseWriter`, with a heartbeat while nothing else is sent.
+- HTTP request fields share one text buffer. Chunk lines resume scanning at the first unread
+  byte, and SSE output copies whole fields before replacing embedded line breaks.
 
 ### Client (`supersocket-client`)
 
@@ -76,6 +89,7 @@ The first release.
   `ConnectorBase` and `BuildConnectors`; `ClientBuilder` connects the same way, and a
   `ProxyConnector` can return one from `create_default_connector` to reach a proxy through TLS.
 - `ClientSender::send_with`, `try_send_with` and `send_fmt`.
+- Proxy connectors validate the destination before dialing without building the request twice.
 
 ### WebSocket (`supersocket-websocket`)
 
@@ -88,3 +102,6 @@ The first release.
   (`subprotocol`), like SuperSocket's `UseCommand` and `UseWebSocketMessageHandler(protocol, ..)`;
   with feature `json`, `JsonWebSocketCommand` for messages whose body is JSON.
 - Sending a message in fragments with `send_fragmented`, on the server and the client.
+- WebSocket clients mask small frames directly in the send queue. Payloads of 4 KiB or more
+  are masked before taking the queue lock. The receiver reuses complete payloads and allocates
+  the compression window scratch buffer only when needed.
