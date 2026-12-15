@@ -253,6 +253,7 @@ Server::builder(LineFilter::default)
 ```
 
 默认每个会话的包按顺序一个一个处理。并发模式下，一个会话最多同时有 `max_in_flight` 个包在运行时的工作线程上处理。
+会话开始关闭时，`on_error` 可能被跳过，等待错误回包入队的回调也可能被取消。必须执行的清理工作请放在 `Drop` 中。
 
 `idle_session_timeout` 关掉在这段时间里既没收到也没发出任何数据的会话，所以只往外推数据的会话（比如 Server-Sent Events 流）
 不会被当成空闲。`session.last_received_time()` 和 `last_sent_time()` 分别给出两者的时间。
@@ -538,9 +539,9 @@ Server::builder(LineFilter::default)
 server.serve_connection(stream, ConnectionInfo::default())?; // 管道没有 IP 地址
 ```
 
-反过来，会话也可以把连接交还出来，对应 SuperSocket 的 `DetachAsync`：`session.detach()` 在排队数据发完后以
-`CloseReason::Detached` 关闭会话，返回的 future 给出原始连接和提前读到的字节，交给另一个协议或服务端接管；
-排队数据没能写出去时给出 `None`。交接发生在处理函数返回之后，请在另一个任务中等待。
+会话可以用 `session.detach()` 交还连接，对应 SuperSocket 的 `DetachAsync`。调用成功后，新的发送和仍在等待队列空位的
+发送都会返回 `BrokenPipe`。写任务先发完已经接收的数据，会话以 `CloseReason::Detached` 关闭。
+交接发生在处理函数返回之后，请在另一个任务中等待返回的 future。它会给出原始连接和提前读到的字节，交接失败时返回 `None`。
 如果必须从当前包结束处切换协议，请使用串行处理或将 `max_in_flight` 设为 1。更高的并发上限允许
 框架提前分派后续包，交接时只能保留尚未消费的字节。
 
@@ -583,7 +584,8 @@ Server::builder(LineFilter::default)
 
 开启 `http` feature 后，`HttpFilter` 把连接切成一个个 `HttpRequest`（含正文），支持 keep-alive 和分块正文，对应 SuperSocket 的
 `SuperSocket.Http`。`respond` 用 `HttpResponse` 应答，双方都允许时保持连接；`start_sse` 打开一条 Server-Sent Events 流，
-可以带心跳，心跳只在没有其他数据发出时才发。正文定界有歧义的请求（比如同时带 `Transfer-Encoding` 和 `Content-Length`）
+可以带心跳，心跳只在没有其他数据发出时才发。编码 `204 No Content` 响应时，即使应用显式设置了正文、
+`Content-Length` 或 `Transfer-Encoding`，编码器也会省略它们。正文定界有歧义的请求（比如同时带 `Transfer-Encoding` 和 `Content-Length`）
 按 RFC 9112 的要求拒绝。这是给在自己协议之外还要提供健康检查、推送流之类接口的服务用的小型 HTTP，不是 Web 框架。
 
 ```rust

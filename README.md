@@ -277,6 +277,8 @@ Server::builder(LineFilter::default)
 
 By default the packages of a session are handled one at a time, in order. In concurrent mode up
 to `max_in_flight` packages of a session run at the same time on the runtime's worker threads.
+Once the session starts closing, `on_error` may be skipped or cancelled while waiting for a reply
+to enter the send queue. Use a drop guard for cleanup that must always run.
 
 `idle_session_timeout` closes sessions that neither received nor sent anything for that long, so
 a session that only pushes data, such as a Server-Sent Events stream, stays open.
@@ -600,11 +602,11 @@ have no listeners at all.
 server.serve_connection(stream, ConnectionInfo::default())?; // no IP addresses on a pipe
 ```
 
-The other way round, a session can hand its connection back, like SuperSocket's `DetachAsync`:
-`session.detach()` closes the session with `CloseReason::Detached` once what it queued is sent,
-and the returned future yields the raw connection with the bytes read ahead, for another
-protocol or server to take over, or `None` when the queued data could not be written. Await it
-from another task because the handover happens once the handler has returned.
+A session can hand its connection back with `session.detach()`, like SuperSocket's `DetachAsync`.
+Once the call succeeds, new sends and sends still waiting for queue space fail with `BrokenPipe`.
+The writer drains data already accepted and the session closes with `CloseReason::Detached`.
+Await the returned future from another task after the handler returns. It yields the raw
+connection and any bytes read ahead, or `None` if the handover fails.
 To switch protocols at the end of the current package, use serial handling or set
 `max_in_flight` to 1. A higher limit allows later packages to be dispatched early.
 Only unconsumed bytes are handed over.
@@ -656,6 +658,8 @@ With the `http` feature, `HttpFilter` cuts a connection into `HttpRequest`s, bod
 with keep-alive and chunked bodies, like SuperSocket's `SuperSocket.Http`. `respond` answers
 with an `HttpResponse` and keeps the connection alive when both sides allow it, and `start_sse`
 opens a Server-Sent Events stream with an optional heartbeat, sent only while nothing else is.
+For `204 No Content`, the encoder omits the body, `Content-Length` and `Transfer-Encoding`,
+even if the application supplied them.
 Requests whose body framing is ambiguous, such as `Transfer-Encoding` together with
 `Content-Length`, are rejected, as RFC 9112 requires. This is a small HTTP for services that
 speak it next to their own protocol, such as a health endpoint or a push stream, not a web

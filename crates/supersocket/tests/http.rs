@@ -20,6 +20,11 @@ fn service() -> ServerBuilder<HttpRequest> {
                     .respond(&request, HttpResponse::ok().text("home"))
                     .await?;
             }
+            ("GET", "/empty") => {
+                session
+                    .respond(&request, HttpResponse::new(204).body("ignored"))
+                    .await?;
+            }
             ("POST", "/echo") => {
                 let response = HttpResponse::ok()
                     .content_type(request.content_type().unwrap_or("text/plain"))
@@ -119,6 +124,23 @@ async fn requests_are_answered_on_a_kept_alive_connection() {
     assert!(headers.contains(&"Connection: close".to_owned()));
     assert_eq!(body, "bye");
     client.expect_closed().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_content_ends_at_the_blank_line_before_the_next_response() {
+    let (server, address) = start(service());
+    let mut client = Client::connect(address).await;
+
+    client
+        .send(b"GET /empty HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n")
+        .await;
+
+    assert_eq!(client.line().await, "HTTP/1.1 204 No Content");
+    assert_eq!(client.line().await, "");
+    let (status, _, body) = read_response(&mut client).await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(body, "home");
     server.shutdown().await;
 }
 

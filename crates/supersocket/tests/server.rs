@@ -1787,8 +1787,33 @@ async fn sessions_can_hand_their_connection_over() {
         // The goodbye is queued before the hand-over and arrives first.
         session.send("switching to raw mode\r\n").await?;
         let detaching = session.detach()?;
-        // Detaching again, or sending, is refused.
+        // No clone may queue another byte, even before this handler returns.
+        let other = session.clone();
+        let message = Message {
+            opcode: 1,
+            sequence: 1,
+            body: "late".into(),
+        };
         assert!(session.detach().is_err());
+        for late in [
+            session.send(b"late").await,
+            other.try_send(b"late"),
+            session.send_vectored(&[b"la", b"te"]).await,
+            other.try_send_vectored(&[b"la", b"te"]),
+            session
+                .send_with(|_| panic!("encoder ran after detach"))
+                .await,
+            other.try_send_with(|_| panic!("encoder ran after detach")),
+            session
+                .send_package(&MessageEncoder, &message)
+                .await
+                .map_err(|error| *error.downcast::<std::io::Error>().unwrap()),
+            send_fmt!(session, "late").await,
+            other.send_last(b"late"),
+        ] {
+            assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        }
+
         tokio::spawn(async move {
             let connection = detaching.await.expect("the connection was handed over");
             let mut stream = connection.into_stream();
@@ -1818,6 +1843,101 @@ async fn sessions_can_hand_their_connection_over() {
     .expect("the detached session stayed in the container");
     client.expect_closed().await;
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detach_wakes_blocked_senders_and_preserves_the_writer_during_shutdown() {
+    let (outcome, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+    let (builder, mut reasons) = track_close_reasons(Server::builder(LineFilter::default));
+    let server = builder
+        .configure(|options| options.send_buffer_limit = 1)
+        .on_package(move |session, _| {
+            let outcome = outcome.clone();
+            async move {
+                session.send(b"before").await?;
+
+                // Poll both sends against a full queue before detaching. The handler cannot
+                // return until they wake, and the peer will not read until they do.
+                let (late, encoded, pending) = tokio::join!(
+                    biased;
+                    session.send(b"late"),
+                    session.send_with::<std::io::Error>(|_| panic!("encoder ran after detach")),
+                    async { session.detach() },
+                );
+                outcome.send((late, encoded, pending?)).unwrap();
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (mut peer, connection) = tokio::io::duplex(4);
+    server
+        .serve_connection(connection, ConnectionInfo::default())
+        .unwrap();
+
+    peer.write_all(b"RAW\r\n").await.unwrap();
+    let (late, encoded, pending) = timeout(WAIT, outcomes.recv()).await.unwrap().unwrap();
+    for send in [late, encoded] {
+        assert_eq!(send.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    // Start shutdown while the writer still has part of "before" to flush.
+    let mut received = Vec::new();
+    timeout(WAIT, async {
+        let (_, _, read) = tokio::join!(
+            biased;
+            server.shutdown(),
+            async {
+                let mut raw = pending.await.unwrap().into_stream();
+                raw.write_all(b"raw").await.unwrap();
+                raw.shutdown().await.unwrap();
+            },
+            peer.read_to_end(&mut received),
+        );
+        read.unwrap();
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(received, b"beforeraw");
+    assert_eq!(next_reason(&mut reasons).await, CloseReason::Detached);
+}
+
+#[test]
+fn detach_can_be_requested_inside_the_last_encoder() {
+    // A reentrant mutex deadlock would also stall Tokio's timer. Bound the whole runtime
+    // from another thread so this regression always reports a failure.
+    let (done, outcome) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (server, address) = start(Server::builder(LineFilter::default).on_package(
+                move |session, _| {
+                    let sent = session.try_send_with(|buf| {
+                        sender.send(session.detach()?).unwrap();
+                        buf.extend_from_slice(b"before");
+                        Ok::<_, BoxError>(())
+                    });
+                    std::future::ready(sent)
+                },
+            ));
+            let mut client = Client::connect(address).await;
+
+            client.send(b"RAW\r\n").await;
+            let mut raw = receiver.recv().await.unwrap().await.unwrap().into_stream();
+            raw.write_all(b"raw").await.unwrap();
+            server.shutdown().await;
+            done.send(client.bytes(9).await).unwrap();
+        });
+    });
+
+    assert_eq!(outcome.recv_timeout(WAIT).unwrap(), b"beforeraw");
+    worker.join().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1881,7 +2001,8 @@ impl tokio::io::AsyncWrite for BrokenWriter {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// The handler must request detachment before the writer gets to fail.
+#[tokio::test]
 async fn a_connection_whose_goodbye_fails_is_not_handed_over() {
     let (outcome, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
     let server = Server::builder(LineFilter::default)

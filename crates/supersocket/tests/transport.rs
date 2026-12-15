@@ -17,11 +17,11 @@ use std::{
 use common::{Client, WAIT, start};
 use supersocket::{
     BoxStream, ConnectionInfo, ListenAddr, ListenOptions, Listener, PackageHandling, ServerBuilder,
-    ServerStatus, StreamLayer, prelude::*,
+    ServerStatus, SessionStatus, StreamLayer, prelude::*,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 
@@ -421,6 +421,52 @@ async fn pending_registration_is_cancelled_on_shutdown_and_rolls_back() {
     check_cancelled_registration(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registration_rollback_can_await_a_failed_detach() {
+    struct AwaitHandover(mpsc::UnboundedSender<(Session, Option<supersocket::Detached>)>);
+
+    impl Middleware for AwaitHandover {
+        async fn unregister_session(&self, session: &Session) {
+            let retained = session.clone();
+            let pending = session
+                .extensions()
+                .remove::<supersocket::Detaching>()
+                .unwrap();
+            self.0.send((retained, pending.await)).unwrap();
+        }
+    }
+
+    struct DetachAndReject;
+
+    impl Middleware for DetachAndReject {
+        async fn register_session(&self, session: &Session) -> bool {
+            session.extensions().insert(session.detach().unwrap());
+            false
+        }
+    }
+
+    let (sender, mut rollback) = mpsc::unbounded_channel();
+    let server = echo_with_address()
+        .middleware(AwaitHandover(sender))
+        .middleware(DetachAndReject)
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    server
+        .serve_connection(common::Stall, ConnectionInfo::default())
+        .unwrap();
+    let (retained, handed_over) = timeout(Duration::from_secs(1), rollback.recv())
+        .await
+        .expect("registration failure must resolve the handover before rollback")
+        .unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap();
+
+    assert!(handed_over.is_none());
+    assert_eq!(retained.status(), SessionStatus::Closed);
+    assert_eq!(server.info().session_count(), 0);
+}
+
 #[tokio::test]
 async fn shutdown_before_the_connection_task_runs_skips_both_events() {
     let (entered, mut connected) = mpsc::unbounded_channel();
@@ -646,6 +692,130 @@ impl Middleware for ReportUnregistration {
     async fn unregister_session(&self, _session: &Session) {
         self.0.send(()).unwrap();
     }
+}
+
+async fn check_blocked_error_reply(
+    handling: PackageHandling,
+    handshake: bool,
+    reason: CloseReason,
+) {
+    let (entered, mut errors) = mpsc::unbounded_channel();
+    let (sender, mut unregistered) = mpsc::unbounded_channel();
+    let mut builder = Server::builder(LineFilter::default)
+        .middleware(ReportUnregistration(sender))
+        .configure(|options| {
+            options.package_handling = handling;
+            options.send_buffer_limit = 1;
+            options.close_timeout = Duration::from_millis(20);
+        })
+        .on_package(async |session, _| {
+            session.send(b"AB").await?;
+            Err("forced failure".into())
+        })
+        .on_error(move |session, _| {
+            let entered = entered.clone();
+            async move {
+                let (sent, reply) = oneshot::channel();
+                entered.send((session.clone(), reply)).unwrap();
+                sent.send(session.send(b"C").await).unwrap();
+                ErrorAction::Close
+            }
+        });
+    if handshake {
+        builder = builder.require_handshake();
+    }
+
+    let (builder, mut reasons) = common::track_close_reasons(builder);
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+
+    // The peer never reads, so the first two bytes cannot drain through a one-byte pipe.
+    let (mut peer, connection) = tokio::io::duplex(1);
+    server
+        .serve_connection(connection, ConnectionInfo::default())
+        .unwrap();
+    peer.write_all(b"fail\r\n").await.unwrap();
+    let (session, mut reply) = timeout(WAIT, errors.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        session.try_send(b"full").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    if reason == CloseReason::LocalClosed {
+        session.close(reason);
+        let closed = timeout(Duration::from_secs(1), reasons.recv())
+            .await
+            .expect("local close must cancel the error callback");
+        assert_eq!(closed, Some(reason));
+    }
+
+    timeout(Duration::from_secs(1), server.shutdown())
+        .await
+        .expect("shutdown must cancel the error callback");
+
+    assert!(matches!(
+        reply.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(unregistered.try_recv(), Ok(()));
+    assert!(unregistered.try_recv().is_err());
+    if !handshake && reason == CloseReason::ServerShutdown {
+        assert_eq!(reasons.try_recv(), Ok(reason));
+    }
+
+    assert!(reasons.try_recv().is_err());
+    assert_eq!(session.status(), SessionStatus::Closed);
+    assert_eq!(server.info().session_count(), 0);
+    assert_eq!(server.status(), ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_a_blocked_error_reply() {
+    check_blocked_error_reply(PackageHandling::Serial, false, CloseReason::ServerShutdown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_close_cancels_a_blocked_error_reply_in_a_concurrent_handler() {
+    check_blocked_error_reply(
+        PackageHandling::Concurrent { max_in_flight: 1 },
+        false,
+        CloseReason::LocalClosed,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_a_blocked_error_reply_during_a_handshake() {
+    check_blocked_error_reply(PackageHandling::Serial, true, CloseReason::ServerShutdown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_error_callback_is_isolated_and_skipped_once_closing() {
+    let (entered, mut calls) = mpsc::unbounded_channel();
+    let (builder, mut reasons) = common::track_close_reasons(
+        Server::builder(LineFilter::default)
+            .on_package(async |session, package| {
+                if package.text == "close" {
+                    session.close(CloseReason::LocalClosed);
+                }
+
+                Err("forced failure".into())
+            })
+            .on_error(move |session, _| -> std::future::Ready<ErrorAction> {
+                entered.send(session.is_closed()).unwrap();
+                panic!("error callback panicked before returning its future");
+            }),
+    );
+    let (server, address) = start(builder);
+    let mut client = Client::connect(address).await;
+
+    client.send(b"fail\r\nclose\r\n").await;
+    let reason = common::next_reason(&mut reasons).await;
+    server.shutdown().await;
+
+    assert_eq!(reason, CloseReason::LocalClosed);
+    assert_eq!(calls.try_recv(), Ok(false));
+    assert!(calls.try_recv().is_err());
 }
 
 async fn check_poisoned_reader(handshake: bool) {

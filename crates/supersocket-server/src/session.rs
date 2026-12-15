@@ -578,10 +578,12 @@ impl<S> Session<S> {
     /// `IConnection.DetachAsync`: to hand it to another server or protocol that the session
     /// negotiated, such as [`Server::serve_connection`](crate::Server::serve_connection) of a
     /// WebSocket server after an HTTP exchange. The session closes with
-    /// [`CloseReason::Detached`], without a goodbye from the package handler; what it had queued
-    /// is sent first, within the close timeout. The returned future completes with the
-    /// connection once the session's tasks have let go of it, or with `None` when the queued data
-    /// could not be sent: writing failed, or took longer than the close timeout.
+    /// [`CloseReason::Detached`], without a goodbye from the package handler. New sends and sends
+    /// still waiting for room immediately fail with
+    /// [`ErrorKind::BrokenPipe`](io::ErrorKind::BrokenPipe). An encoder already running may
+    /// finish. Queued data is sent first, within the close timeout. The returned future
+    /// completes with the connection once the session's tasks have let go of it, or with
+    /// `None` if middleware registration failed, writing failed or the close timeout elapsed.
     ///
     /// Call it from a package handler and return; await the future from another task. The
     /// connection is handed over only once the handler has returned, so awaiting the future
@@ -609,17 +611,24 @@ impl<S> Session<S> {
     /// # }
     /// ```
     pub fn detach(&self) -> io::Result<Detaching> {
-        let mut slot = self.inner.detaching.lock().unwrap();
-        if self.is_closed() || slot.is_some() {
+        let inner = &self.inner;
+        let mut slot = inner.detaching.lock().unwrap();
+
+        // Claim the close reason before sealing the queue. A racing close may have won
+        // before cancelling the token, in which case its goodbye must still be allowed.
+        if self.is_closed() || inner.close_reason.set(CloseReason::Detached).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "the session is closing or already detaching",
             ));
         }
+
         let (sender, receiver) = oneshot::channel();
         *slot = Some(sender);
         drop(slot);
-        self.close(CloseReason::Detached);
+
+        inner.send_queue.seal();
+        inner.close_token.cancel();
         Ok(Detaching(receiver))
     }
 

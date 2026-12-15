@@ -4,7 +4,10 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
     time::Duration,
 };
@@ -40,6 +43,8 @@ use tokio::{
 /// ```
 pub struct SendQueue {
     state: Mutex<State>,
+    /// A session can request a handover inside an encoder that already holds `state`.
+    sealed: AtomicBool,
     data_available: Notify,
     drained: Notify,
     limit: usize,
@@ -51,8 +56,6 @@ struct State {
     /// Bytes the writer took and is still writing.
     in_flight: usize,
     closed: bool,
-    /// The last data has been queued: nothing more is accepted, but the queue is still written.
-    sealed: bool,
     /// The transport is handed over once the queue is written: the writer leaves it open.
     detaching: bool,
 }
@@ -68,6 +71,7 @@ impl SendQueue {
     pub fn new(limit: usize) -> Self {
         Self {
             state: Mutex::default(),
+            sealed: AtomicBool::new(false),
             data_available: Notify::new(),
             drained: Notify::new(),
             limit,
@@ -146,7 +150,7 @@ impl SendQueue {
     /// Whether more data may be queued: an error once the queue is closed, `false` while the
     /// limit is reached.
     fn has_room(&self, state: &State) -> io::Result<bool> {
-        if state.closed || state.sealed {
+        if state.closed || self.sealed.load(Ordering::Acquire) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
 
@@ -240,16 +244,23 @@ impl SendQueue {
     pub fn send_last(&self, data: &[u8]) -> io::Result<()> {
         {
             let mut state = self.state.lock().unwrap();
-            if state.closed || state.sealed {
+            if state.closed || self.sealed.swap(true, Ordering::AcqRel) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             state.pending.extend_from_slice(data);
-            state.sealed = true;
         }
         self.data_available.notify_one();
         // Senders waiting for room fail now instead of waiting.
         self.drained.notify_waiters();
         Ok(())
+    }
+
+    /// Rejects new sends and wakes senders waiting for room. An encoder already admitted
+    /// may finish, even when it calls this method itself. The writer keeps running until
+    /// [`close`](Self::close) or [`detach`](Self::detach).
+    pub fn seal(&self) {
+        self.sealed.store(true, Ordering::Release);
+        self.drained.notify_waiters();
     }
 
     /// Stops accepting data. The writer sends what is already queued and finishes.
@@ -604,6 +615,41 @@ mod tests {
         assert!(!task.is_finished());
         queue.close();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn sealing_wakes_all_senders_waiting_for_room() {
+        use std::{
+            sync::atomic::AtomicUsize,
+            task::{Context, Wake, Waker},
+        };
+
+        struct Wakes(AtomicUsize);
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let queue = SendQueue::new(1);
+        queue.try_send(b"full").unwrap();
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let first = std::pin::pin!(queue.send(b"one"));
+        let second = std::pin::pin!(queue.send(b"two"));
+        assert!(first.poll(&mut cx).is_pending());
+        assert!(second.poll(&mut cx).is_pending());
+
+        queue.seal();
+
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert!(!queue.is_closed());
+        assert_eq!(
+            queue.send_last(b"late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     /// Fails every write and records whether it was shut down.

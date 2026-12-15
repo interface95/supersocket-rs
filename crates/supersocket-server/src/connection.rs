@@ -1,7 +1,8 @@
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     pin::pin,
     sync::{Arc, atomic::Ordering},
+    task::Poll,
 };
 
 use bytes::BytesMut;
@@ -589,6 +590,9 @@ async fn register<P, S: SessionState>(
         };
         if let Err(reason) = result {
             session.close(reason);
+
+            // Rollback itself may await a handover requested during registration.
+            session.hand_over(None);
             for registered in server.middlewares[..index].iter().rev() {
                 if let Err(panic) =
                     catch_panic(async { registered.unregister_session(session).await }).await
@@ -808,19 +812,30 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
         return;
     };
 
-    let action = match &server.on_error {
-        Some(on_error) => catch_panic(async { on_error(session.clone(), error).await })
-            .await
-            .unwrap_or_else(|panic| {
-                tracing::error!(%panic, "error handler panicked");
-                ErrorAction::Continue
-            }),
-        None => {
-            tracing::warn!(%error, "package handling failed");
-            ErrorAction::Continue
-        }
+    let Some(on_error) = &server.on_error else {
+        tracing::warn!(%error, "package handling failed");
+        return;
     };
-    if action == ErrorAction::Close {
-        session.close(CloseReason::ApplicationError);
+
+    // Closing takes priority on every poll, but only a pending callback needs a waiter.
+    let mut callback = pin!(catch_panic(async {
+        on_error(session.clone(), error).await
+    }));
+    let mut closed = pin!(session.closed());
+    let action = poll_fn(|cx| {
+        if session.is_closed() {
+            return Poll::Ready(Ok(ErrorAction::Continue));
+        }
+
+        match callback.as_mut().poll(cx) {
+            Poll::Ready(action) => Poll::Ready(action),
+            Poll::Pending => closed.as_mut().poll(cx).map(|()| Ok(ErrorAction::Continue)),
+        }
+    })
+    .await;
+    match action {
+        Ok(ErrorAction::Close) => session.close(CloseReason::ApplicationError),
+        Ok(ErrorAction::Continue) => {}
+        Err(panic) => tracing::error!(%panic, "error handler panicked"),
     }
 }

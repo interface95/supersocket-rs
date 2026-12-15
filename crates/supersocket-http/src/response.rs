@@ -96,22 +96,34 @@ impl HttpResponse {
         self
     }
 
-    /// Writes the response in its wire form.
+    /// Writes the response in its wire form. A `204 No Content` response omits the body
+    /// and any `Content-Length` or `Transfer-Encoding` fields, even if explicitly supplied.
     pub fn write_to(&self, buf: &mut BytesMut) {
         let _ = write!(buf, "HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
+        let no_content = self.status == 204;
         let mut has_length = false;
         for (name, value) in &self.headers {
-            has_length |= name.eq_ignore_ascii_case("Content-Length");
+            let is_length = name.eq_ignore_ascii_case("Content-Length");
+            if no_content && (is_length || name.eq_ignore_ascii_case("Transfer-Encoding")) {
+                continue;
+            }
+
+            has_length |= is_length;
             let _ = write!(buf, "{name}: {value}\r\n");
         }
-        if !self.unbounded && !has_length {
+
+        if !no_content && !self.unbounded && !has_length {
             let _ = write!(buf, "Content-Length: {}\r\n", self.body.len());
         }
+
         if !self.keep_alive {
             buf.extend_from_slice(b"Connection: close\r\n");
         }
+
         buf.extend_from_slice(b"\r\n");
-        buf.extend_from_slice(&self.body);
+        if !no_content {
+            buf.extend_from_slice(&self.body);
+        }
     }
 }
 
@@ -186,11 +198,8 @@ mod tests {
         );
 
         let mut buf = BytesMut::new();
-        HttpResponse::new(204).write_to(&mut buf);
-        assert_eq!(
-            &buf[..],
-            &b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..]
-        );
+        HttpResponse::ok().write_to(&mut buf);
+        assert_eq!(&buf[..], b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
 
         let mut buf = BytesMut::new();
         HttpResponse::ok()
@@ -200,6 +209,34 @@ mod tests {
         assert_eq!(
             &buf[..],
             &b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"[..]
+        );
+    }
+
+    #[test]
+    fn no_content_omits_the_automatic_length() {
+        let mut buf = BytesMut::new();
+
+        HttpResponse::new(204).write_to(&mut buf);
+
+        assert_eq!(&buf[..], b"HTTP/1.1 204 No Content\r\n\r\n");
+    }
+
+    #[test]
+    fn no_content_ignores_explicit_framing_and_body() {
+        let mut buf = BytesMut::new();
+        let response = HttpResponse::new(204)
+            .header("Content-Length", "0")
+            .header("ETag", "\"v1\"")
+            .header("cOnTeNt-LeNgTh", "7")
+            .header("TRANSFER-encoding", "chunked")
+            .body("ignored")
+            .keep_alive(false);
+
+        HttpEncoder.encode(&response, &mut buf).unwrap();
+
+        assert_eq!(
+            &buf[..],
+            b"HTTP/1.1 204 No Content\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
         );
     }
 }

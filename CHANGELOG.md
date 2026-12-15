@@ -58,6 +58,8 @@ The first release.
   deadlines outside the clock's range.
 - Concurrent sessions wait for capacity before decoding the next package, preserving unread
   bytes on detach. Transport read panics follow the normal session cleanup path.
+- Session closure cancels a blocked error callback. A successful detach immediately rejects
+  new and waiting sends while the writer drains previously accepted data.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
@@ -79,6 +81,7 @@ The first release.
 - HTTP request fields share one text buffer. Chunk lines resume scanning at the first unread
   byte, and SSE output copies whole fields before replacing embedded line breaks.
 - Empty body framing fields are rejected, including an empty transfer encoding alongside a length.
+- A 204 response omits the body and any Content-Length or Transfer-Encoding fields.
 
 ### Client (`supersocket-client`)
 

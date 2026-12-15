@@ -373,6 +373,7 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
 
     /// Decides what happens when handling a package fails or times out. Without it the error is
     /// logged and the session continues.
+    /// The callback is skipped or cancelled if the session starts closing.
     pub fn on_error<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(Session<S>, PackageError) -> Fut + Send + Sync + 'static,
