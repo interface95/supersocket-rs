@@ -109,7 +109,10 @@ impl HttpResponse {
             }
 
             has_length |= is_length;
-            let _ = write!(buf, "{name}: {value}\r\n");
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(b": ");
+            buf.extend_from_slice(value.as_bytes());
+            buf.extend_from_slice(b"\r\n");
         }
 
         if !no_content && !self.unbounded && !has_length {
@@ -209,6 +212,24 @@ mod tests {
         assert_eq!(
             &buf[..],
             &b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"[..]
+        );
+    }
+
+    #[test]
+    fn appends_headers_in_order_with_their_original_bytes() {
+        let mut buf = BytesMut::from(&b"prior"[..]);
+        let response = HttpResponse::ok()
+            .header("X-Tag", "café")
+            .header("content-LENGTH", "2")
+            .header("x-tag", "second")
+            .body("ok");
+
+        response.write_to(&mut buf);
+
+        assert_eq!(
+            &buf[..],
+            "priorHTTP/1.1 200 OK\r\nX-Tag: café\r\ncontent-LENGTH: 2\r\nx-tag: second\r\n\r\nok"
+                .as_bytes()
         );
     }
 
