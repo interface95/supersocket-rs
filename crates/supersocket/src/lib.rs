@@ -66,6 +66,10 @@ pub use supersocket_server::{
     ServerStatus, Session, SessionContainer, SessionState, SessionStatus, Stream, StreamLayer,
     TlsOptions, shutdown_signal,
 };
+pub use supersocket_server::{
+    ConnectionFactory, ConnectionParts, FilterContext, FilterFactory, ListenerSetup,
+    PackageHandlingScheduler, PackageTask, SessionStore,
+};
 #[cfg(feature = "json")]
 pub use supersocket_server::{Json, JsonCommand};
 #[cfg(feature = "tls")]

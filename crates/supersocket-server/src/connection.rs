@@ -19,8 +19,10 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::{
+    FilterContext, ListenerSetup,
     options::{PackageHandling, checked_deadline},
     proxy_protocol,
+    scheduler::DynPackageHandlingScheduler,
     server::{Endpoint, ErrorAction, ServerInner, handle_with_limit},
     session::{CloseReason, ConnectionInfo, Session, SessionState},
 };
@@ -198,7 +200,7 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
     }
     let stream = Rewind::new(buffered.freeze(), stream);
     #[cfg(feature = "tls")]
-    if let Some(tls) = &listener.tls {
+    let stream: BoxStream = if let Some(tls) = &listener.tls {
         let stream = match Box::pin(tls.accept(stream, deadline)).await {
             Ok(stream) => stream,
             Err(error) => {
@@ -208,9 +210,22 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
         };
         connection.secure = true;
         connection.tls = Some(Box::new(crate::TlsInfo::new(stream.get_ref().1)));
-        return serve_layered(server, id, Box::new(stream), connection, deadline).await;
-    }
-    serve_layered(server, id, Box::new(stream), connection, deadline).await;
+        Box::new(stream)
+    } else {
+        Box::new(stream)
+    };
+    #[cfg(not(feature = "tls"))]
+    let stream = Box::new(stream);
+
+    serve_layered(
+        server,
+        id,
+        stream,
+        connection,
+        Some(&listener.setup),
+        deadline,
+    )
+    .await;
 }
 
 /// Serves a connection handed over with [`Server::serve_connection`](crate::Server::serve_connection).
@@ -231,7 +246,7 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
         if !admit(&server, &connection) {
             return;
         }
-        serve_layered(&server, id, stream, connection, deadline).await;
+        serve_layered(&server, id, stream, connection, None, deadline).await;
     }
     .instrument(span)
     .await
@@ -261,33 +276,85 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
     id: u64,
     stream: BoxStream,
     connection: ConnectionInfo,
+    local: Option<&ListenerSetup>,
     deadline: Instant,
 ) {
     let wrapping = async {
         let mut stream = stream;
-        for layer in &server.layers {
+        for layer in server.layers(local) {
             stream = layer.wrap(stream, &connection).await?;
         }
+
         Ok::<_, std::io::Error>(stream)
     };
-    let stream = match tokio::time::timeout_at(deadline, wrapping).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            tracing::debug!(%error, "a stream layer refused the connection");
+
+    let factory = local
+        .and_then(|setup| setup.factory.as_deref())
+        .or(server.setup.factory.as_deref());
+    if let Some(factory) = factory {
+        let create = async { factory.create(wrapping.await?, &connection).await };
+        let Some(parts) = setup_io(&server.shutdown, deadline, create).await else {
             return;
+        };
+
+        if let Some(session) = start(
+            server,
+            id,
+            connection,
+            parts.reader,
+            parts.writer,
+            BytesMut::new(),
+            deadline,
+        ) {
+            session.await;
         }
-        Err(_) => {
-            tracing::debug!("the stream layers timed out");
-            return;
-        }
-    };
-    let (reader, writer) = tokio::io::split(stream);
-    let writer = Box::new(writer);
-    let buffered = BytesMut::new();
-    let Some(session) = start(server, id, connection, reader, writer, buffered, deadline) else {
+        return;
+    }
+
+    // Preserve the concrete reader on transports that do not need custom I/O halves.
+    let Some(stream) = setup_io(&server.shutdown, deadline, wrapping).await else {
         return;
     };
-    session.await;
+    let (reader, writer) = tokio::io::split(stream);
+    if let Some(session) = start(
+        server,
+        id,
+        connection,
+        reader,
+        Box::new(writer),
+        BytesMut::new(),
+        deadline,
+    ) {
+        session.await;
+    }
+}
+
+/// Stream layers and the optional factory share the connection's original deadline.
+async fn setup_io<T>(
+    shutdown: &tokio_util::sync::CancellationToken,
+    deadline: Instant,
+    setup: impl Future<Output = std::io::Result<T>>,
+) -> Option<T> {
+    let result = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return None,
+        () = tokio::time::sleep_until(deadline) => {
+            tracing::debug!("connection setup timed out");
+            return None;
+        }
+        result = catch_panic(setup) => result,
+    };
+    match result {
+        Ok(Ok(io)) => Some(io),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "connection setup failed");
+            None
+        }
+        Err(panic) => {
+            tracing::error!(%panic, "connection setup panicked");
+            None
+        }
+    }
 }
 
 /// Applies the socket settings to an accepted connection and gives it an id, a span and the
@@ -380,7 +447,22 @@ where
     S: SessionState,
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let filter = match catch_panic_sync(|| (server.filter_factory)()) {
+    let state = match catch_panic_sync(|| (server.session_factory)(&connection)) {
+        Ok(state) => state,
+        Err(panic) => {
+            tracing::error!(%panic, "creating the session state panicked");
+            return None;
+        }
+    };
+    let filter = match catch_panic_sync(|| {
+        let mut filter = server.filter_factory.create(FilterContext {
+            session_id: id,
+            connection: &connection,
+            state: &state,
+        });
+        filter.set_context(&state);
+        filter
+    }) {
         Ok(filter) => filter,
         Err(panic) => {
             tracing::error!(%panic, "creating the pipeline filter panicked");
@@ -393,13 +475,6 @@ where
         receive_buffer_size: options.receive_buffer_size,
     };
     let packages = PackageReader::with_buffered(reader, filter, read_options, buffered);
-    let state = match catch_panic_sync(|| (server.session_factory)(&connection)) {
-        Ok(state) => state,
-        Err(panic) => {
-            tracing::error!(%panic, "creating the session state panicked");
-            return None;
-        }
-    };
     let session = Session::new(
         id,
         connection,
@@ -428,7 +503,7 @@ impl<S> Drop for Cleanup<S> {
     fn drop(&mut self) {
         self.session.close(CloseReason::InternalError);
         self.session.close_send_queue();
-        self.session.server().sessions().remove(self.session.id());
+        self.session.server().sessions().remove(&self.session);
         self.session.mark_closed();
     }
 }
@@ -507,7 +582,7 @@ async fn run_session<P, S, R>(
         drop(packages);
         session.hand_over(None);
     }
-    server.info.sessions().remove(session.id());
+    server.info.sessions().remove(&session);
     for middleware in server.middlewares.iter().rev() {
         if let Err(panic) =
             catch_panic(async { middleware.unregister_session(&session).await }).await
@@ -654,7 +729,7 @@ where
         // Packages already received are handled without waiting; only wait for more data (and
         // watch for the session closing) when none is complete.
         let package = loop {
-            match packages.try_next() {
+            match packages.try_next_with_context(Some(session.state())) {
                 Ok(Some(package)) => break package,
                 Ok(None) => {}
                 Err(error) => break 'reading undecodable(error),
@@ -672,14 +747,18 @@ where
         };
 
         match options.package_handling {
-            PackageHandling::Serial => handle_package(server, session, package).await,
+            PackageHandling::Serial => {
+                handle_package(server, session, package, server.scheduler.as_deref()).await
+            }
             PackageHandling::Concurrent { .. } => {
                 if close_token.is_cancelled() {
                     break cancelled_reason(server);
                 }
 
                 let (server, session) = (server.clone(), session.clone());
-                in_flight.spawn(async move { handle_package(&server, &session, package).await });
+                in_flight.spawn(async move {
+                    handle_package(&server, &session, package, server.scheduler.as_deref()).await
+                });
             }
         }
     };
@@ -708,7 +787,7 @@ where
         if session.is_handshake_complete() {
             return Ok(());
         }
-        let package = match packages.try_next() {
+        let package = match packages.try_next_with_context(Some(session.state())) {
             Ok(Some(package)) => package,
             Ok(None) => {
                 let filling = pin!(packages.fill());
@@ -726,7 +805,7 @@ where
         // The deadline also limits handling the handshake, such as a slow validation.
         tokio::select! {
             biased;
-            () = handle_package(server, session, package) => {}
+            () = handle_package(server, session, package, None) => {}
             () = &mut timeout => return timed_out(session),
         }
         if close_token.is_cancelled() {
@@ -802,13 +881,23 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     server: &ServerInner<P, S>,
     session: &Session<S>,
     package: P,
+    scheduler: Option<&dyn DynPackageHandlingScheduler<P, S>>,
 ) {
     let Some(handler) = &server.package_handler else {
         return;
     };
     let limit = server.info.options().package_handling_timeout;
 
-    let Err(error) = handle_with_limit(limit, || handler.handle(session, package)).await else {
+    let handled = match scheduler {
+        Some(scheduler) => {
+            handle_with_limit(limit, || {
+                crate::scheduler::dispatch(scheduler, session, package, handler.as_ref())
+            })
+            .await
+        }
+        None => handle_with_limit(limit, || handler.handle(session, package)).await,
+    };
+    let Err(error) = handled else {
         return;
     };
 

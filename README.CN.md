@@ -124,6 +124,18 @@ Server::builder(FixedHeaderFilter::<MessageProtocol>::default)
 内置过滤器的解码函数可以是带状态的闭包，比如带一个文本编码。启用 `codec` feature 后，`CodecFilter` 能把任何
 `tokio_util::codec::Decoder`（比如 `LengthDelimitedCodec`）当协议过滤器用。
 
+需要按连接选择协议时，用 `Server::builder_with_context`。服务端先创建会话状态，再调用过滤器工厂。
+工厂可以读取 `ctx.session_id()`、`ctx.connection()` 和 `ctx.state::<S>()`。如果需要返回不同类型的
+过滤器，实现 `FilterFactory<P>` 并使用 `Server::builder_with_factory`，所有过滤器产出相同的包类型 `P`。
+初始过滤器和 `next_filter` 选出的后续过滤器都会通过 `PipelineFilter::set_context` 收到同一份会话状态。
+
+```rust
+Server::builder_with_context(|ctx| {
+    let end = if ctx.connection().local_addr().port() == 4040 { "##" } else { "\r\n" };
+    TerminatorFilter::new(end, TextPackage::decode)
+})
+```
+
 ### 命令和命令过滤器
 
 ```rust
@@ -227,6 +239,12 @@ session.server().sessions().for_each(|other| {
 会话状态可以用 `.session::<S>()` 按 `Default` 创建，也可以用 `.session_with(|connection| S { .. })`
 根据连接信息（地址、TLS 客户端证书等）创建。
 
+选择会话状态后，可用 `.session_store(store)` 替换默认的内存存储。自定义 `SessionStore<S>` 提供
+同步的插入、移除、按 ID 查询和遍历操作，避免在其中执行阻塞 I/O。框架负责登记、统计和关闭清理。
+认证完成且会话已连接后，调用 `session.bind_key(device_id)` 绑定业务标识，通过
+`server.info().sessions().get_by_key(device_id)` 查询。一个会话只能绑定一个标识，重复绑定时由新会话接管。
+旧连接关闭不会清除新绑定，也可以调用 `session.unbind_key()` 主动解绑。
+
 `send_with` 把回复直接编码进发送缓冲区，对应 SuperSocket 里带 `PipeWriter` 回调的 `SendAsync`；`send_fmt!` 在那里直接格式化，
 不经过中间的 `String`。`session.status()` 告诉你会话是正在连接、已连接、正在关闭还是已关闭。
 
@@ -254,6 +272,11 @@ Server::builder(LineFilter::default)
 
 默认每个会话的包按顺序一个一个处理。并发模式下，一个会话最多同时有 `max_in_flight` 个包在运行时的工作线程上处理。
 会话开始关闭时，`on_error` 可能被跳过，等待错误回包入队的回调也可能被取消。必须执行的清理工作请放在 `Drop` 中。
+
+用 `.package_handling_scheduler(policy)` 安装跨会话共享的 `PackageHandlingScheduler`，例如限制全服
+同时执行的处理器数量。调度器通过 `task.session()` 和 `task.package()` 做判断，调用 `task.run().await`
+执行一次原处理器。握手包跳过调度器。排队和处理共用 `package_handling_timeout`，会话关闭时取消排队。
+并发模式下，进入调度器的顺序可能与收包顺序不同。
 
 `idle_session_timeout` 关掉在这段时间里既没收到也没发出任何数据的会话，所以只往外推数据的会话（比如 Server-Sent Events 流）
 不会被当成空闲。`session.last_received_time()` 和 `last_sent_time()` 分别给出两者的时间。
@@ -331,6 +354,10 @@ EasyClient::builder(LineFilter::default)
 
 启用 `websocket` feature。WebSocket 服务端跑在同一个核心上：第一个协议过滤器读 HTTP 升级请求，读完切换到帧过滤器；
 握手完成后会话才算连上，所以广播不会发到还在升级的连接上。监听器配了 TLS 就是 `wss://`。
+
+`WebSocketBuilder` 也支持连接工厂、会话存储和包调度。它在构建时对最终监听列表执行
+`configure_listeners`。调度器只接收完整的文本和二进制消息，可以用 `task.package().message()`
+读取内容。握手、控制帧和未组装完的分片由协议层处理。
 
 ```rust
 use supersocket::websocket::{Accept, Rejection, WebSocketServer};
@@ -564,11 +591,24 @@ EasyClient::builder(LineFilter::default).connector(GzipConnector)
 
 自己的包装层（比如流量统计、其他加密）实现 `StreamLayer` 即可。
 
+用 `.listen_with` 给单个端口添加包装层，或用 `.configure_listeners` 按现有 TCP 和 Unix 监听配置
+选择处理方式。TLS 握手后先运行全局层，再运行监听器自己的层，最后由 `ConnectionFactory` 创建读写两端。
+监听器自己的工厂优先于全局工厂，整个过程共用握手超时。全局工厂也适用于自定义监听器和 `serve_connection`。
+
+```rust
+Server::builder(LineFilter::default)
+    .listen_with("127.0.0.1:4040", |setup| setup.stream_layer(GzipLayer))
+    .listen("127.0.0.1:4041")
+```
+
 ### UDP
 
 开启 `udp` feature 后，`UdpListener` 把数据报当作会话来服务，对应 SuperSocket 的 `UseUdp()`：一个对端的第一个数据报打开一个会话，
 之后同一对端的数据报都交给它，会话发出的数据以数据报形式回到对端。哪些数据报属于同一个会话由 `SessionKey` 决定，默认按对端地址，
 对应 SuperSocket 的 `IUdpSessionIdentifierProvider`。UDP 上对端不会说再见，所以要设置 `idle_session_timeout` 关掉沉默的会话。
+
+在 `.keyed_by(...)` 后调用 `.expose_key()`，工厂就能通过 `ConnectionInfo::transport_key::<T>()`
+读取类型为 `T` 的路由键。路由键可能来自对端，只有业务认证通过后才能用它绑定会话。
 
 数据报由一个单独的任务接收，所以服务端为新对端等待连接名额时，已有会话照常收发；那个新对端的第一个数据报这时会丢掉，
 就像网络丢包一样。空数据报会被忽略，超过 `max_send_size`（默认 8 KiB）的回复会拆成多个数据报发出。

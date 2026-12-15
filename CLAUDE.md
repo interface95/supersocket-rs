@@ -111,15 +111,22 @@ feed `serve_stream`:
 2. PROXY protocol header (if the listener enables it) → TLS handshake → `StreamLayer`s, all
    within that deadline. Bytes read too early are passed on as `buffered` into
    `PackageReader::with_buffered` (the client uses `Rewind` for the same purpose).
-3. `start`: the filter factory and the session-state factory run under `catch_panic_sync`.
+   Global stream layers run before local layers. A listener's `ConnectionFactory` overrides
+   the global one and creates the I/O halves under the same deadline.
+3. `start` creates the session state first and passes it with connection metadata to the
+   filter factory. Both run under `catch_panic_sync`. The initial filter and each replacement
+   receive the state through `set_context`.
 4. `run_session`: spawns the writer task (`SendQueue::run_writer`); runs middleware
    `register_session` in `order()` (a rejection, panic, timeout or closure rolls back the
    already-registered middleware in reverse); unless `require_handshake` is set, `connect` adds
    the session to the `SessionContainer` and runs `SessionState::on_connected` + `on_connected`.
+   The container owns publication and application keys even with a custom `SessionStore`.
 5. `read_loop`: with `require_handshake`, packages are handled serially until a handler calls
    `session.complete_handshake()`, then the session connects. Otherwise `handle_package` runs
    serially or through a `JoinSet` (`PackageHandling::Concurrent`). A failing handler goes to
-   `on_error`, whose `ErrorAction` decides whether the session closes.
+   `on_error`, whose `ErrorAction` decides whether the session closes. An optional
+   `PackageHandlingScheduler` runs after the handshake, inside the package timeout. Closing
+   cancels queued work and blocked error handlers while running handlers can drain.
 6. Close: `PackageHandler::closing` (goodbye message; connected sessions only) →
    `close_send_queue` → wait for the writer up to `close_timeout` → remove from the container →
    middleware `unregister_session` in reverse → `SessionState::on_closed` / `on_closed`

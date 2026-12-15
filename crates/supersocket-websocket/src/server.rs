@@ -13,9 +13,10 @@ use std::{
 
 use supersocket_proto::{CommandPackage, ProtocolError};
 use supersocket_server::{
-    CloseReason, ConnectionInfo, Error, ErrorAction, HandlerResult, KeyedPackage, ListenAddr,
-    ListenOptions, Listener, Middleware, PackageError, PackageHandler, Server, ServerBuilder,
-    ServerInfo, ServerOptions, Session, SessionState, StreamLayer,
+    CloseReason, ConnectionFactory, ConnectionInfo, Error, ErrorAction, HandlerResult,
+    KeyedPackage, ListenAddr, ListenOptions, Listener, ListenerSetup, Middleware, PackageError,
+    PackageHandler, PackageHandlingScheduler, PackageTask, Server, ServerBuilder, ServerInfo,
+    ServerOptions, Session, SessionState, SessionStore, StreamLayer,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -228,20 +229,20 @@ impl WebSocketBuilder {
     ///
     /// # Panics
     ///
-    /// Handlers and middleware depend on the session type, so this must be called before any of
-    /// them is registered; otherwise it panics.
+    /// Choose the session type before registering handlers, middleware or other extensions
+    /// delegated to the underlying server builder.
     pub fn session<S: Default + Send + Sync + 'static>(self) -> WebSocketBuilder<S> {
         self.session_with(|_| S::default())
     }
 
     /// Uses `S` as your per-session state, created by `factory` for each connection from its
     /// addresses, PROXY protocol header or TLS client certificate; see
-    /// [`ServerBuilder::session_with`]. Like [`session`](Self::session), this must be called
-    /// before handlers or middleware are registered.
+    /// [`ServerBuilder::session_with`].
     ///
     /// # Panics
     ///
-    /// Panics if a handler or middleware was registered already.
+    /// Panics if handlers, middleware or other extensions delegated to the underlying
+    /// server builder have already been registered.
     pub fn session_with<S: Send + Sync + 'static>(
         self,
         factory: impl Fn(&ConnectionInfo) -> S + Send + Sync + 'static,
@@ -251,7 +252,7 @@ impl WebSocketBuilder {
                 && self.install.is_none()
                 && self.deferred.is_empty()
                 && self.protocols.iter().all(|(_, handler)| handler.is_none()),
-            "the session state must be chosen before registering handlers or middleware"
+            "the session state must be chosen before registering handlers or server extensions"
         );
         WebSocketBuilder {
             options: self.options,
@@ -271,6 +272,21 @@ impl WebSocketBuilder {
 }
 
 impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
+    /// Stores connected sessions after their WebSocket upgrade. See [`ServerBuilder::session_store`].
+    pub fn session_store(self, store: impl SessionStore<WebSocketState<S>> + 'static) -> Self {
+        self.defer(move |builder| builder.session_store(store))
+    }
+
+    /// Schedules complete messages before dispatch to handlers or commands.
+    /// Inspect the message with [`WebSocketPackage::message`]. Handshakes, partial messages,
+    /// control frames and protocol errors bypass the application scheduler.
+    pub fn package_handling_scheduler(
+        self,
+        scheduler: impl PackageHandlingScheduler<WebSocketPackage, WebSocketState<S>>,
+    ) -> Self {
+        self.defer(move |builder| builder.package_handling_scheduler(MessageScheduler(scheduler)))
+    }
+
     /// Handles every text and binary message. Messages of a session are handled one at a time
     /// unless concurrent package handling is configured.
     pub fn on_message<F, Fut>(mut self, handler: F) -> Self
@@ -476,6 +492,22 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
         self.defer(move |builder| builder.stream_layer(layer))
     }
 
+    /// Creates the reader and writer before the WebSocket upgrade.
+    /// See [`ServerBuilder::connection_factory`].
+    pub fn connection_factory(self, factory: impl ConnectionFactory) -> Self {
+        self.defer(move |builder| builder.connection_factory(factory))
+    }
+
+    /// Customizes TCP and Unix listeners using [`ServerBuilder::configure_listeners`].
+    /// The closure runs at [`build`](Self::build) on the final listener options, including
+    /// listeners added after this call.
+    pub fn configure_listeners(
+        self,
+        configure: impl FnMut(&ListenOptions, ListenerSetup) -> ListenerSetup + Send + 'static,
+    ) -> Self {
+        self.defer(move |builder| builder.configure_listeners(configure))
+    }
+
     /// Registers a shared service that handlers reach through [`ServerInfo::service`].
     pub fn service<T: Any + Send + Sync>(self, service: T) -> Self {
         self.defer(move |builder| builder.service(service))
@@ -574,6 +606,25 @@ fn ignore_message<S>(_: WebSocketSession<S>, _: Message) -> std::future::Ready<H
 struct Settings<S> {
     protocols: Vec<(String, Option<MessageHandler<S>>)>,
     on_handshake: Option<HandshakeHandler<S>>,
+}
+
+struct MessageScheduler<T>(T);
+
+impl<S, T> PackageHandlingScheduler<WebSocketPackage, WebSocketState<S>> for MessageScheduler<T>
+where
+    S: Send + Sync + 'static,
+    T: PackageHandlingScheduler<WebSocketPackage, WebSocketState<S>>,
+{
+    async fn schedule(
+        &self,
+        task: PackageTask<'_, WebSocketPackage, WebSocketState<S>>,
+    ) -> HandlerResult {
+        if task.package().message().is_none() {
+            return task.run().await;
+        }
+
+        self.0.schedule(task).await
+    }
 }
 
 /// Speaks the WebSocket protocol on every session: answers the handshake, pings and the closing

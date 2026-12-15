@@ -10,7 +10,7 @@ use std::{
 };
 
 use supersocket_connection::{Stream, catch_panic, catch_panic_sync};
-use supersocket_proto::{BoxFilter, PipelineFilter};
+use supersocket_proto::PipelineFilter;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::Semaphore,
@@ -19,11 +19,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     BoxError, BoxFuture, Error, HandlerResult, connection,
+    connection_factory::{ConnectionFactory, ListenerSetup},
+    filter_factory::{FilterContext, FilterFactory},
     layer::{DynStreamLayer, StreamLayer},
     listener::{DynListener, ListenAddr, Listener},
     middleware::{DynMiddleware, Middleware},
     options::{ListenOptions, ServerOptions, checked_deadline},
-    session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState},
+    scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
+    session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
 };
 
 /// Information about a server, available to every session through [`Session::server`].
@@ -140,8 +143,6 @@ pub trait PackageHandler<P, S = ()>: Send + Sync + 'static {
     }
 }
 
-type FilterFactory<P> = Arc<dyn Fn() -> BoxFilter<P> + Send + Sync>;
-
 /// The dispatcher can return a command's future directly. The caller owns the time limit and
 /// panic boundary, including synchronous work done while constructing the future.
 pub(crate) trait DynPackageHandler<P, S>: Send + Sync {
@@ -246,7 +247,7 @@ type SessionFactory<S> = Arc<dyn Fn(&ConnectionInfo) -> S + Send + Sync>;
 
 /// Builds a [`Server`]. Created by [`Server::builder`].
 pub struct ServerBuilder<P, S = ()> {
-    filter_factory: FilterFactory<P>,
+    filter_factory: Box<dyn FilterFactory<P>>,
     options: ServerOptions,
     services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     package_handler: Option<Box<dyn DynPackageHandler<P, S>>>,
@@ -257,8 +258,11 @@ pub struct ServerBuilder<P, S = ()> {
     handshake_required: bool,
     configure_socket: Option<SocketConfigurator>,
     on_accept: Option<AcceptHook>,
-    layers: Vec<Box<dyn DynStreamLayer>>,
+    setup: ListenerSetup,
+    listener_setups: HashMap<usize, (ListenOptions, ListenerSetup)>,
     session_factory: SessionFactory<S>,
+    sessions: Option<SessionContainer<S>>,
+    scheduler: Option<Box<dyn DynPackageHandlingScheduler<P, S>>>,
     /// Listeners of other transports, besides those in the options.
     listeners: Vec<Box<dyn DynListener>>,
 }
@@ -268,8 +272,8 @@ impl<P: Send + 'static> ServerBuilder<P> {
     ///
     /// # Panics
     ///
-    /// Handlers, commands and middleware depend on the session type, so this must be called
-    /// before any of them is registered; otherwise it panics.
+    /// Handlers, commands, middleware, session stores and schedulers depend on the session
+    /// type. Call this before registering any of them.
     pub fn session<S: SessionState + Default>(self) -> ServerBuilder<P, S> {
         self.session_with(|_| S::default())
     }
@@ -281,7 +285,7 @@ impl<P: Send + 'static> ServerBuilder<P> {
     ///
     /// # Panics
     ///
-    /// Panics if a handler, commands or middleware were registered already.
+    /// Panics if a handler, commands, middleware, session store or scheduler was registered already.
     pub fn session_with<S: SessionState>(
         self,
         factory: impl Fn(&ConnectionInfo) -> S + Send + Sync + 'static,
@@ -291,8 +295,10 @@ impl<P: Send + 'static> ServerBuilder<P> {
                 && self.on_connected.is_none()
                 && self.on_closed.is_none()
                 && self.on_error.is_none()
-                && self.middlewares.is_empty(),
-            "the session state must be chosen before registering handlers, commands or middleware"
+                && self.middlewares.is_empty()
+                && self.sessions.is_none()
+                && self.scheduler.is_none(),
+            "choose the session state before registering handlers, commands, middleware, stores or schedulers"
         );
         ServerBuilder {
             filter_factory: self.filter_factory,
@@ -306,14 +312,35 @@ impl<P: Send + 'static> ServerBuilder<P> {
             handshake_required: self.handshake_required,
             configure_socket: self.configure_socket,
             on_accept: self.on_accept,
-            layers: self.layers,
+            setup: self.setup,
+            listener_setups: self.listener_setups,
             session_factory: Arc::new(factory),
+            sessions: None,
+            scheduler: None,
             listeners: self.listeners,
         }
     }
 }
 
 impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
+    /// Replaces the in-memory store behind [`ServerInfo::sessions`]. Register this after
+    /// choosing the session state. The server retains ownership of the session lifecycle.
+    pub fn session_store(mut self, store: impl SessionStore<S> + 'static) -> Self {
+        self.sessions = Some(SessionContainer::with_store(store));
+        self
+    }
+
+    /// Schedules application packages across sessions. Handshake packets are always
+    /// processed serially, outside the scheduler. The per-session concurrency limit
+    /// and package handling timeout still apply.
+    pub fn package_handling_scheduler(
+        mut self,
+        scheduler: impl PackageHandlingScheduler<P, S>,
+    ) -> Self {
+        self.scheduler = Some(Box::new(scheduler));
+        self
+    }
+
     /// Handles every package. Packages of a session are handled one at a time unless
     /// [`PackageHandling::Concurrent`](crate::PackageHandling::Concurrent) is configured.
     pub fn on_package<F, Fut>(self, handler: F) -> Self
@@ -405,7 +432,14 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// Wraps the stream of every connection with `layer`, after any TLS handshake. Layers wrap in
     /// the order they were added, so the first one added is closest to the socket.
     pub fn stream_layer(mut self, layer: impl StreamLayer) -> Self {
-        self.layers.push(Box::new(layer));
+        self.setup = self.setup.stream_layer(layer);
+        self
+    }
+
+    /// Creates the reader and writer after all stream layers, including for custom
+    /// listeners and [`Server::serve_connection`]. A listener-specific factory takes precedence.
+    pub fn connection_factory(mut self, factory: impl ConnectionFactory) -> Self {
+        self.setup = self.setup.connection_factory(factory);
         self
     }
 
@@ -431,6 +465,48 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
         self
     }
 
+    /// Adds a TCP listener with its own stream layers and optional connection factory.
+    /// Layers run after TLS and all server-wide layers. Two port-zero registrations
+    /// have independent settings even when their address strings are identical.
+    ///
+    /// The setup belongs to this position in the listener list. [`configure`](Self::configure)
+    /// may change other options such as TLS. Removing the position or changing the address
+    /// at that position makes [`build`](Self::build) fail.
+    pub fn listen_with(
+        mut self,
+        address: impl ToString,
+        setup: impl FnOnce(ListenerSetup) -> ListenerSetup,
+    ) -> Self {
+        let options = ListenOptions::new(address.to_string());
+        self.listener_setups.insert(
+            self.options.listeners.len(),
+            (options.clone(), setup(ListenerSetup::default())),
+        );
+        self.options.listeners.push(options);
+        self
+    }
+
+    /// Configures the connection setup of each TCP or Unix listener already in the
+    /// options, in order. This also works for options loaded from a configuration file.
+    /// The closure receives any layers and factory already added by [`listen_with`](Self::listen_with).
+    pub fn configure_listeners(
+        mut self,
+        mut configure: impl FnMut(&ListenOptions, ListenerSetup) -> ListenerSetup,
+    ) -> Self {
+        for (index, options) in self.options.listeners.iter().enumerate() {
+            let (original, setup) = self
+                .listener_setups
+                .remove(&index)
+                .unwrap_or_else(|| (options.clone(), ListenerSetup::default()));
+            let setup = configure(options, setup);
+            if !setup.is_empty() {
+                self.listener_setups.insert(index, (original, setup));
+            }
+        }
+
+        self
+    }
+
     /// Listens on the Unix domain socket at `path`, on Unix; see [`ListenOptions::unix`].
     pub fn listen_unix(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.options.listeners.push(ListenOptions::unix(path));
@@ -451,8 +527,10 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
         self
     }
 
-    /// Replaces the options, for example with ones loaded from a config file.
+    /// Replaces the options, including any previous [`listen_with`](Self::listen_with)
+    /// registrations, for example with ones loaded from a config file.
     pub fn options(mut self, options: ServerOptions) -> Self {
+        self.listener_setups.clear();
         self.options = options;
         self
     }
@@ -465,13 +543,31 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
 
     /// Checks the options and loads TLS certificates. A server without listeners only serves the
     /// connections handed to [`Server::serve_connection`] once it is started.
-    pub fn build(self) -> Result<Server<P, S>, Error> {
+    pub fn build(mut self) -> Result<Server<P, S>, Error> {
         self.options.validate()?;
+        for (&index, (original, _)) in &self.listener_setups {
+            if self.options.listeners.get(index).is_none_or(|listener| {
+                listener.path != original.path || listener.address != original.address
+            }) {
+                return Err(Error::InvalidOptions(format!(
+                    "configured listener {index} was moved, removed or replaced"
+                )));
+            }
+        }
+
         let endpoints = self
             .options
             .listeners
             .iter()
-            .map(Endpoint::prepare)
+            .enumerate()
+            .map(|(index, options)| {
+                let setup = self
+                    .listener_setups
+                    .remove(&index)
+                    .map(|(_, setup)| setup)
+                    .unwrap_or_default();
+                Endpoint::prepare(options, setup)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut middlewares = self.middlewares;
         middlewares.sort_by_key(|middleware| middleware.order());
@@ -483,7 +579,7 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
             inner: Arc::new(ServerInner {
                 info: Arc::new(ServerInfo {
                     options: self.options,
-                    sessions: SessionContainer::default(),
+                    sessions: self.sessions.unwrap_or_default(),
                     services: self.services,
                 }),
                 filter_factory: self.filter_factory,
@@ -495,7 +591,8 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 handshake_required: self.handshake_required,
                 configure_socket: self.configure_socket,
                 on_accept: self.on_accept,
-                layers: self.layers,
+                setup: self.setup,
+                scheduler: self.scheduler,
                 session_factory: self.session_factory,
                 endpoints,
                 lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
@@ -558,7 +655,7 @@ enum Lifecycle {
 
 pub(crate) struct ServerInner<P, S> {
     pub(crate) info: Arc<ServerInfo<S>>,
-    pub(crate) filter_factory: FilterFactory<P>,
+    pub(crate) filter_factory: Box<dyn FilterFactory<P>>,
     pub(crate) package_handler: Option<Box<dyn DynPackageHandler<P, S>>>,
     pub(crate) on_connected: Option<ConnectedHandler<S>>,
     pub(crate) on_closed: Option<ClosedHandler<S>>,
@@ -567,7 +664,8 @@ pub(crate) struct ServerInner<P, S> {
     pub(crate) handshake_required: bool,
     pub(crate) configure_socket: Option<SocketConfigurator>,
     pub(crate) on_accept: Option<AcceptHook>,
-    pub(crate) layers: Vec<Box<dyn DynStreamLayer>>,
+    pub(crate) setup: ListenerSetup,
+    pub(crate) scheduler: Option<Box<dyn DynPackageHandlingScheduler<P, S>>>,
     pub(crate) session_factory: SessionFactory<S>,
     /// The listeners of the options: TCP and Unix sockets.
     endpoints: Vec<Arc<Endpoint>>,
@@ -582,6 +680,16 @@ pub(crate) struct ServerInner<P, S> {
 }
 
 impl<P, S> ServerInner<P, S> {
+    /// The first registered global layer is closest to the underlying transport.
+    pub(crate) fn layers<'a>(
+        &'a self,
+        local: Option<&'a ListenerSetup>,
+    ) -> impl Iterator<Item = &'a dyn DynStreamLayer> {
+        std::iter::once(&self.setup)
+            .chain(local)
+            .flat_map(|setup| setup.layers.iter().map(Box::as_ref))
+    }
+
     fn shutdown_middleware(&self, middleware: &dyn DynMiddleware<S>) {
         if let Err(panic) = catch_panic_sync(|| middleware.shutdown(&self.info)) {
             tracing::error!(%panic, "middleware shutdown panicked");
@@ -592,6 +700,7 @@ impl<P, S> ServerInner<P, S> {
 /// A listener of the options, prepared when the server is built and bound when it starts.
 pub(crate) struct Endpoint {
     kind: EndpointKind,
+    pub(crate) setup: ListenerSetup,
     pub(crate) options: ListenOptions,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<crate::tls::TlsListener>,
@@ -659,7 +768,7 @@ impl Bound {
 }
 
 impl Endpoint {
-    fn prepare(options: &ListenOptions) -> Result<Arc<Self>, Error> {
+    fn prepare(options: &ListenOptions, setup: ListenerSetup) -> Result<Arc<Self>, Error> {
         let kind = match &options.path {
             #[cfg(unix)]
             Some(path) => EndpointKind::Unix(path.clone()),
@@ -694,6 +803,7 @@ impl Endpoint {
         }
         Ok(Arc::new(Self {
             kind,
+            setup,
             options: options.clone(),
             #[cfg(feature = "tls")]
             tls: options
@@ -829,8 +939,32 @@ impl<P: Send + 'static> Server<P> {
         M: Fn() -> F + Send + Sync + 'static,
         F: PipelineFilter<Package = P>,
     {
+        Self::builder_with_context(move |_| make_filter())
+    }
+
+    /// Creates a filter per connection with access to its metadata and session state.
+    ///
+    /// ```
+    /// use supersocket_proto::{TerminatorFilter, TextPackage};
+    /// use supersocket_server::Server;
+    ///
+    /// let server = Server::builder_with_context(|ctx| {
+    ///     let end = if ctx.connection().is_secure() { "##" } else { "\r\n" };
+    ///     TerminatorFilter::new(end, TextPackage::decode)
+    /// });
+    /// ```
+    pub fn builder_with_context<F, M>(make_filter: M) -> ServerBuilder<P>
+    where
+        M: Fn(FilterContext<'_>) -> F + Send + Sync + 'static,
+        F: PipelineFilter<Package = P>,
+    {
+        Self::builder_with_factory(make_filter)
+    }
+
+    /// Creates a builder with a custom [`FilterFactory`].
+    pub fn builder_with_factory(factory: impl FilterFactory<P>) -> ServerBuilder<P> {
         ServerBuilder {
-            filter_factory: Arc::new(move || Box::new(make_filter())),
+            filter_factory: Box::new(factory),
             options: ServerOptions::default(),
             services: HashMap::new(),
             package_handler: None,
@@ -841,7 +975,10 @@ impl<P: Send + 'static> Server<P> {
             handshake_required: false,
             configure_socket: None,
             on_accept: None,
-            layers: Vec::new(),
+            setup: ListenerSetup::default(),
+            listener_setups: HashMap::new(),
+            sessions: None,
+            scheduler: None,
             session_factory: Arc::new(|_| ()),
             listeners: Vec::new(),
         }
@@ -1150,7 +1287,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
         // client never holds up the accept loop.
         match accepted {
             Accepted::Tcp(stream) => {
-                if !server.layers.is_empty() {
+                if !server.setup.is_empty() || !endpoint.setup.is_empty() {
                     server.tracker.spawn(connection::serve_layered_tcp(
                         server.clone(),
                         stream,

@@ -11,14 +11,15 @@ use std::{
 use common::WAIT;
 use futures_util::{SinkExt, StreamExt};
 use supersocket::{
-    CloseReason, CommandPackage, HandlerResult,
+    BoxStream, CloseReason, CommandPackage, ConnectionInfo, ConnectionParts, HandlerResult,
+    PackageHandlingScheduler, PackageTask, Session, SessionStore,
     websocket::{
-        Accept, CloseCode, CloseFrame, MessageKind, Rejection, WebSocketBuilder, WebSocketCommand,
-        WebSocketServer, WebSocketSession,
+        Accept, CloseCode, CloseFrame, Message, MessageKind, Rejection, WebSocketBuilder,
+        WebSocketCommand, WebSocketPackage, WebSocketServer, WebSocketSession, WebSocketState,
     },
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
     time::timeout,
@@ -339,18 +340,31 @@ impl RawClient {
         Self::handshake_with(stream, "").await
     }
 
-    async fn handshake_with(stream: &mut TcpStream, extra: &str) -> String {
-        let request = format!(
+    fn request(extra: &str) -> String {
+        format!(
             "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n{extra}\r\n"
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
+        )
+    }
+
+    async fn handshake_with(stream: &mut TcpStream, extra: &str) -> String {
+        stream
+            .write_all(Self::request(extra).as_bytes())
+            .await
+            .unwrap();
         read_head(stream).await
     }
 
     /// Sends a frame whose first byte is `first`, masked unless `masked` is false.
     async fn send(&mut self, first: u8, payload: &[u8], masked: bool) {
+        self.stream
+            .write_all(&Self::frame(first, payload, masked))
+            .await
+            .unwrap();
+    }
+
+    fn frame(first: u8, payload: &[u8], masked: bool) -> Vec<u8> {
         let mut frame = vec![first];
         let mask_bit = if masked {
             0x80
@@ -375,7 +389,7 @@ impl RawClient {
         } else {
             frame.extend(payload);
         }
-        self.stream.write_all(&frame).await.unwrap();
+        frame
     }
 
     /// Reads a frame from the server: its first byte and payload.
@@ -409,7 +423,7 @@ impl RawClient {
     }
 }
 
-async fn read_head(stream: &mut TcpStream) -> String {
+async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> String {
     let mut head = Vec::new();
     timeout(WAIT, async {
         while !head.ends_with(b"\r\n\r\n") {
@@ -435,6 +449,207 @@ async fn joins_fragments_and_answers_pings_in_between() {
     client.send(0x88, &[0x03, 0xE8], true).await;
     client.expect_close(CloseCode::NORMAL).await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn scheduler_sees_only_complete_messages_and_can_skip_one() {
+    struct Select(mpsc::UnboundedSender<Option<Message>>);
+
+    impl PackageHandlingScheduler<WebSocketPackage, WebSocketState> for Select {
+        async fn schedule(
+            &self,
+            task: PackageTask<'_, WebSocketPackage, WebSocketState>,
+        ) -> HandlerResult {
+            let message = task.package().message();
+            self.0.send(message.cloned())?;
+            if message.and_then(Message::as_text) == Some("skip") {
+                return Ok(());
+            }
+
+            task.run().await
+        }
+    }
+
+    let (sender, mut received) = mpsc::unbounded_channel();
+    let (server, address) = start(echo().package_handling_scheduler(Select(sender)));
+    let mut client = RawClient::connect(address).await;
+
+    client.send(0x01, b"sk", true).await;
+    client.send(0x89, b"ping", true).await;
+    client.send(0x8A, b"pong", true).await;
+    client.send(0x80, b"ip", true).await;
+    client.send(0x82, b"binary", true).await;
+
+    assert_eq!(client.receive().await, (0x8A, b"ping".to_vec()));
+    assert_eq!(client.receive().await, (0x82, b"binary".to_vec()));
+    client.send(0x88, &[0x03, 0xE8], true).await;
+    client.expect_close(CloseCode::NORMAL).await;
+
+    // Protocol violations must close the connection without visiting the scheduler.
+    let mut invalid = RawClient::connect(address).await;
+    invalid.send(0x81, b"unmasked", false).await;
+    invalid.expect_close(CloseCode::PROTOCOL_ERROR).await;
+    server.shutdown().await;
+
+    assert_eq!(received.try_recv().unwrap(), Some(Message::from("skip")));
+    assert_eq!(
+        received.try_recv().unwrap(),
+        Some(Message::from(&b"binary"[..]))
+    );
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn websocket_listener_setup_uses_final_options_and_overrides_the_server_factory() {
+    let (sender, mut calls) = mpsc::unbounded_channel();
+    let factory = move |label: &'static str| {
+        let sender = sender.clone();
+        move |stream: BoxStream, _: &ConnectionInfo| {
+            sender.send(label).unwrap();
+            std::future::ready(Ok(ConnectionParts::from_stream(stream)))
+        }
+    };
+    let server = echo()
+        .connection_factory(factory("server"))
+        .configure_listeners(move |options, setup| {
+            if options.no_delay {
+                setup
+            } else {
+                setup.connection_factory(factory("local"))
+            }
+        })
+        .listen("127.0.0.1:0")
+        .listen("127.0.0.1:0")
+        .configure(|options| options.listeners[0].no_delay = false)
+        .build()
+        .unwrap();
+    let addresses = server.start().unwrap();
+
+    let first = RawClient::connect(addresses[0].tcp().unwrap()).await;
+    let second = RawClient::connect(addresses[1].tcp().unwrap()).await;
+
+    assert_eq!(calls.try_recv().unwrap(), "local");
+    assert_eq!(calls.try_recv().unwrap(), "server");
+    drop((first, second));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_store_registers_upgraded_sessions_and_releases_bound_keys() {
+    use std::sync::{Arc, Mutex};
+
+    type CoreSession = Session<WebSocketState<Counter>>;
+
+    #[derive(Clone, Default)]
+    struct Store(Arc<Mutex<Option<CoreSession>>>);
+
+    impl SessionStore<WebSocketState<Counter>> for Store {
+        fn insert(&self, session: CoreSession) -> bool {
+            if !session.is_handshake_complete() {
+                return false;
+            }
+
+            *self.0.lock().unwrap() = Some(session);
+            true
+        }
+
+        fn remove(&self, _: &CoreSession) {
+            self.0.lock().unwrap().take();
+        }
+
+        fn get(&self, id: u64) -> Option<CoreSession> {
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|s| s.id() == id)
+                .cloned()
+        }
+
+        fn for_each(&self, visit: &mut dyn FnMut(&CoreSession)) {
+            if let Some(session) = self.0.lock().unwrap().as_ref() {
+                visit(session);
+            }
+        }
+    }
+
+    let store = Store::default();
+    let (server, address) = start(
+        WebSocketServer::builder()
+            .session::<Counter>()
+            .session_store(store.clone())
+            .on_connected(async |session| {
+                if session.session().bind_key("visitor") {
+                    session.send_text("ready").await.unwrap();
+                }
+            }),
+    );
+    let mut client = RawClient::connect(address).await;
+    assert_eq!(client.receive().await, (0x81, b"ready".to_vec()));
+    let sessions = server.info().sessions();
+    let session = sessions.get_by_key("visitor").unwrap();
+    assert_eq!(store.get(session.id()).unwrap(), session);
+    assert_eq!(server.sessions()[0].id(), session.id());
+
+    client.send(0x88, &[0x03, 0xE8], true).await;
+    client.expect_close(CloseCode::NORMAL).await;
+    server.shutdown().await;
+
+    assert!(sessions.get_by_key("visitor").is_none());
+    assert!(store.get(session.id()).is_none());
+}
+
+#[tokio::test]
+async fn rejected_websocket_registration_does_not_dispatch_a_buffered_message() {
+    struct Reject(mpsc::UnboundedSender<bool>);
+
+    impl SessionStore<WebSocketState> for Reject {
+        fn insert(&self, session: Session<WebSocketState>) -> bool {
+            self.0.send(session.is_handshake_complete()).unwrap();
+            false
+        }
+
+        fn remove(&self, _: &Session<WebSocketState>) {}
+
+        fn get(&self, _: u64) -> Option<Session<WebSocketState>> {
+            None
+        }
+
+        fn for_each(&self, _: &mut dyn FnMut(&Session<WebSocketState>)) {}
+    }
+
+    let (inserted, mut upgrades) = mpsc::unbounded_channel();
+    let (handled, mut messages) = mpsc::unbounded_channel();
+    let server = WebSocketServer::builder()
+        .session_store(Reject(inserted))
+        .on_message(move |_, message| {
+            handled.send(message).unwrap();
+            std::future::ready(Ok(()))
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (mut client, stream) = tokio::io::duplex(1024);
+    let mut request = RawClient::request("").into_bytes();
+    request.extend(RawClient::frame(0x81, b"early", true));
+    client.write_all(&request).await.unwrap();
+
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    let response = read_head(&mut client).await;
+    let after_upgrade = timeout(WAIT, client.read(&mut [0; 1]))
+        .await
+        .unwrap()
+        .unwrap();
+    server.shutdown().await;
+
+    // The upgrade was queued before registration. The peer sees 101, then EOF without a frame.
+    assert!(response.starts_with("HTTP/1.1 101 "));
+    assert_eq!(after_upgrade, 0);
+    assert!(upgrades.try_recv().unwrap());
+    assert!(messages.try_recv().is_err());
+    assert_eq!(server.info().session_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

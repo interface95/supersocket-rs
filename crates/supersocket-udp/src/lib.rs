@@ -108,6 +108,7 @@ pub struct UdpListener<K: SessionKey = ByAddress> {
     local_addr: SocketAddr,
     /// Taken by the receive task when it starts.
     keying: Option<K>,
+    expose_key: Option<fn(ConnectionInfo, &K::Key) -> ConnectionInfo>,
     /// Only custom keys can associate more than one address with a session.
     moving_peers: bool,
     sessions: Arc<Sessions<K::Key>>,
@@ -185,6 +186,7 @@ impl UdpListener {
             socket: Arc::new(socket),
             local_addr,
             keying: Some(ByAddress),
+            expose_key: None,
             moving_peers: false,
             sessions: Arc::new(Sessions {
                 map: Mutex::new(HashMap::new()),
@@ -214,6 +216,7 @@ impl<K: SessionKey> UdpListener<K> {
             socket: self.socket,
             local_addr: self.local_addr,
             keying: Some(keying),
+            expose_key: None,
             moving_peers: true,
             sessions: Arc::new(Sessions {
                 map: Mutex::new(HashMap::new()),
@@ -224,6 +227,17 @@ impl<K: SessionKey> UdpListener<K> {
             opened: None,
             receiving: None,
         }
+    }
+
+    /// Exposes a copy of the session routing key through [`ConnectionInfo::transport_key`].
+    /// Call this after [`keyed_by`](Self::keyed_by), which resets this option. A routing key
+    /// may be supplied by a peer. Authenticate it before binding an application identity.
+    pub fn expose_key(mut self) -> Self
+    where
+        K::Key: Sync,
+    {
+        self.expose_key = Some(|info, key| info.with_transport_key(key.clone()));
+        self
     }
 
     /// The largest datagram to receive; longer ones are cut off. Default: 64 KiB, the most UDP
@@ -297,6 +311,11 @@ impl<K: SessionKey> Listener for UdpListener<K> {
             return Ok(None);
         };
 
+        let connection = match self.expose_key {
+            Some(expose) => catch_panic_sync(|| expose(connection, &stream.key))
+                .map_err(|_| io::Error::other("copying the UDP session key panicked"))?,
+            None => connection,
+        };
         stream.receiving = self.receiving.clone();
         Ok(Some((stream, connection)))
     }

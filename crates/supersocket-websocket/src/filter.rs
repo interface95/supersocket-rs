@@ -16,9 +16,19 @@ use crate::{
     handshake::{Head, HeadError, MAX_HEAD_SIZE, head_length, parse_head},
 };
 
-/// A package of a WebSocket connection, produced by its pipeline filters. Its contents are
-/// private: the server and the client turn packages into messages.
+/// A package produced by a WebSocket connection's pipeline filters.
 pub struct WebSocketPackage(pub(crate) Package);
+
+impl WebSocketPackage {
+    /// Borrows a complete text or binary message, including reassembled fragments.
+    /// Handshakes, control frames, partial messages and protocol errors return `None`.
+    pub fn message(&self) -> Option<&Message> {
+        match &self.0 {
+            Package::Message(message) => Some(message),
+            _ => None,
+        }
+    }
+}
 
 impl fmt::Debug for WebSocketPackage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
