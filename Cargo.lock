@@ -376,6 +376,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "kcp-core"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09241f64479f809e713e541d7ea249afa52c56e008173c2b64d52650c705593a"
+dependencies = [
+ "bytes",
+ "tracing",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -788,6 +798,7 @@ dependencies = [
  "supersocket-client",
  "supersocket-connection",
  "supersocket-http",
+ "supersocket-kcp",
  "supersocket-proto",
  "supersocket-server",
  "supersocket-udp",
@@ -843,6 +854,19 @@ dependencies = [
  "supersocket-proto",
  "supersocket-server",
  "tokio",
+]
+
+[[package]]
+name = "supersocket-kcp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "kcp-core",
+ "supersocket-client",
+ "supersocket-server",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

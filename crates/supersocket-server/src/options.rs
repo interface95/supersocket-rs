@@ -348,7 +348,7 @@ pub struct TlsOptions {
 
     /// PEM file with the certificate authorities that client certificates must chain to.
     /// Setting it makes the server ask every client for a certificate and refuse clients
-    /// without a valid one; see [`Session::tls_info`](crate::Session::tls_info) for the
+    /// without a valid one. With the `tls` feature, `Session::tls_info` reports the
     /// certificate a client sent. Default: none.
     #[serde(default, deserialize_with = "lenient::option_path")]
     pub client_ca: Option<PathBuf>,

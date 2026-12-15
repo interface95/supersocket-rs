@@ -35,6 +35,7 @@
 //! - `json`: commands whose package body is JSON: `JsonCommand`, and with `websocket`
 //!   `JsonWebSocketCommand`.
 //! - `udp`: the UDP listener in the `udp` module, which serves datagrams as sessions.
+//! - `kcp`: reliable streams over UDP in the `kcp` module, with a connector under `client`.
 //! - `http`: HTTP/1.1 in the `http` module: a request filter, responses, keep-alive and
 //!   Server-Sent Events.
 
@@ -44,6 +45,8 @@ pub use supersocket_connection as connection;
 pub use supersocket_connection::send_fmt;
 #[cfg(feature = "http")]
 pub use supersocket_http as http;
+#[cfg(feature = "kcp")]
+pub use supersocket_kcp as kcp;
 pub use supersocket_proto as proto;
 #[cfg(feature = "codec")]
 pub use supersocket_proto::CodecFilter;
@@ -61,10 +64,10 @@ pub use supersocket_server::GzipLayer;
 pub use supersocket_server::{
     AsyncCommand, AsyncCommandExt, BoxError, BoxStream, CloseReason, CommandFilter, Commands,
     ConnectionInfo, Detached, Detaching, Error, ErrorAction, Extensions, Filtered, HandlerResult,
-    KeyedPackage, ListenAddr, ListenOptions, Listener, Middleware, PackageError, PackageHandler,
-    PackageHandling, ProxyCommand, ProxyInfo, Server, ServerBuilder, ServerInfo, ServerOptions,
-    ServerStatus, Session, SessionContainer, SessionState, SessionStatus, Stream, StreamLayer,
-    TlsOptions, shutdown_signal,
+    KeyedPackage, ListenAddr, ListenOptions, Listener, ListenerFactory, Middleware, PackageError,
+    PackageHandler, PackageHandling, ProxyCommand, ProxyInfo, Server, ServerBuilder, ServerInfo,
+    ServerOptions, ServerStatus, Session, SessionContainer, SessionState, SessionStatus, Stream,
+    StreamLayer, TlsOptions, shutdown_signal,
 };
 pub use supersocket_server::{
     ConnectionFactory, ConnectionParts, FilterContext, FilterFactory, ListenerSetup,
@@ -92,4 +95,8 @@ pub mod prelude {
 
     #[cfg(feature = "client")]
     pub use supersocket_client::{ClientSender, EasyClient};
+    #[cfg(feature = "kcp")]
+    pub use supersocket_kcp::KcpServerBuilderExt;
+    #[cfg(feature = "udp")]
+    pub use supersocket_udp::UdpServerBuilderExt;
 }

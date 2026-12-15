@@ -271,3 +271,71 @@ async fn stop_accepting_keeps_serving_existing_udp_sessions_until_shutdown() {
     timeout(WAIT, server.shutdown()).await.unwrap();
     assert_eq!(server.info().session_count(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_factory_binds_on_start_and_can_retry() {
+    use supersocket::udp::UdpListenerFactory;
+
+    let busy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = busy.local_addr().unwrap();
+    let server = echo()
+        .listen_udp(addr)
+        .listener_factory(UdpListenerFactory::new("127.0.0.1:0"))
+        .build()
+        .unwrap();
+
+    assert!(server.start().is_err());
+    drop(busy);
+    let addresses = server.start().unwrap();
+
+    assert_eq!(addresses[0], ListenAddr::Other(format!("udp://{addr}")));
+    assert_ne!(addresses[1], ListenAddr::Other("udp://127.0.0.1:0".into()));
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(
+        exchange(&peer, addr, "factory\r\n").await,
+        format!("factory from {}", peer.local_addr().unwrap())
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_udp_listener_preserves_routing_metadata_through_both_factories() {
+    use supersocket::ConnectionParts;
+
+    let (keys, mut observed) = mpsc::unbounded_channel();
+    let filters = keys.clone();
+    let server = Server::builder_with_context(move |context| {
+        filters
+            .send((
+                "filter",
+                context.connection().transport_key::<u8>().copied(),
+            ))
+            .unwrap();
+        LineFilter::default()
+    })
+    .listener_factory(|| {
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        Ok(UdpListener::bind(address)?
+            .keyed_by(ByFirstByte)
+            .expose_key())
+    })
+    .connection_factory(move |stream: BoxStream, info: &ConnectionInfo| {
+        keys.send(("connection", info.transport_key::<u8>().copied()))
+            .unwrap();
+        std::future::ready(Ok(ConnectionParts::from_stream(stream)))
+    })
+    .on_package(async |session, package| {
+        session.send(format!("{}\r\n", package.text)).await?;
+        Ok(())
+    })
+    .build()
+    .unwrap();
+    let address = server.start().unwrap()[0].to_string();
+    let address = address.strip_prefix("udp://").unwrap().parse().unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    assert_eq!(exchange(&peer, address, "abc\r\n").await, "abc");
+    assert_eq!(observed.try_recv(), Ok(("connection", Some(b'a'))));
+    assert_eq!(observed.try_recv(), Ok(("filter", Some(b'a'))));
+    server.shutdown().await;
+}

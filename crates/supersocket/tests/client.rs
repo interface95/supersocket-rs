@@ -343,6 +343,71 @@ async fn dropping_every_sender_closes_a_receiving_client() {
     server.shutdown().await;
 }
 
+struct InMemoryTransport;
+
+impl Connector for InMemoryTransport {
+    async fn connect(
+        &self,
+        target: &Endpoint,
+        previous: Option<Connection>,
+    ) -> io::Result<Connection> {
+        assert!(previous.is_none());
+        let (stream, mut peer) = tokio::io::duplex(128);
+        peer.write_all(format!("{}\r\n", target.port()).as_bytes())
+            .await?;
+        Ok(Connection::new(stream))
+    }
+}
+
+struct CheckLayer;
+
+impl Connector for CheckLayer {
+    async fn connect(&self, _: &Endpoint, previous: Option<Connection>) -> io::Result<Connection> {
+        let (stream, local, peer) = previous.expect("transport must run first").into_parts();
+        assert!(peer.is_none());
+        Ok(Connection::from_parts(
+            stream,
+            local,
+            Some(([127, 0, 0, 1], 42).into()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn custom_transport_opens_each_connection_before_the_layers() {
+    let builder = EasyClient::builder(LineFilter::default)
+        .connector(CheckLayer)
+        .transport(InMemoryTransport);
+
+    let mut first = builder.connect("memory.invalid:1").await.unwrap();
+    let mut second = builder.clone().connect("memory.invalid:2").await.unwrap();
+
+    assert_eq!(first.peer_addr(), Some(([127, 0, 0, 1], 42).into()));
+    assert_eq!(receive_text(&mut first).await.as_deref(), Some("1"));
+    assert_eq!(receive_text(&mut second).await.as_deref(), Some("2"));
+}
+
+#[tokio::test]
+async fn combining_a_proxy_and_a_transport_fails_before_dialing() {
+    struct NeverDial;
+
+    impl Connector for NeverDial {
+        async fn connect(&self, _: &Endpoint, _: Option<Connection>) -> io::Result<Connection> {
+            panic!("conflicting connectors must not run");
+        }
+    }
+
+    let builder = EasyClient::builder(LineFilter::default);
+    for client in [
+        builder.clone().proxy(NeverDial).transport(NeverDial),
+        builder.transport(NeverDial).proxy(NeverDial),
+    ] {
+        let error = client.connect("memory.invalid:1").await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
 /// Opens every connection on a stream whose writes never finish, so the client's writer is stuck
 /// until the close timeout cancels it.
 struct StallConnector;

@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use supersocket::{prelude::*, udp::UdpListener};
+use supersocket::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
         .configure(|options| options.idle_session_timeout = Some(Duration::from_secs(60)))
-        .listener(UdpListener::bind("0.0.0.0:4040".parse()?)?)
+        .listen_udp("0.0.0.0:4040")
         .build()?
         .run()
         .await?;

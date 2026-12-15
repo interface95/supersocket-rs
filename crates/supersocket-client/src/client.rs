@@ -61,6 +61,7 @@ type FilterFactory<P> = Arc<dyn Fn() -> BoxFilter<P> + Send + Sync>;
 pub struct ClientBuilder<P> {
     filter: FilterFactory<P>,
     tcp: TcpConnector,
+    transport: Option<Arc<dyn DynConnector>>,
     proxy: Option<Arc<dyn DynConnector>>,
     layers: Vec<Arc<dyn DynConnector>>,
     options: ClientOptions,
@@ -71,6 +72,7 @@ impl<P> Clone for ClientBuilder<P> {
         Self {
             filter: self.filter.clone(),
             tcp: self.tcp.clone(),
+            transport: self.transport.clone(),
             proxy: self.proxy.clone(),
             layers: self.layers.clone(),
             options: self.options.clone(),
@@ -79,7 +81,19 @@ impl<P> Clone for ClientBuilder<P> {
 }
 
 impl<P: Send + 'static> ClientBuilder<P> {
+    /// Opens each connection with `transport` instead of the default TCP connector.
+    /// It receives `None` as its previous connection and runs before all layers added with
+    /// [`connector`](Self::connector). Configure socket options on the transport itself.
+    ///
+    /// Setting both a transport and a [`proxy`](Self::proxy) makes [`connect`](Self::connect)
+    /// return [`io::ErrorKind::InvalidInput`] before either connector runs.
+    pub fn transport(mut self, transport: impl Connector) -> Self {
+        self.transport = Some(Arc::new(transport));
+        self
+    }
+
     /// Connects through `proxy` instead of directly, like setting `EasyClient.Proxy`.
+    /// Cannot be combined with [`transport`](Self::transport).
     pub fn proxy(mut self, proxy: impl Connector) -> Self {
         self.proxy = Some(Arc::new(proxy));
         self
@@ -98,13 +112,14 @@ impl<P: Send + 'static> ClientBuilder<P> {
         self
     }
 
-    /// Binds the socket to `address` before connecting. Not used when connecting through a proxy.
+    /// Binds the default TCP socket to `address`. Ignored with a custom transport or proxy.
     pub fn local_addr(mut self, address: SocketAddr) -> Self {
         self.tcp = self.tcp.local_addr(address);
         self
     }
 
-    /// Whether to disable Nagle's algorithm when connecting directly. Default: `true`.
+    /// Whether to disable Nagle's algorithm on the default TCP socket. Default: `true`.
+    /// Ignored with a custom transport or proxy.
     pub fn no_delay(mut self, no_delay: bool) -> Self {
         self.tcp = self.tcp.no_delay(no_delay);
         self
@@ -126,11 +141,17 @@ impl<P: Send + 'static> ClientBuilder<P> {
     /// [`Endpoint`](crate::Endpoint).
     pub async fn connect(&self, target: impl ToEndpoint) -> io::Result<EasyClient<P>> {
         let target = target.to_endpoint()?;
-        // The proxy or the TCP connector, then the layers, like `EasyClient.GetConnector`.
-        let first: &dyn DynConnector = match &self.proxy {
-            Some(proxy) => &**proxy,
-            None => &self.tcp,
+        let first: &dyn DynConnector = match (self.transport.as_deref(), self.proxy.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a custom transport and a proxy cannot both open the connection",
+                ));
+            }
+            (Some(first), None) | (None, Some(first)) => first,
+            (None, None) => &self.tcp,
         };
+
         let layers = self.layers.iter().map(|layer| &**layer);
         let connecting = connect_through(std::iter::once(first).chain(layers), &target, None);
         let connection = tokio::time::timeout(self.options.connect_timeout, connecting)
@@ -170,6 +191,7 @@ impl<P: Send + 'static> EasyClient<P> {
         ClientBuilder {
             filter: Arc::new(move || Box::new(make_filter())),
             tcp: TcpConnector::new(),
+            transport: None,
             proxy: None,
             layers: Vec::new(),
             options: ClientOptions::default(),

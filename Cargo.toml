@@ -20,11 +20,13 @@ supersocket-client = { path = "crates/supersocket-client", version = "0.1.0" }
 supersocket-server = { path = "crates/supersocket-server", version = "0.1.0" }
 supersocket-websocket = { path = "crates/supersocket-websocket", version = "0.1.0" }
 supersocket-udp = { path = "crates/supersocket-udp", version = "0.1.0" }
+supersocket-kcp = { path = "crates/supersocket-kcp", version = "0.1.0" }
 supersocket-http = { path = "crates/supersocket-http", version = "0.1.0" }
 
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 awhile = { version = "0.9", default-features = false }
 bytes = "1.10"
+kcp-core = "0.3.1"
 memchr = "2.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"

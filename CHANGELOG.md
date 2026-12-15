@@ -68,10 +68,13 @@ The first release.
   bytes on detach. Transport read panics follow the normal session cleanup path.
 - Session closure cancels a blocked error callback. A successful detach immediately rejects
   new and waiting sends while the writer drains previously accepted data.
+- `ServerBuilder::listener_factory` accepts a `ListenerFactory` or closure, binds at startup
+  and releases newly bound listeners on rollback. Pre-bound listeners remain available for retry.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
 - `UdpListener::expose_key` optionally forwards the routing key to the connection metadata.
+- `listen_udp` registers a `UdpListenerFactory` for deferred binding.
 - `UdpListener` serves datagrams as sessions, keyed by a `SessionKey`, by default the peer's
   address; one socket, a virtual connection per session. A receive task of its own keeps the
   sessions going while the server waits for a connection slot, replies follow a peer that moved,
@@ -82,6 +85,15 @@ The first release.
   exits, existing streams can drain queued datagrams and then observe EOF.
 - The UDP listener keeps existing sessions and accepts new peers after transient receive
   errors. It retries once immediately and backs off on consecutive errors.
+
+### KCP (`supersocket-kcp`, feature `kcp`)
+
+- `listen_kcp`, `KcpListenerFactory` and `KcpListener` serve reliable streams over UDP.
+  Sessions have bounded queues, independent retransmission and keep-alive timers, and can drain
+  after `stop_accepting`. Standard KCP and the .NET SuperSocket.Kcp hello are supported.
+  The shared socket retries transient receive errors with the same backoff as UDP.
+- `KcpConnector` opens KCP streams with the `client` feature. See the `kcp_echo_server`
+  and `kcp_echo_client` examples.
 
 ### HTTP (`supersocket-http`, feature `http`)
 
@@ -96,6 +108,8 @@ The first release.
 
 ### Client (`supersocket-client`)
 
+- `ClientBuilder::transport` selects a custom opener before the connector layers.
+  Combining it with `proxy` fails before dialing.
 - `EasyClient` with reusable builders and connector chains: TCP, TLS, HTTP CONNECT, SOCKS4 and
   SOCKS5 proxies (feature `proxy`), and gzip; receiving by pulling or through a handler.
 - Proxy connectors laid out like SuperSocket's: `HttpConnector`, `Socks4Connector` and

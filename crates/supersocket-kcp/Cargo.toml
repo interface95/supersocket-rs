@@ -1,0 +1,31 @@
+[package]
+name = "supersocket-kcp"
+description = "Reliable KCP streams over UDP for supersocket-rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+client = ["dep:supersocket-client"]
+
+[dependencies]
+supersocket-server.workspace = true
+supersocket-client = { workspace = true, optional = true }
+bytes.workspace = true
+kcp-core.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -60,6 +60,8 @@ async fn main() -> Result<(), supersocket::Error> {
   hand its connection back for another protocol to take over.
 - **UDP**: a listener that turns datagrams into sessions keyed by their sender, so filters,
   commands and middleware work over UDP too.
+- **KCP** provides reliable, ordered byte streams over UDP with standard KCP or the
+  SuperSocket.Kcp hello handshake.
 - **HTTP/1.1**: a request filter with keep-alive and chunked bodies, responses, and Server-Sent
   Events, for services that speak HTTP next to their own protocol.
 - **Configuration** from TOML or JSON files with environment overrides, **tracing** for logs,
@@ -71,7 +73,7 @@ Until the first release, depend on the repository:
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # optional features: "tls", "config", "client", "proxy", "websocket", "deflate", "gzip", "codec", "json", "udp", "http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # optional features: "tls", "config", "client", "proxy", "websocket", "deflate", "gzip", "codec", "json", "udp", "kcp", "http"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -91,6 +93,8 @@ cargo run --example websocket_echo_server --features websocket
 cargo run --example websocket_chat --features websocket
 cargo run --example websocket_client --features websocket,client   # with websocket_echo_server running
 cargo run --example udp_echo_server --features udp     # nc -u 127.0.0.1 4040
+cargo run --example kcp_echo_server --features kcp
+cargo run --example kcp_echo_client --features kcp,client  # with kcp_echo_server running
 cargo run --example http_server --features http        # curl -N http://127.0.0.1:8080/events
 cargo run --example switch_protocol    # the first line chooses TEXT or BINARY
 cargo run --example stdio_server       # commands on standard input and output
@@ -364,6 +368,11 @@ To start closing immediately and wait later, call `sender.start_close()` and the
 The connection is built by a chain of connectors, like SuperSocket's `IConnector`: the first
 one opens it, later ones wrap it.
 
+Use `.transport(opener)` to replace the default TCP connector. Layers registered with
+`.connector(...)` still wrap the resulting connection in order. Setting both `.transport(...)`
+and `.proxy(...)` returns `InvalidInput` before dialing. The builder's `local_addr` and
+`no_delay` apply only to default TCP. Configure custom socket options on the opener itself.
+
 ```rust
 EasyClient::builder(LineFilter::default)
     .proxy(Socks5Connector::new("127.0.0.1:1080")?.credentials("user", "secret")) // feature "proxy"
@@ -624,6 +633,11 @@ Server::builder(LineFilter::default)
     .listener(my_listener)        // anything implementing `Listener`
 ```
 
+Use `.listener_factory(factory)` to bind at `start()`. A `ListenerFactory` or a closure
+returning `io::Result<L>` creates a fresh listener on each startup attempt. Failed startup
+releases those listeners and keeps pre-bound instances passed to `.listener(...)` for retry.
+Addresses are reported in registration order after the built-in TCP and Unix endpoints.
+
 Connections can also be handed to a running server one by one, such as stdin and stdout joined
 with `tokio::io::join`, as in the [`stdio_server`](crates/supersocket/examples/stdio_server.rs)
 example, or a connection an HTTP server upgraded. It becomes a session like the others:
@@ -701,8 +715,51 @@ of up to 100 ms. A successful receive resets the delay.
 Server::builder(LineFilter::default)
     .on_package(echo)
     .configure(|options| options.idle_session_timeout = Some(Duration::from_secs(60)))
-    .listener(UdpListener::bind("0.0.0.0:4040".parse()?)?)
+    .listen_udp("0.0.0.0:4040")
 ```
+
+### KCP
+
+Enable `kcp` for the server and add `client` for `KcpConnector`. The prelude includes
+`KcpServerBuilderExt` and, with `udp`, `UdpServerBuilderExt`. These register
+`KcpListenerFactory` and `UdpListenerFactory` respectively. TCP and KCP can share a port
+number because KCP binds UDP. Give a raw UDP listener a separate UDP port.
+
+```rust
+use supersocket::{kcp::{KcpConfig, KcpConnector}, prelude::*};
+
+let config = KcpConfig::default().mtu(1200);
+let server = Server::builder(LineFilter::default)
+    .listen_kcp("127.0.0.1:4040", config.clone())
+    .on_package(async |session, package| {
+        session.send(format!("{}\r\n", package.text)).await?;
+        Ok(())
+    })
+    .build()?;
+server.start()?;
+
+let mut client = EasyClient::builder(LineFilter::default)
+    .transport(KcpConnector::new(config))
+    .connect("127.0.0.1:4040").await?;
+client.send("hello\r\n").await?;
+let reply = client.receive().await?;
+client.close().await;
+server.shutdown().await;
+```
+
+- In `Standard` mode the client chooses a fresh conversation ID, or you can set a nonzero
+  ID with `KcpConnector::conv`. Connecting opens a local socket. Send first to open a server
+  session, and use a response deadline when you need to confirm reachability.
+- For .NET SuperSocket.Kcp, use `.handshake(KcpHandshake::SuperSocket)` on both ends, or append
+  `-- supersocket` to both example commands. The client retries a 24-byte hello (command
+  `0x80`, conversation zero) until the server assigns an ID or the handshake times out.
+  Neither mode authenticates the peer or encrypts traffic.
+- Use the same application framing on both ends. The send queue batches writes and KCP
+  handles segmentation, ordering and retransmission. A completed send does not confirm
+  application delivery. Allow time for outstanding ACKs in `close_timeout`.
+- The listener limits pending sessions to 64 by default. A busy route can drop a datagram
+  before KCP acknowledges it. Active streams keep receiving after `stop_accepting()`.
+  A peer silent for three keep-alive intervals expires (90 seconds by default).
 
 ### HTTP
 

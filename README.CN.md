@@ -48,6 +48,7 @@ async fn main() -> Result<(), supersocket::Error> {
   HTTP 升级后的连接也能交给服务端处理；连接还可以套上**流包装层**，比如内置的 gzip 压缩。会话也可以把连接交还出来，
   让另一个协议接管。
 - **UDP**：一个监听器把数据报按发送方分成会话，过滤器、命令和中间件在 UDP 上照常工作。
+- **KCP** 在 UDP 上提供可靠有序的字节流，支持标准 KCP 和 SuperSocket.Kcp 的 Hello 握手。
 - **HTTP/1.1**：请求过滤器支持 keep-alive 和分块正文，附带响应类型和 Server-Sent Events，适合在自己的协议之外再提供 HTTP 接口。
 - **配置**可以从 TOML 或 JSON 文件读取，并用环境变量覆盖；日志用 **tracing**；收到 Ctrl+C 或 SIGTERM 时优雅关闭。
 
@@ -57,7 +58,7 @@ async fn main() -> Result<(), supersocket::Error> {
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"json"、"udp"、"http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"json"、"udp"、"kcp"、"http"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -77,6 +78,8 @@ cargo run --example websocket_echo_server --features websocket
 cargo run --example websocket_chat --features websocket
 cargo run --example websocket_client --features websocket,client   # 先运行 websocket_echo_server
 cargo run --example udp_echo_server --features udp     # nc -u 127.0.0.1 4040
+cargo run --example kcp_echo_server --features kcp
+cargo run --example kcp_echo_client --features kcp,client  # 先运行 kcp_echo_server
 cargo run --example http_server --features http        # curl -N http://127.0.0.1:8080/events
 cargo run --example switch_protocol    # 第一行选择 TEXT 或 BINARY
 cargo run --example stdio_server       # 在标准输入输出上跑命令
@@ -328,6 +331,10 @@ sender.close().await; // 先把队列里的数据发完，最多等 close_timeou
 
 连接由一串连接器建立，对应 SuperSocket 的 `IConnector`：第一个负责打开连接，后面的依次往外包一层。
 
+用 `.transport(opener)` 替换默认的 TCP 连接器，`.connector(...)` 注册的包装层仍按顺序执行。
+同时设置 `.transport(...)` 和 `.proxy(...)` 时，客户端会在拨号前返回 `InvalidInput`。
+构建器上的 `local_addr` 和 `no_delay` 只配置默认 TCP。自定义传输的套接字选项由连接器自己管理。
+
 ```rust
 EasyClient::builder(LineFilter::default)
     .proxy(Socks5Connector::new("127.0.0.1:1080")?.credentials("user", "secret")) // 需要 "proxy" feature
@@ -558,6 +565,11 @@ Server::builder(LineFilter::default)
     .listener(my_listener)        // 任何实现了 `Listener` 的类型
 ```
 
+使用 `.listener_factory(factory)` 可以推迟到 `start()` 时再绑定端口。工厂可以实现 `ListenerFactory`，
+也可以是返回 `io::Result<L>` 的闭包。每次启动都会重新创建监听器。启动失败会释放本次创建的监听器，
+并保留通过 `.listener(...)` 传入的已绑定实例供下次重试。返回的地址列表先列出内置的 TCP 和 Unix 端点，
+随后按注册顺序列出自定义监听器。
+
 连接也可以一个一个交给运行中的服务端，比如用 `tokio::io::join` 拼起来的 stdin/stdout（见
 [`stdio_server`](crates/supersocket/examples/stdio_server.rs) 示例），或者 HTTP 服务端升级后的连接。
 它会和其他会话一样：经过中间件、进入会话容器、随服务端关闭而关闭。服务端也可以完全不配置监听地址。
@@ -620,8 +632,46 @@ Server::builder(LineFilter::default)
 Server::builder(LineFilter::default)
     .on_package(echo)
     .configure(|options| options.idle_session_timeout = Some(Duration::from_secs(60)))
-    .listener(UdpListener::bind("0.0.0.0:4040".parse()?)?)
+    .listen_udp("0.0.0.0:4040")
 ```
+
+### KCP
+
+服务端开启 `kcp`，客户端再开启 `client` 即可使用 `KcpConnector`。`prelude` 按功能开关导出
+`KcpServerBuilderExt` 和 `UdpServerBuilderExt`，分别注册 `KcpListenerFactory` 与 `UdpListenerFactory`。
+KCP 使用 UDP，可以与 TCP 使用相同的端口号。普通 UDP 监听器需要另选一个 UDP 端口。
+
+```rust
+use supersocket::{kcp::{KcpConfig, KcpConnector}, prelude::*};
+
+let config = KcpConfig::default().mtu(1200);
+let server = Server::builder(LineFilter::default)
+    .listen_kcp("127.0.0.1:4040", config.clone())
+    .on_package(async |session, package| {
+        session.send(format!("{}\r\n", package.text)).await?;
+        Ok(())
+    })
+    .build()?;
+server.start()?;
+
+let mut client = EasyClient::builder(LineFilter::default)
+    .transport(KcpConnector::new(config))
+    .connect("127.0.0.1:4040").await?;
+client.send("hello\r\n").await?;
+let reply = client.receive().await?;
+client.close().await;
+server.shutdown().await;
+```
+
+- 默认的 `Standard` 模式由客户端生成会话标识，也可通过 `KcpConnector::conv` 指定非零值。
+  `connect()` 成功只表示本地套接字已就绪。客户端先发数据，服务端才会创建会话。需要确认对端在线时，请为响应设置超时。
+- 与 .NET SuperSocket.Kcp 对接时，双方选择 `.handshake(KcpHandshake::SuperSocket)`，或在两个示例命令后都追加
+  `-- supersocket`。客户端重复发送 24 字节的 Hello（命令字 `0x80`，会话标识为零），直到收到服务端分配的标识或握手超时。
+  两种模式均不提供身份认证和加密。
+- 两端需要使用一致的业务分帧规则。发送队列会合并写入，KCP 负责分段、排序和重传。发送成功不代表对端业务已处理。
+  关闭时请用 `close_timeout` 为未确认的数据留出时间。
+- 监听器默认最多缓存 64 个待接入会话。单个会话繁忙时，接收任务可在 KCP 确认前丢弃数据报。
+  `stop_accepting()` 后已有会话继续收发。连续三个保活周期没有收到对端数据时会断开，默认共 90 秒。
 
 ### HTTP
 
