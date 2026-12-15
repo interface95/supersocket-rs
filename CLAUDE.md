@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+If the import below is missing from context, read the repository root's `AGENTS.md` before
+starting work. Delegate large tasks to subagents. Use a fresh worktree for each bug fix or
+large task. For each task worktree, open or update the pull request after verification
+and independent review unless the user requested local-only work. Remove the worktree
+once the merge is confirmed and the worktree is clean.
+
+@./AGENTS.md
+
 ## What this is
 
 supersocket-rs: a socket server framework on tokio that follows the architecture of .NET
