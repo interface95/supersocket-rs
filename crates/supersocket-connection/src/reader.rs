@@ -1,4 +1,4 @@
-use std::{fmt, future::poll_fn, io, mem::MaybeUninit, pin::Pin, task::Poll};
+use std::{any::Any, fmt, future::poll_fn, io, mem::MaybeUninit, pin::Pin, task::Poll};
 
 use bytes::{BufMut, BytesMut};
 use supersocket_proto::{BoxFilter, ProtocolError};
@@ -152,6 +152,15 @@ where
     /// Returns the next package if it has already been received, without reading. `Ok(None)`
     /// means more data is needed.
     pub fn try_next(&mut self) -> Result<Option<P>, ReadError> {
+        self.try_next_with_context(None)
+    }
+
+    /// Like [`try_next`](Self::try_next), passing the state already installed on the
+    /// initial filter to any new filters selected during this call.
+    pub fn try_next_with_context(
+        &mut self,
+        state: Option<&dyn Any>,
+    ) -> Result<Option<P>, ReadError> {
         let limit = self.options.max_package_length;
         while !self.buf.is_empty() {
             let available = limit.saturating_sub(self.consumed);
@@ -162,7 +171,7 @@ where
             // as fill(), keeping the rest out of reach until earlier bytes are consumed.
             let tail = (self.buf.len() > available).then(|| self.buf.split_off(available));
             let before = self.buf.len();
-            let step = catch_panic_sync(|| decode_step(&mut self.filter, &mut self.buf));
+            let step = catch_panic_sync(|| decode_step(&mut self.filter, &mut self.buf, state));
             let remaining = self.buf.len();
             let more_buffered = tail.is_some();
             if let Some(tail) = tail {
@@ -227,11 +236,16 @@ enum Step<P> {
 fn decode_step<P: Send + 'static>(
     filter: &mut BoxFilter<P>,
     buf: &mut BytesMut,
+    state: Option<&dyn Any>,
 ) -> Result<Step<P>, ProtocolError> {
     let package = filter.filter(buf)?;
     let switched = match filter.next_filter() {
-        Some(next) => {
+        Some(mut next) => {
             filter.reset();
+            if let Some(state) = state {
+                next.set_context(state);
+            }
+
             *filter = next;
             true
         }

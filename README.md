@@ -141,6 +141,19 @@ The decoders of the built-in filters may be closures with state, such as a text 
 the `codec` feature, `CodecFilter` runs any `tokio_util::codec::Decoder`, such as
 `LengthDelimitedCodec`, as a pipeline filter.
 
+Use `Server::builder_with_context` to choose framing per connection. The server creates the
+session state first. The factory can read `ctx.session_id()`, `ctx.connection()` and
+`ctx.state::<S>()`. For different filter types producing the same package `P`, implement
+`FilterFactory<P>` and use `Server::builder_with_factory`. The initial filter and every filter
+selected by `next_filter` receive the same session state through `PipelineFilter::set_context`.
+
+```rust
+Server::builder_with_context(|ctx| {
+    let end = if ctx.connection().local_addr().port() == 4040 { "##" } else { "\r\n" };
+    TerminatorFilter::new(end, TextPackage::decode)
+})
+```
+
 ### Commands and filters
 
 ```rust
@@ -249,6 +262,14 @@ session.server().sessions().for_each(|other| {
 Session state is created with `Default` by `.session::<S>()`, or from the connection, such as
 its address or TLS client certificate, by `.session_with(|connection| S { .. })`.
 
+After choosing the state type, use `.session_store(store)` to replace the default in-memory
+store. A `SessionStore<S>` provides synchronous insert, removal, lookup by ID and iteration.
+Keep blocking I/O out of these calls. The server manages publication, counts and cleanup.
+After authenticating a connected session, call `session.bind_key(device_id)` to look it up with
+`server.info().sessions().get_by_key(device_id)`. Each session can own one key. The latest
+binding wins and closing the previous owner leaves the new binding intact. Call
+`session.unbind_key()` to release it explicitly.
+
 `send_with` encodes a reply straight into the send buffer, like SuperSocket's `SendAsync` with a
 `PipeWriter` action, and `send_fmt!` formats one there without a `String` in between.
 `session.status()` tells whether a session is connecting, connected, closing or closed.
@@ -279,6 +300,12 @@ By default the packages of a session are handled one at a time, in order. In con
 to `max_in_flight` packages of a session run at the same time on the runtime's worker threads.
 Once the session starts closing, `on_error` may be skipped or cancelled while waiting for a reply
 to enter the send queue. Use a drop guard for cleanup that must always run.
+
+Install a shared `PackageHandlingScheduler` with `.package_handling_scheduler(policy)`, for
+example to limit active handlers across all sessions. Inspect `task.session()` and
+`task.package()`, then call `task.run().await` to execute the handler once. Handshake packages
+bypass the scheduler. Waiting and handling share `package_handling_timeout`. Closing a session
+cancels queued work. In concurrent mode packages can reach the scheduler out of order.
 
 `idle_session_timeout` closes sessions that neither received nor sent anything for that long, so
 a session that only pushes data, such as a Server-Sent Events stream, stays open.
@@ -369,6 +396,11 @@ Enable the `websocket` feature. The WebSocket server runs on the same core: its 
 filter reads the HTTP upgrade request and switches to the frame filter, and a session counts as
 connected once its handshake is complete, so broadcasts never reach a connection that is still
 upgrading. Listeners with TLS give `wss://`.
+
+`WebSocketBuilder` also accepts a connection factory, a session store and a package scheduler.
+It applies `configure_listeners` to the final listener list at build time. The scheduler sees
+only complete text and binary messages via `task.package().message()`. The protocol layer handles
+handshakes, control frames and incomplete fragments.
 
 ```rust
 use supersocket::websocket::{Accept, Rejection, WebSocketServer};
@@ -631,6 +663,18 @@ EasyClient::builder(LineFilter::default).connector(GzipConnector)
 
 Implement `StreamLayer` for your own layers, such as accounting or another encryption.
 
+Use `.listen_with` for a single port or `.configure_listeners` to customize the TCP and Unix
+listeners already in the options. After TLS, global layers run first, then listener-specific
+layers. A `ConnectionFactory` can then create independent read and write halves. A local factory
+overrides the global one. All these steps share the handshake timeout. The global factory also
+applies to custom listeners and `serve_connection`.
+
+```rust
+Server::builder(LineFilter::default)
+    .listen_with("127.0.0.1:4040", |setup| setup.stream_layer(GzipLayer))
+    .listen("127.0.0.1:4041")
+```
+
 ### UDP
 
 With the `udp` feature, `UdpListener` serves datagrams as sessions, like SuperSocket's
@@ -639,6 +683,10 @@ delivered to it, and what the session sends goes back to the peer as datagrams. 
 belong together is decided by a `SessionKey`, by default the peer's address, like SuperSocket's
 `IUdpSessionIdentifierProvider`. Peers never say goodbye on UDP, so set `idle_session_timeout`
 to close sessions that went silent.
+
+Call `.expose_key()` after `.keyed_by(...)` to read a routing key of type `T` through
+`ConnectionInfo::transport_key::<T>()` in the factories. The key may come from the peer.
+Authenticate it before binding an application identity.
 
 A task of its own receives the datagrams, so the sessions go on while the server waits for a
 connection slot for a new peer; that peer's first datagram is lost then, as a network would lose

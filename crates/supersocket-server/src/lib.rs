@@ -26,8 +26,10 @@ mod command;
 #[cfg(feature = "config")]
 mod config;
 mod connection;
+mod connection_factory;
 mod error;
 mod extensions;
+mod filter_factory;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
@@ -39,6 +41,7 @@ mod listener;
 mod middleware;
 mod options;
 mod proxy_protocol;
+mod scheduler;
 mod server;
 mod session;
 #[cfg(feature = "tls")]
@@ -47,8 +50,10 @@ mod tls;
 pub use command::{AsyncCommand, AsyncCommandExt, CommandFilter, Commands, Filtered, KeyedPackage};
 #[cfg(feature = "config")]
 pub use config::ConfigError;
+pub use connection_factory::{ConnectionFactory, ConnectionParts, ListenerSetup};
 pub use error::{BoxError, Error, HandlerResult};
 pub use extensions::Extensions;
+pub use filter_factory::{FilterContext, FilterFactory};
 #[cfg(feature = "json")]
 #[doc(hidden)]
 pub use json::decode as decode_json_body;
@@ -61,13 +66,14 @@ pub use listener::{ListenAddr, Listener};
 pub use middleware::Middleware;
 pub use options::{ListenOptions, PackageHandling, ServerOptions, TlsOptions};
 pub use proxy_protocol::{ProxyCommand, ProxyInfo};
+pub use scheduler::{PackageHandlingScheduler, PackageTask};
 pub use server::{
     ErrorAction, PackageError, PackageHandler, Server, ServerBuilder, ServerInfo, ServerStatus,
     shutdown_signal,
 };
 pub use session::{
     CloseReason, ConnectionInfo, Detached, Detaching, Session, SessionContainer, SessionState,
-    SessionStatus,
+    SessionStatus, SessionStore,
 };
 pub use supersocket_connection::{BoxStream, Stream};
 #[cfg(feature = "tls")]

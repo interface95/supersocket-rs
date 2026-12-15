@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    any::Any,
     fmt,
     future::Future,
     io,
@@ -7,7 +7,7 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -24,6 +24,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{BoxError, extensions::Extensions, proxy_protocol::ProxyInfo, server::ServerInfo};
+
+#[path = "session_store.rs"]
+mod session_store;
+pub use session_store::{SessionContainer, SessionStore};
 
 /// Why a session was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,6 +157,7 @@ pub struct ConnectionInfo {
     pub(crate) local_addr: SocketAddr,
     pub(crate) secure: bool,
     pub(crate) proxy: Option<Box<ProxyInfo>>,
+    transport_key: Option<Arc<dyn Any + Send + Sync>>,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<Box<crate::TlsInfo>>,
 }
@@ -166,6 +171,7 @@ impl ConnectionInfo {
             local_addr,
             secure: false,
             proxy: None,
+            transport_key: None,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -175,6 +181,18 @@ impl ConnectionInfo {
     pub fn secure(mut self, secure: bool) -> Self {
         self.secure = secure;
         self
+    }
+
+    /// Attaches or replaces the transport's routing key, available to session and filter
+    /// factories. A routing key is untrusted input and never binds an application identity.
+    pub fn with_transport_key<T: Any + Send + Sync>(mut self, key: T) -> Self {
+        self.transport_key = Some(Arc::new(key));
+        self
+    }
+
+    /// The transport's routing key, if present and of type `T`.
+    pub fn transport_key<T: Any>(&self) -> Option<&T> {
+        self.transport_key.as_deref()?.downcast_ref()
     }
 
     /// Address of the peer.
@@ -761,84 +779,6 @@ impl Future for Detaching {
 impl fmt::Debug for Detaching {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Detaching")
-    }
-}
-
-/// The sessions of a server, available through [`ServerInfo::sessions`].
-pub struct SessionContainer<S> {
-    sessions: RwLock<HashMap<u64, Session<S>>>,
-}
-
-impl<S> Default for SessionContainer<S> {
-    fn default() -> Self {
-        Self {
-            sessions: RwLock::default(),
-        }
-    }
-}
-
-impl<S> SessionContainer<S> {
-    /// The session with the given id.
-    pub fn get(&self, id: u64) -> Option<Session<S>> {
-        self.sessions.read().unwrap().get(&id).cloned()
-    }
-
-    /// Number of connected sessions.
-    pub fn count(&self) -> usize {
-        self.sessions.read().unwrap().len()
-    }
-
-    /// A snapshot of the sessions matching `criteria`; no lock is held while you use them.
-    pub fn find(&self, criteria: impl Fn(&Session<S>) -> bool) -> Vec<Session<S>> {
-        self.sessions
-            .read()
-            .unwrap()
-            .values()
-            .filter(|&session| criteria(session))
-            .cloned()
-            .collect()
-    }
-
-    /// A snapshot of all sessions.
-    pub fn all(&self) -> Vec<Session<S>> {
-        self.sessions.read().unwrap().values().cloned().collect()
-    }
-
-    /// Runs `f` on every session without taking a snapshot. `f` runs while the container is
-    /// locked, so it must be quick, must not wait, and must not call back into the container
-    /// (such as [`get`](Self::get), [`find`](Self::find) or [`all`](Self::all)), which would
-    /// deadlock. Sending through a session is fine: for broadcasts, pair it with
-    /// [`Session::try_send`], which skips sessions whose send buffer is full. For anything that
-    /// needs to look sessions up, take a snapshot with [`all`](Self::all) or [`find`](Self::find)
-    /// first.
-    pub fn for_each(&self, mut f: impl FnMut(&Session<S>)) {
-        for session in self.sessions.read().unwrap().values() {
-            f(session);
-        }
-    }
-
-    pub(crate) fn try_add(&self, session: &Session<S>) -> bool {
-        // A broadcast may have held the read lock while the session was cancelled.
-        let mut sessions = self.sessions.write().unwrap();
-        if session.is_closed() {
-            return false;
-        }
-
-        session.mark_connected();
-        sessions.insert(session.id(), session.clone());
-        true
-    }
-
-    pub(crate) fn remove(&self, id: u64) {
-        self.sessions.write().unwrap().remove(&id);
-    }
-}
-
-impl<S> fmt::Debug for SessionContainer<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SessionContainer")
-            .field("count", &self.count())
-            .finish()
     }
 }
 

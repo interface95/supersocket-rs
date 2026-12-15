@@ -130,6 +130,10 @@ name = "udp"
 required-features = ["udp"]
 
 [[test]]
+name = "udp_identity"
+required-features = ["udp"]
+
+[[test]]
 name = "http"
 required-features = ["http"]
 

@@ -1,3 +1,5 @@
+use std::any::Any;
+
 use bytes::BytesMut;
 
 use crate::ProtocolError;
@@ -13,6 +15,11 @@ use crate::ProtocolError;
 pub trait PipelineFilter: Send + 'static {
     /// The package type this filter produces.
     type Package: Send + 'static;
+
+    /// Receives the per-connection state when the server installs this filter, including
+    /// after a protocol switch. Use `state.downcast_ref::<MyState>()` and clone just the
+    /// shared fields needed by the decoder. Standalone readers need not supply a context.
+    fn set_context(&mut self, _state: &dyn Any) {}
 
     /// Tries to decode one package from the front of `buf`.
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Package>, ProtocolError>;
@@ -69,6 +76,10 @@ where
     N: FnMut() -> BoxFilter<F::Package> + Send + 'static,
 {
     type Package = F::Package;
+
+    fn set_context(&mut self, state: &dyn Any) {
+        self.inner.set_context(state);
+    }
 
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<F::Package>, ProtocolError> {
         let package = self.inner.filter(buf)?;

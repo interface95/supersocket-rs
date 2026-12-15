@@ -9,6 +9,14 @@ The first release.
 
 ### Server (`supersocket-server`, `supersocket-proto`, `supersocket-connection`)
 
+- `FilterFactory` and `Server::builder_with_context` can select a filter using connection
+  metadata and session state. Replacement filters receive the same state on protocol switches.
+- `ConnectionFactory` supplies independent reader and writer halves after stream setup.
+  `listen_with` and `configure_listeners` allow listener-specific layers and factory overrides.
+- A custom `SessionStore` can back the session container. Connected sessions can bind
+  application keys for lookup independently of their server-assigned IDs.
+- `PackageHandlingScheduler` controls application work across sessions within the existing
+  per-session limits and timeouts. Closing a session cancels queued work and blocked error callbacks.
 - Pipeline filters: lines, terminators, fixed size, fixed header with a length field, begin and
   end marks, and transparent; filters can switch mid-stream. Decoders may hold state.
   `CodecFilter` runs `tokio_util::codec` decoders (feature `codec`).
@@ -63,6 +71,7 @@ The first release.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
+- `UdpListener::expose_key` optionally forwards the routing key to the connection metadata.
 - `UdpListener` serves datagrams as sessions, keyed by a `SessionKey`, by default the peer's
   address; one socket, a virtual connection per session. A receive task of its own keeps the
   sessions going while the server waits for a connection slot, replies follow a peer that moved,
@@ -108,6 +117,8 @@ The first release.
 
 ### WebSocket (`supersocket-websocket`)
 
+- The builder accepts custom connection setup, session storage and message scheduling.
+  Control frames and incomplete fragments bypass application scheduling.
 - Server and client for RFC 6455 on the same core: subprotocols, handshake validation with
   custom response headers, pings with a pong timeout, and the closing handshake; interoperability
   tested against tungstenite.
