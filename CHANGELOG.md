@@ -71,6 +71,8 @@ The first release.
   shared socket. Existing sessions keep receiving after `Server::stop_accepting`.
 - A panicking session key callback drops only the affected datagram. When the receive task
   exits, existing streams can drain queued datagrams and then observe EOF.
+- The UDP listener keeps existing sessions and accepts new peers after transient receive
+  errors. It retries once immediately and backs off on consecutive errors.
 
 ### HTTP (`supersocket-http`, feature `http`)
 

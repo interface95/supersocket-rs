@@ -645,6 +645,10 @@ connection slot for a new peer; that peer's first datagram is lost then, as a ne
 it. Empty datagrams are ignored, and a reply larger than `max_send_size` (8 KiB by default) goes
 out as several datagrams.
 
+If a receive is interrupted or a peer causes a connection reset or refusal, the listener
+keeps existing sessions and retries immediately. Consecutive failures trigger a backoff
+of up to 100 ms. A successful receive resets the delay.
+
 ```rust
 Server::builder(LineFilter::default)
     .on_package(echo)

@@ -46,6 +46,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
@@ -260,23 +261,28 @@ impl<K: SessionKey> UdpListener<K> {
     /// Starts the task that receives the datagrams, the first time the server accepts.
     fn start_receiving(&mut self) -> &mut mpsc::Receiver<Opened<K::Key>> {
         if self.opened.is_none() {
-            let (opened, receiver) = mpsc::channel(OPENED_CAPACITY);
-            let receiving = Receiving {
-                socket: self.socket.clone(),
-                local_addr: self.local_addr,
-                keying: self.keying.take().expect("the receive task starts once"),
-                moving_peers: self.moving_peers,
-                sessions: self.sessions.clone(),
-                buf: vec![0; self.max_datagram_size],
-                queue_capacity: self.queue_capacity,
-                send_size: self.send_size,
-                next_generation: 0,
-                opened,
-            };
-            self.receiving = Some(Arc::new(ReceiveTask(tokio::spawn(receiving.run()))));
-            self.opened = Some(receiver);
+            let receiving = self.take_receiver().run(UdpSocket::recv_from);
+            self.receiving = Some(Arc::new(ReceiveTask(tokio::spawn(receiving))));
         }
+
         self.opened.as_mut().expect("just started")
+    }
+
+    fn take_receiver(&mut self) -> Receiving<K> {
+        let (opened, receiver) = mpsc::channel(OPENED_CAPACITY);
+        self.opened = Some(receiver);
+        Receiving {
+            socket: self.socket.clone(),
+            local_addr: self.local_addr,
+            keying: self.keying.take().expect("the receive task starts once"),
+            moving_peers: self.moving_peers,
+            sessions: self.sessions.clone(),
+            buf: vec![0; self.max_datagram_size],
+            queue_capacity: self.queue_capacity,
+            send_size: self.send_size,
+            next_generation: 0,
+            opened,
+        }
     }
 }
 
@@ -329,16 +335,51 @@ impl<K: SessionKey> Drop for Receiving<K> {
     }
 }
 
+// A UDP receive can report a failure of an earlier send to a single peer. It does
+// not mean the shared socket or any of the other sessions have failed.
+fn retryable_receive_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
+
 impl<K: SessionKey> Receiving<K> {
-    async fn run(mut self) {
+    async fn run(
+        mut self,
+        mut recv_from: impl AsyncFnMut(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr)>,
+    ) {
+        let mut retry_ms = 0;
         loop {
-            let (length, remote) = match self.socket.recv_from(&mut self.buf).await {
+            let (length, remote) = match recv_from(&self.socket, &mut self.buf).await {
                 Ok(received) => received,
+                Err(error) if retryable_receive_error(error.kind()) => {
+                    // Retry a single error immediately. A persistent failure must not
+                    // spin or log on every attempt, even when the socket stays ready.
+                    if retry_ms == 0 {
+                        tracing::debug!(local = %self.local_addr, %error, "retrying UDP receive");
+                        retry_ms = 1;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+                        retry_ms = (retry_ms * 2).min(100);
+                    }
+
+                    continue;
+                }
                 Err(error) => {
                     tracing::error!(local = %self.local_addr, %error, "receiving datagrams failed");
                     return;
                 }
             };
+            retry_ms = 0;
+
             // An empty datagram carries nothing and opens nothing.
             if length == 0 {
                 continue;
@@ -541,8 +582,6 @@ impl<Key: Eq + Hash> Drop for UdpStream<Key> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
@@ -704,6 +743,74 @@ mod tests {
         })
         .await
         .expect("a queued peer kept the receive task alive");
+    }
+
+    #[tokio::test]
+    async fn transient_receive_errors_keep_existing_routes_and_accept_new_peers() {
+        use io::ErrorKind;
+
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let first = SocketAddr::from(([127, 0, 0, 1], 9001));
+        let second = SocketAddr::from(([127, 0, 0, 1], 9002));
+        let mut input = [
+            Ok((first, b'a')),
+            Err(ErrorKind::Interrupted),
+            Err(ErrorKind::ConnectionReset),
+            Err(ErrorKind::ConnectionRefused),
+            Ok((first, b'b')),
+            Ok((second, b'c')),
+            Err(ErrorKind::InvalidInput),
+        ]
+        .into_iter();
+
+        // Simulate asynchronous socket errors independently of OS-specific ICMP handling.
+        listener
+            .take_receiver()
+            .run(async |_, buf| {
+                let (peer, byte) = input.next().expect("retried a terminal error")?;
+                buf[0] = byte;
+                Ok((1, peer))
+            })
+            .await;
+
+        let (mut old, _) = listener.accept().await.unwrap().unwrap();
+        let mut bytes = Vec::new();
+        old.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"ab");
+
+        let (mut new, _) = listener.accept().await.unwrap().unwrap();
+        bytes.clear();
+        new.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"c");
+        assert!(listener.accept().await.unwrap().is_none());
+        assert_eq!(listener.session_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_receive_errors_back_off_to_a_limit_then_reset_on_success() {
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 9001));
+        let mut attempts = Vec::new();
+
+        listener
+            .take_receiver()
+            .run(async |_, _| {
+                attempts.push(tokio::time::Instant::now());
+                match attempts.len() {
+                    1..=10 | 12 => Err(io::ErrorKind::ConnectionReset.into()),
+                    // Even an empty datagram means the socket is receiving again.
+                    11 => Ok((0, peer)),
+                    13 => Err(io::ErrorKind::InvalidInput.into()),
+                    _ => panic!("retried a terminal error"),
+                }
+            })
+            .await;
+
+        let delays: Vec<_> = attempts
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_millis())
+            .collect();
+        assert_eq!(delays, [0, 1, 2, 4, 8, 16, 32, 64, 100, 100, 0, 0]);
     }
 
     #[tokio::test]

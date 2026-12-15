@@ -573,6 +573,9 @@ EasyClient::builder(LineFilter::default).connector(GzipConnector)
 数据报由一个单独的任务接收，所以服务端为新对端等待连接名额时，已有会话照常收发；那个新对端的第一个数据报这时会丢掉，
 就像网络丢包一样。空数据报会被忽略，超过 `max_send_size`（默认 8 KiB）的回复会拆成多个数据报发出。
 
+收包被中断，或收到对端重置、拒绝连接等错误时，监听器会保留已有会话并立即重试。连续失败时会逐步延长重试间隔，
+最长 100 ms。成功收包后，重试间隔重置。
+
 ```rust
 Server::builder(LineFilter::default)
     .on_package(echo)
