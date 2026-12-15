@@ -18,7 +18,7 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::{
-    options::PackageHandling,
+    options::{PackageHandling, checked_deadline},
     proxy_protocol,
     server::{Endpoint, ErrorAction, ServerInner, handle_with_limit},
     session::{CloseReason, ConnectionInfo, Session, SessionState},
@@ -154,7 +154,10 @@ pub(crate) async fn serve_unix<P: Send + 'static, S: SessionState>(
 ) {
     let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
     let span = tracing::debug_span!("session", id, remote = tracing::field::Empty);
-    let deadline = Instant::now() + server.info.options().handshake_timeout;
+    let Some(deadline) = handshake_deadline(&server) else {
+        return;
+    };
+
     async move {
         let _permit = permit;
         serve_endpoint(
@@ -218,7 +221,10 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
 ) {
     let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
     let span = tracing::debug_span!("session", id, remote = %connection.remote_addr);
-    let deadline = Instant::now() + server.info.options().handshake_timeout;
+    let Some(deadline) = handshake_deadline(&server) else {
+        return;
+    };
+
     async {
         let _permit = permit;
         if !admit(&server, &connection) {
@@ -302,13 +308,29 @@ fn accept<P, S>(
     }
     let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
     let span = tracing::debug_span!("session", id, remote = %remote_addr);
-    let deadline = Instant::now() + server.info.options().handshake_timeout;
+    let deadline = handshake_deadline(server)?;
     Some((
         id,
         span,
         ConnectionInfo::new(remote_addr, local_addr),
         deadline,
     ))
+}
+
+// The clock may have advanced since the options were validated. Reject a new connection if
+// its deadline is no longer representable, and never let an overflow prevent cleanup.
+fn handshake_deadline<P, S>(server: &ServerInner<P, S>) -> Option<Instant> {
+    let deadline = checked_deadline(Instant::now(), server.info.options().handshake_timeout);
+    if deadline.is_none() {
+        tracing::error!("handshake deadline out of range");
+    }
+
+    deadline
+}
+
+fn close_deadline<P, S>(server: &ServerInner<P, S>) -> Instant {
+    let now = Instant::now();
+    checked_deadline(now, server.info.options().close_timeout).unwrap_or(now)
 }
 
 /// Reads the PROXY protocol header where the listener expects one, and records what it says.
@@ -430,7 +452,7 @@ async fn run_session<P, S, R>(
         tracing::debug!(%reason, "session registration failed");
         session.close(reason);
         session.close_send_queue();
-        if tokio::time::timeout(server.info.options().close_timeout, &mut writer_task)
+        if tokio::time::timeout_at(close_deadline(&server), &mut writer_task)
             .await
             .is_err()
         {
@@ -439,13 +461,7 @@ async fn run_session<P, S, R>(
         return;
     }
 
-    // A session that must complete a handshake connects once it has; see `read_loop`.
     let mut connected = false;
-    if session.is_handshake_complete() {
-        connect(&server, &session).await;
-        connected = true;
-    }
-
     let reason = read_loop(&server, &session, &mut packages, &mut connected, deadline).await;
     session.close(reason);
     let reason = session.close_reason();
@@ -453,7 +469,7 @@ async fn run_session<P, S, R>(
     // Let the protocol queue a goodbye, send what is still queued (unless the peer stops
     // reading), and close the connection before the closed events run. A connection that is
     // taken over gets no goodbye and stays open.
-    let deadline = Instant::now() + server.info.options().close_timeout;
+    let deadline = close_deadline(&server);
     let detaching = reason == CloseReason::Detached;
     if connected && !detaching {
         if let Some(closing) = server
@@ -512,18 +528,39 @@ async fn run_session<P, S, R>(
     }
 }
 
-/// Adds the session to the session container and runs the connected handlers.
-async fn connect<P, S: SessionState>(server: &ServerInner<P, S>, session: &Session<S>) {
-    server.info.sessions().add(session.clone());
-    session.mark_connected();
-    tracing::debug!("session connected");
-    if let Err(panic) = catch_panic(async { S::on_connected(session).await }).await {
-        tracing::error!(%panic, "SessionState::on_connected panicked");
-    }
-    if let Some(handler) = &server.on_connected {
-        if let Err(panic) = catch_panic(async { handler(session.clone()).await }).await {
-            tracing::error!(%panic, "connected handler panicked");
+/// Publish only if the session is still open. Once a hook starts, its closed event is due
+/// even if the hook is cancelled while waiting for room in the send queue.
+async fn connect<P, S: SessionState>(
+    server: &ServerInner<P, S>,
+    session: &Session<S>,
+    connected: &mut bool,
+) {
+    let callbacks = async {
+        if !server.info.sessions().try_add(session) {
+            return;
         }
+
+        *connected = true;
+        tracing::debug!("session connected");
+
+        if let Err(panic) = catch_panic(async { S::on_connected(session).await }).await {
+            tracing::error!(%panic, "SessionState::on_connected panicked");
+        }
+
+        if session.is_closed() {
+            return;
+        }
+
+        if let Some(handler) = &server.on_connected {
+            if let Err(panic) = catch_panic(async { handler(session.clone()).await }).await {
+                tracing::error!(%panic, "connected handler panicked");
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = session.closed() => {}
+        () = callbacks => {}
     }
 }
 
@@ -582,60 +619,67 @@ where
 {
     let options = server.info.options();
     let close_token = session.close_token().clone();
-    if !*connected {
+    if !session.is_handshake_complete() {
         // Boxed, so that the read loop of every session does not carry the handshake's state.
         if let Err(reason) = Box::pin(handshake(server, session, packages, deadline)).await {
             return reason;
         }
-        connect(server, session).await;
-        *connected = true;
     }
+
+    connect(server, session, connected).await;
     let mut in_flight = JoinSet::new();
-    let concurrent = matches!(options.package_handling, PackageHandling::Concurrent { .. });
 
     let reason = 'reading: loop {
-        // Reaping finished tasks takes a lock; only concurrent handling has any.
-        if concurrent {
+        // Wait before decoding: a handler may detach, in which case the next package must
+        // still be in the reader. Reaping takes a lock, so skip it for serial handling.
+        if let PackageHandling::Concurrent { max_in_flight } = options.package_handling {
             while in_flight.try_join_next().is_some() {}
-        }
-        // Packages already received are handled without waiting; only wait for more data (and
-        // watch for the session closing) when none is complete.
-        let package = match packages.try_next() {
-            Ok(Some(package)) => package,
-            Ok(None) => {
-                let read = tokio::select! {
+            while in_flight.len() >= max_in_flight {
+                tokio::select! {
                     biased;
-                    _ = close_token.cancelled() => break cancelled_reason(server),
-                    read = packages.fill() => read,
-                };
-                match received(session, read) {
-                    Ok(()) => continue,
-                    Err(reason) => break reason,
+                    () = close_token.cancelled() => break 'reading cancelled_reason(server),
+                    _ = in_flight.join_next() => {}
                 }
             }
-            Err(error) => break undecodable(error),
+        }
+
+        if close_token.is_cancelled() {
+            break cancelled_reason(server);
+        }
+
+        // Packages already received are handled without waiting; only wait for more data (and
+        // watch for the session closing) when none is complete.
+        let package = loop {
+            match packages.try_next() {
+                Ok(Some(package)) => break package,
+                Ok(None) => {}
+                Err(error) => break 'reading undecodable(error),
+            }
+
+            let filling = pin!(packages.fill());
+            let read = tokio::select! {
+                biased;
+                () = close_token.cancelled() => break 'reading cancelled_reason(server),
+                read = catch_panic(filling) => read,
+            };
+            if let Err(reason) = received(session, read) {
+                break 'reading reason;
+            }
         };
+
         match options.package_handling {
             PackageHandling::Serial => handle_package(server, session, package).await,
-            PackageHandling::Concurrent { max_in_flight } => {
-                while in_flight.len() >= max_in_flight {
-                    tokio::select! {
-                        biased;
-                        () = close_token.cancelled() => break 'reading cancelled_reason(server),
-                        _ = in_flight.join_next() => {}
-                    }
-                }
+            PackageHandling::Concurrent { .. } => {
                 if close_token.is_cancelled() {
                     break cancelled_reason(server);
                 }
+
                 let (server, session) = (server.clone(), session.clone());
                 in_flight.spawn(async move { handle_package(&server, &session, package).await });
             }
         }
-        if close_token.is_cancelled() {
-            break cancelled_reason(server);
-        }
     };
+
     // Let packages still being handled finish; each one is bounded by the handling timeout.
     while in_flight.join_next().await.is_some() {}
     reason
@@ -663,11 +707,12 @@ where
         let package = match packages.try_next() {
             Ok(Some(package)) => package,
             Ok(None) => {
+                let filling = pin!(packages.fill());
                 let read = tokio::select! {
                     biased;
                     _ = close_token.cancelled() => return Err(cancelled_reason(server)),
                     () = &mut timeout => return timed_out(session),
-                    read = packages.fill() => read,
+                    read = catch_panic(filling) => read,
                 };
                 received(session, read)?;
                 continue;
@@ -697,7 +742,17 @@ fn timed_out<S>(session: &Session<S>) -> Result<(), CloseReason> {
 }
 
 /// What a read means for the session: data arrived, or the reason to close it.
-fn received<S>(session: &Session<S>, read: Result<usize, ReadError>) -> Result<(), CloseReason> {
+fn received<S>(
+    session: &Session<S>,
+    read: Result<Result<usize, ReadError>, String>,
+) -> Result<(), CloseReason> {
+    // A custom transport can panic in poll_read, including when a failed writer poisoned
+    // the mutex shared by tokio::io::split. Still run the normal session cleanup.
+    let read = read.map_err(|panic| {
+        tracing::error!(%panic, "session reader panicked");
+        CloseReason::InternalError
+    })?;
+
     match read {
         Ok(0) => Err(CloseReason::RemoteClosed),
         Ok(_) => {

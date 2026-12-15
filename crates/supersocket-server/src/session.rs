@@ -127,6 +127,8 @@ impl fmt::Display for SessionStatus {
 pub trait SessionState: Sized + Send + Sync + 'static {
     /// Called after the session is registered, before its first package is handled. On a server
     /// that requires a handshake, called once the handshake is complete instead.
+    /// This hook is skipped or cancelled if the session starts closing, including during server
+    /// shutdown. Use guards to release resources held across an await.
     fn on_connected(_session: &Session<Self>) -> impl Future<Output = ()> + Send {
         async {}
     }
@@ -411,7 +413,7 @@ impl<S> Session<S> {
     }
 
     /// Records that the session joined the session container.
-    pub(crate) fn mark_connected(&self) {
+    fn mark_connected(&self) {
         self.inner.connected.store(true, Ordering::Release);
     }
 
@@ -585,6 +587,11 @@ impl<S> Session<S> {
     /// connection is handed over only once the handler has returned, so awaiting the future
     /// inside the handler would wait forever. Fails when the session is already closing or
     /// detaching.
+    ///
+    /// For a protocol switch at an exact package boundary, use serial handling or
+    /// [concurrent handling](crate::PackageHandling::Concurrent) with `max_in_flight` set to one.
+    /// With a higher limit the filter may already have consumed later bytes. Handlers already
+    /// dispatched finish before handover, and only unconsumed bytes are handed over.
     ///
     /// ```
     /// use supersocket_server::{HandlerResult, Session};
@@ -801,8 +808,16 @@ impl<S> SessionContainer<S> {
         }
     }
 
-    pub(crate) fn add(&self, session: Session<S>) {
-        self.sessions.write().unwrap().insert(session.id(), session);
+    pub(crate) fn try_add(&self, session: &Session<S>) -> bool {
+        // A broadcast may have held the read lock while the session was cancelled.
+        let mut sessions = self.sessions.write().unwrap();
+        if session.is_closed() {
+            return false;
+        }
+
+        session.mark_connected();
+        sessions.insert(session.id(), session.clone());
+        true
     }
 
     pub(crate) fn remove(&self, id: u64) {
@@ -815,5 +830,44 @@ impl<S> fmt::Debug for SessionContainer<S> {
         f.debug_struct("SessionContainer")
             .field("count", &self.count())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use supersocket_proto::LineFilter;
+
+    use super::*;
+    use crate::Server;
+
+    #[tokio::test]
+    async fn the_container_refuses_a_session_cancelled_before_publication() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(LineFilter::default)
+            .require_handshake()
+            .on_package(move |session, _| {
+                session.close(CloseReason::Rejected);
+                sender.send(session).unwrap();
+                std::future::ready(Ok(()))
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+        let stream = tokio::io::join(&b"deny\r\n"[..], tokio::io::sink());
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        let session = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.shutdown().await;
+
+        let container = SessionContainer::default();
+        let added = container.try_add(&session);
+
+        assert!(!added);
+        assert_eq!(container.count(), 0);
+        assert!(!session.inner.connected.load(Ordering::Acquire));
     }
 }

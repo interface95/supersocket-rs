@@ -49,7 +49,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use supersocket_connection::BoxStream;
+use supersocket_connection::{BoxStream, catch_panic_sync};
 use supersocket_server::{ConnectionInfo, ListenAddr, Listener};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -67,7 +67,8 @@ pub trait SessionKey: Send + 'static {
     /// The key of a session.
     type Key: Eq + Hash + Clone + Send + 'static;
 
-    /// The key of the session `datagram` from `remote` belongs to.
+    /// The key of the session `datagram` from `remote` belongs to. If the callback panics,
+    /// that datagram is dropped and the listener continues receiving.
     fn key(&self, remote: SocketAddr, datagram: &[u8]) -> Self::Key;
 }
 
@@ -137,6 +138,16 @@ struct Sessions<K> {
     map: Mutex<HashMap<K, Entry>>,
 }
 
+impl<K> Sessions<K> {
+    /// Drop the senders outside the lock. Live streams drain their queues and then see EOF.
+    fn close_all(&self) {
+        let mut sessions = self.map.lock().unwrap_or_else(|error| error.into_inner());
+        let entries = std::mem::take(&mut *sessions);
+        drop(sessions);
+        drop(entries);
+    }
+}
+
 struct Entry {
     incoming: mpsc::Sender<Bytes>,
     /// Shared with the stream only when a peer can change its address.
@@ -195,7 +206,7 @@ impl<K: SessionKey> UdpListener<K> {
         if let Some(receiving) = self.receiving {
             receiving.0.abort();
             drop(self.opened);
-            self.sessions.map.lock().unwrap().clear();
+            self.sessions.close_all();
         }
 
         UdpListener {
@@ -311,6 +322,13 @@ struct Receiving<K: SessionKey> {
     opened: mpsc::Sender<Opened<K::Key>>,
 }
 
+impl<K: SessionKey> Drop for Receiving<K> {
+    fn drop(&mut self) {
+        // Streams share the session map and can outlive the sole producer of datagrams.
+        self.sessions.close_all();
+    }
+}
+
 impl<K: SessionKey> Receiving<K> {
     async fn run(mut self) {
         loop {
@@ -327,7 +345,18 @@ impl<K: SessionKey> Receiving<K> {
             }
 
             let datagram = &self.buf[..length];
-            let key = self.keying.key(remote, datagram);
+            let key = match catch_panic_sync(|| self.keying.key(remote, datagram)) {
+                Ok(key) => key,
+                Err(_) => {
+                    tracing::error!(%remote, "session key callback panicked, dropping datagram");
+                    // Rekeying may have retired this receiver while the callback ran.
+                    if self.opened.is_closed() && self.sessions.map.lock().unwrap().is_empty() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+
             let mut sessions = self.sessions.map.lock().unwrap();
             if let Some(entry) = sessions.get(&key) {
                 match entry.try_send(remote, datagram) {
@@ -561,9 +590,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn changing_keys_retires_the_previous_receiver_even_with_a_live_stream() {
+        check_rekey(false).await;
+        check_rekey(true).await;
+    }
+
+    async fn check_rekey(panic_on_resume: bool) {
         struct PausedKey {
             entered: mpsc::UnboundedSender<()>,
             resume: std::sync::mpsc::Receiver<()>,
+            panic_on_resume: bool,
         }
 
         impl SessionKey for PausedKey {
@@ -575,6 +610,7 @@ mod tests {
                         self.entered.send(()).unwrap();
                         self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
                     });
+                    assert!(!self.panic_on_resume, "retired key callback failed");
                 }
 
                 peer
@@ -588,6 +624,7 @@ mod tests {
             .keyed_by(PausedKey {
                 entered,
                 resume: wait,
+                panic_on_resume,
             });
         let address = listener.local_addr();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -667,6 +704,83 @@ mod tests {
         })
         .await
         .expect("a queued peer kept the receive task alive");
+    }
+
+    #[tokio::test]
+    async fn an_exited_receive_task_drains_then_ends_live_streams() {
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"queued", listener.local_addr())
+            .await
+            .unwrap();
+        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        listener.receiving.as_ref().unwrap().0.abort();
+        assert!(
+            timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(2), stream.read_to_end(&mut received))
+            .await
+            .expect("session still waiting after the receive task exited")
+            .unwrap();
+
+        assert_eq!(received, b"queued");
+        assert_eq!(listener.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_key_drops_only_the_current_datagram() {
+        struct Key(mpsc::UnboundedSender<()>);
+
+        impl SessionKey for Key {
+            type Key = SocketAddr;
+
+            fn key(&self, peer: SocketAddr, datagram: &[u8]) -> SocketAddr {
+                if datagram == b"bad" {
+                    self.0.send(()).unwrap();
+                    panic!("key rejected this datagram");
+                }
+
+                peer
+            }
+        }
+
+        let (entered, mut rejected) = mpsc::unbounded_channel();
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .keyed_by(Key(entered));
+        let address = listener.local_addr();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"a", address).await.unwrap();
+        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        peer.send_to(b"bad", address).await.unwrap();
+        timeout(Duration::from_secs(2), rejected.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        peer.send_to(b"b", address).await.unwrap();
+        let mut received = [0; 2];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut received))
+            .await
+            .expect("a key callback stopped the receive task")
+            .unwrap();
+
+        assert_eq!(&received, b"ab");
+        assert_eq!(listener.session_count(), 1);
     }
 
     #[tokio::test]

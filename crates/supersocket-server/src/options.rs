@@ -1,8 +1,18 @@
 use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::{Error, lenient};
+
+/// Tokio rounds deadlines up to a millisecond on the first timer poll. That addition must
+/// fit too, even though the caller needs the original deadline for comparisons.
+#[inline]
+pub(crate) fn checked_deadline(now: Instant, duration: Duration) -> Option<Instant> {
+    let deadline = now.checked_add(duration)?;
+    deadline.checked_add(Duration::from_nanos(999_999))?;
+    Some(deadline)
+}
 
 /// Options of a server. Every field has a default, so a config file only needs the fields it
 /// changes. Durations are written like `"30s"` or `"5m"`, or as a number of seconds.
@@ -93,7 +103,7 @@ impl Default for ServerOptions {
 }
 
 impl ServerOptions {
-    /// Rejects values that cannot work, such as zero sizes and zero timeouts.
+    /// Rejects values that cannot work, including timeouts beyond the clock's range.
     /// [`ServerBuilder::build`](crate::ServerBuilder::build) calls this.
     pub fn validate(&self) -> Result<(), Error> {
         let invalid = |message: String| Err(Error::InvalidOptions(message));
@@ -123,6 +133,27 @@ impl ServerOptions {
         if self.handshake_timeout.is_zero() {
             return invalid("handshake_timeout must be greater than zero".into());
         }
+
+        let now = Instant::now();
+        for (field, duration) in [
+            ("handshake_timeout", Some(self.handshake_timeout)),
+            (
+                "package_handling_timeout",
+                Some(self.package_handling_timeout),
+            ),
+            ("close_timeout", Some(self.close_timeout)),
+            ("send_timeout", self.send_timeout),
+            ("idle_session_timeout", self.idle_session_timeout),
+            (
+                "clear_idle_session_interval",
+                Some(self.clear_idle_session_interval),
+            ),
+        ] {
+            if duration.is_some_and(|duration| checked_deadline(now, duration).is_none()) {
+                return invalid(format!("{field} exceeds the clock's range"));
+            }
+        }
+
         if self.max_connections == Some(0) {
             return invalid("max_connections must be greater than zero".into());
         }
@@ -378,6 +409,34 @@ impl PartialEq for TlsOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadlines_leave_room_for_tokio_to_round_up_to_milliseconds() {
+        // Find the platform's last representable instant with the same fixed origin for
+        // the check. A fresh clock sample could already overflow without any rounding.
+        let now = Instant::now();
+        let mut last = Duration::ZERO;
+        let mut overflow = Duration::MAX;
+        while overflow - last > Duration::from_nanos(1) {
+            let middle = last + (overflow - last) / 2;
+            if now.checked_add(middle).is_some() {
+                last = middle;
+            } else {
+                overflow = middle;
+            }
+        }
+
+        let deadline = now.checked_add(last).unwrap();
+        let safe = last - Duration::from_millis(1);
+
+        assert!(
+            deadline
+                .checked_add(Duration::from_nanos(999_999))
+                .is_none()
+        );
+        assert!(checked_deadline(now, last).is_none());
+        assert_eq!(checked_deadline(now, safe), now.checked_add(safe));
+    }
 
     #[test]
     fn connection_limit_must_fit_the_semaphore() {

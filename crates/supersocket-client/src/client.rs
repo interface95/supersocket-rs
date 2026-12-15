@@ -1,10 +1,11 @@
 use std::{
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::SocketAddr,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{Arc, Weak},
+    task::Poll,
     time::Duration,
 };
 
@@ -13,7 +14,7 @@ use supersocket_connection::{
     PackageReader, ReadError, ReadOptions, SendQueue, catch_panic, catch_panic_sync,
 };
 use supersocket_proto::{BoxFilter, PackageEncoder, PipelineFilter};
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::{AsyncWrite, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -188,7 +189,7 @@ impl<P: Send + 'static> EasyClient<P> {
             closed: CancellationToken::new(),
         });
         tokio::spawn(run_writer(
-            shared.clone(),
+            WriterGuard(shared.clone()),
             writer,
             options.send_timeout,
             options.close_timeout,
@@ -337,7 +338,7 @@ struct Shared {
     queue: SendQueue,
     /// Cancelled once either side starts closing the connection.
     closing: CancellationToken,
-    /// Cancelled once the writer is done: the connection is closed.
+    /// Cancelled once the queue is closed and the writer is done.
     closed: CancellationToken,
 }
 
@@ -348,28 +349,44 @@ impl Shared {
     }
 }
 
+/// Created before spawning so cancellation before the first poll also closes the queue.
+struct WriterGuard(Arc<Shared>);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        // Reject new sends and wake blocked senders before publishing completion.
+        self.0.close();
+        self.0.closed.cancel();
+    }
+}
+
 /// Writes what is queued until the connection starts closing, then gives the rest
 /// `close_timeout` to go out.
 async fn run_writer(
-    shared: Arc<Shared>,
-    writer: WriteHalf<BoxStream>,
+    guard: WriterGuard,
+    mut writer: WriteHalf<BoxStream>,
     send_timeout: Option<Duration>,
     close_timeout: Duration,
 ) {
-    // However the writer ends, the connection is closed afterwards.
-    let _closed = shared.closed.clone().drop_guard();
-    let mut writing = pin!(shared.queue.run_writer(writer, send_timeout));
-    let written = tokio::select! {
-        biased;
-        written = &mut writing => written,
-        () = shared.closing.cancelled() => tokio::time::timeout(close_timeout, writing)
-            .await
-            .unwrap_or_else(|_| {
-                Err(io::Error::new(io::ErrorKind::TimedOut, "closing timed out"))
-            }),
+    let shared = &guard.0;
+    let written = {
+        let mut writing = pin!(shared.queue.run_writer(&mut writer, send_timeout));
+        tokio::select! {
+            biased;
+            written = &mut writing => Ok(written),
+            () = shared.closing.cancelled() => tokio::time::timeout(close_timeout, writing).await,
+        }
     };
-    if let Err(error) = written {
-        tracing::debug!(%error, "send failed");
+
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%error, "send failed"),
+        Err(_) => {
+            // Dropping just the write half can leave the transport open while the
+            // client holds the read half. Attempt shutdown once without waiting.
+            let _ = poll_fn(|cx| Poll::Ready(Pin::new(&mut writer).poll_shutdown(cx))).await;
+            tracing::debug!("closing timed out");
+        }
     }
 }
 
@@ -521,16 +538,25 @@ impl ClientSender {
         self.inner.shared.closed.is_cancelled() || self.inner.shared.queue.is_closed()
     }
 
-    /// Completes once the connection is closed.
+    /// Completes once the send queue is closed and the writer has finished.
+    /// If transport shutdown is still pending after the close timeout, the transport
+    /// may stay open until the client releases its read half.
     pub async fn closed(&self) {
         self.inner.shared.closed.cancelled().await;
     }
 
-    /// Sends what is queued, then closes the connection. Data the server does not accept within
-    /// [`close_timeout`](ClientOptions::close_timeout) is dropped. Concurrent calls all wait
-    /// until the connection is closed.
-    pub async fn close(&self) {
+    /// Stops accepting sends and starts draining the queue without waiting. The writer
+    /// gets up to [`close_timeout`](ClientOptions::close_timeout) to finish. Wait for
+    /// [`closed`](Self::closed) to observe completion.
+    pub fn start_close(&self) {
         self.inner.shared.close();
+    }
+
+    /// Stops accepting sends and waits for [`closed`](Self::closed). Concurrent callers
+    /// share the same [`close_timeout`](ClientOptions::close_timeout). At timeout the
+    /// writer discards unsent data and attempts shutdown once without waiting.
+    pub async fn close(&self) {
+        self.start_close();
         self.closed().await;
     }
 

@@ -283,6 +283,27 @@ mod tests {
     }
 
     #[test]
+    fn timeouts_must_fit_the_clock_even_when_the_duration_parses() {
+        for field in [
+            "handshake_timeout",
+            "package_handling_timeout",
+            "close_timeout",
+            "send_timeout",
+            "idle_session_timeout",
+            "clear_idle_session_interval",
+        ] {
+            let text = format!(r#"{field} = "18446744073709551615s""#);
+
+            let result = ServerOptions::from_toml_str(&text);
+
+            assert!(
+                matches!(result, Err(ConfigError::Invalid(message)) if message.contains(field)),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn text_duration_overflow_is_rejected_and_compound_units_round_trip() {
         for field in ["package_handling_timeout", "send_timeout"] {
             let text = format!(r#"{field} = "18446744073709551615s 1000000000ns""#);

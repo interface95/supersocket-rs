@@ -296,10 +296,15 @@ Server::builder(LineFilter::default)
 At the connection limit, each listener holds at most one accepted socket waiting for a slot;
 further connections wait in the listen backlog. Once a slot is available, `handshake_timeout`
 covers the PROXY protocol header, the TLS handshake, stream layers and a protocol handshake.
-For a rolling restart, `stop_accepting()` closes the listeners while the existing
-sessions finish, and `run_until(signal)` runs the server until a future of your own completes
-instead of Ctrl+C or SIGTERM. `Server` is `Clone`, so other tasks can hold a handle for this,
-and `server.status()` tells whether it is idle, running, draining, stopping or stopped.
+While listeners bind and middleware starts, `server.status()` returns `ServerStatus::Starting`.
+`serve_connection()` accepts connections only after startup succeeds. If shutdown interrupts
+startup, `shutdown()` waits for rollback. Closing a session cancels pending `on_connected`
+callbacks, so use `Drop` guards for resources held across an `await`.
+
+For a rolling restart, `stop_accepting()` closes the listeners while existing sessions finish.
+`serve_connection()` still accepts connections while draining. `run_until(signal)` runs the
+server until a future of your own completes. Other tasks can clone a `Server` handle to check
+its status or request shutdown.
 
 ### Client
 
@@ -324,8 +329,8 @@ let sender = client.start_receive(async |sender, package| {
 sender.close().await; // sends what is queued first, for up to `close_timeout`
 ```
 
-The background task does not keep the connection open: dropping the last sender closes it the
-same way.
+To start closing immediately and wait later, call `sender.start_close()` and then
+`sender.closed().await`. Dropping the last sender also starts the closing process.
 
 The connection is built by a chain of connectors, like SuperSocket's `IConnector`: the first
 one opens it, later ones wrap it.
@@ -599,7 +604,10 @@ The other way round, a session can hand its connection back, like SuperSocket's 
 `session.detach()` closes the session with `CloseReason::Detached` once what it queued is sent,
 and the returned future yields the raw connection with the bytes read ahead, for another
 protocol or server to take over, or `None` when the queued data could not be written. Await it
-from another task: the hand-over happens once the handler has returned.
+from another task because the handover happens once the handler has returned.
+To switch protocols at the end of the current package, use serial handling or set
+`max_in_flight` to 1. A higher limit allows later packages to be dispatched early.
+Only unconsumed bytes are handed over.
 
 ```rust
 let detaching = session.detach()?;

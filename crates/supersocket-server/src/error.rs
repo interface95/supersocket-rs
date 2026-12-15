@@ -12,8 +12,8 @@ pub type HandlerResult = Result<(), BoxError>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// [`Server::serve_connection`](crate::Server::serve_connection) was called before
-    /// [`Server::start`](crate::Server::start) or after the server shut down.
+    /// [`Server::serve_connection`](crate::Server::serve_connection) was called before startup
+    /// completed or after shutdown began, or shutdown interrupted [`Server::start`](crate::Server::start).
     #[error("the server is not running")]
     NotRunning,
 

@@ -53,6 +53,11 @@ The first release.
   transport writer closes the session and wakes blocked senders.
 - Configuration uses `awhile` for duration strings and rejects overflowing values. JSON support
   requires `serde_json` 1.0.157 or later.
+- `ServerStatus::Starting` separates startup from admission. Shutdown waits for startup rollback,
+  and session closure interrupts blocked connection callbacks. Timeout validation rejects
+  deadlines outside the clock's range.
+- Concurrent sessions wait for capacity before decoding the next package, preserving unread
+  bytes on detach. Transport read panics follow the normal session cleanup path.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
@@ -62,6 +67,8 @@ The first release.
   and replies larger than `max_send_size` go out as several datagrams.
 - Busy sessions drop datagrams before copying. Each blocked writer waits independently on the
   shared socket. Existing sessions keep receiving after `Server::stop_accepting`.
+- A panicking session key callback drops only the affected datagram. When the receive task
+  exits, existing streams can drain queued datagrams and then observe EOF.
 
 ### HTTP (`supersocket-http`, feature `http`)
 
@@ -71,6 +78,7 @@ The first release.
   Server-Sent Events through `SseWriter`, with a heartbeat while nothing else is sent.
 - HTTP request fields share one text buffer. Chunk lines resume scanning at the first unread
   byte, and SSE output copies whole fields before replacing embedded line breaks.
+- Empty body framing fields are rejected, including an empty transfer encoding alongside a length.
 
 ### Client (`supersocket-client`)
 
@@ -90,6 +98,8 @@ The first release.
   `ProxyConnector` can return one from `create_default_connector` to reach a proxy through TLS.
 - `ClientSender::send_with`, `try_send_with` and `send_fmt`.
 - Proxy connectors validate the destination before dialing without building the request twice.
+- `ClientSender::start_close` starts draining without waiting. Writer failure or cancellation
+  stops new sends and wakes blocked senders before reporting the connection closed.
 
 ### WebSocket (`supersocket-websocket`)
 
@@ -105,3 +115,5 @@ The first release.
 - WebSocket clients mask small frames directly in the send queue. Payloads of 4 KiB or more
   are masked before taking the queue lock. The receiver reuses complete payloads and allocates
   the compression window scratch buffer only when needed.
+- Cancelling a client receive preserves a pending Pong. If a dropped fragment writer cannot
+  enqueue its final frame, the client starts closing the transport.

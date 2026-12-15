@@ -16,8 +16,8 @@ use std::{
 
 use common::{Client, WAIT, start};
 use supersocket::{
-    BoxStream, ConnectionInfo, ListenAddr, ListenOptions, Listener, ServerBuilder, ServerStatus,
-    StreamLayer, prelude::*,
+    BoxStream, ConnectionInfo, ListenAddr, ListenOptions, Listener, PackageHandling, ServerBuilder,
+    ServerStatus, StreamLayer, prelude::*,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -54,6 +54,51 @@ async fn connections_from_other_transports_become_sessions() {
 
     server.shutdown().await;
     client.expect_closed().await;
+}
+
+// A single worker lets the reader run up to its capacity wait before any handler can detach.
+#[tokio::test]
+async fn concurrent_detach_preserves_buffered_and_unread_bytes_at_capacity() {
+    for (max_in_flight, input, buffered) in [
+        (1, &b"RAW\r\nabc\r\ndef"[..], &b"abc\r\n"[..]),
+        (2, b"PRE\r\nRAW\r\nabc\r\ndef", b""),
+    ] {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let server = Server::builder(LineFilter::default)
+            .configure(|options| {
+                // Exactly two lines fit in the first read.
+                options.max_package_length = 10;
+                options.package_handling = PackageHandling::Concurrent { max_in_flight };
+            })
+            .on_package(move |session, package| {
+                let sender = sender.clone();
+                async move {
+                    if package.text == "PRE" {
+                        session.closed().await;
+                    } else if package.text == "RAW" {
+                        sender.send(session.detach()?).unwrap();
+                    }
+
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+        let stream = tokio::io::join(input, common::Stall);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+
+        let detaching = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+        let detached = timeout(WAIT, detaching).await.unwrap().unwrap();
+        assert_eq!(&detached.buffered[..], buffered);
+        let mut tail = Vec::new();
+        detached.into_stream().read_to_end(&mut tail).await.unwrap();
+
+        assert_eq!(tail, b"abc\r\ndef");
+        server.shutdown().await;
+    }
 }
 
 #[cfg(unix)]
@@ -376,6 +421,163 @@ async fn pending_registration_is_cancelled_on_shutdown_and_rolls_back() {
     check_cancelled_registration(true).await;
 }
 
+#[tokio::test]
+async fn shutdown_before_the_connection_task_runs_skips_both_events() {
+    let (entered, mut connected) = mpsc::unbounded_channel();
+    let (builder, mut closed) =
+        common::track_close_reasons(echo_with_address().on_connected(move |_| {
+            entered.send(()).unwrap();
+            std::future::ready(())
+        }));
+    let server = builder.build().unwrap();
+
+    // No yield on this thread until shutdown has cancelled the new session.
+    server.start().unwrap();
+    server
+        .serve_connection(common::Stall, ConnectionInfo::default())
+        .unwrap();
+    server.shutdown().await;
+
+    assert!(connected.try_recv().is_err());
+    assert!(closed.try_recv().is_err());
+    assert_eq!(server.info().session_count(), 0);
+}
+
+#[tokio::test]
+async fn closing_in_the_last_registration_unregisters_without_connecting() {
+    struct CloseOnRegister(mpsc::UnboundedSender<()>);
+
+    impl Middleware for CloseOnRegister {
+        async fn register_session(&self, session: &Session) -> bool {
+            session.close(CloseReason::LocalClosed);
+            true
+        }
+
+        async fn unregister_session(&self, _session: &Session) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    let (sender, mut unregistered) = mpsc::unbounded_channel();
+    let (builder, mut closed) =
+        common::track_close_reasons(echo_with_address().middleware(CloseOnRegister(sender)));
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    server
+        .serve_connection(common::Stall, ConnectionInfo::default())
+        .unwrap();
+
+    timeout(WAIT, unregistered.recv()).await.unwrap().unwrap();
+    server.shutdown().await;
+
+    assert!(unregistered.try_recv().is_err());
+    assert!(closed.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn closing_synchronously_in_on_connected_still_fires_on_closed() {
+    let (builder, mut closed) =
+        common::track_close_reasons(echo_with_address().on_connected(|session| {
+            session.close(CloseReason::LocalClosed);
+            std::future::ready(())
+        }));
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    server
+        .serve_connection(common::Stall, ConnectionInfo::default())
+        .unwrap();
+
+    let reason = common::next_reason(&mut closed).await;
+    server.shutdown().await;
+
+    assert_eq!(reason, CloseReason::LocalClosed);
+    assert!(closed.try_recv().is_err());
+}
+
+struct Welcome {
+    send_in_state: bool,
+    blocked: mpsc::UnboundedSender<Session<Self>>,
+}
+
+impl Welcome {
+    async fn send_welcome(session: &Session<Self>) {
+        session.send(b"hello").await.unwrap();
+        session.blocked.send(session.clone()).unwrap();
+        let _ = session.send(b"world").await;
+    }
+}
+
+impl SessionState for Welcome {
+    async fn on_connected(session: &Session<Self>) {
+        if session.send_in_state {
+            Self::send_welcome(session).await;
+        }
+    }
+}
+
+async fn check_blocked_welcome(send_in_state: bool, reason: CloseReason) {
+    let (blocked, mut sessions) = mpsc::unbounded_channel();
+    let (builder, mut reasons) = common::track_close_reasons(
+        Server::builder(LineFilter::default)
+            .session_with(move |_| Welcome {
+                send_in_state,
+                blocked: blocked.clone(),
+            })
+            .configure(|options| {
+                options.send_buffer_limit = 1;
+                options.close_timeout = Duration::from_millis(20);
+            })
+            .on_connected(async |session| {
+                if session.send_in_state {
+                    // This callback must be skipped when the state hook was cancelled.
+                    session.blocked.send(session.clone()).unwrap();
+                } else {
+                    Welcome::send_welcome(&session).await;
+                }
+            }),
+    );
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    server
+        .serve_connection(common::Stall, ConnectionInfo::default())
+        .unwrap();
+    let session = timeout(WAIT, sessions.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        session.try_send(b"full").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    if reason == CloseReason::LocalClosed {
+        session.close(reason);
+        let closed = timeout(Duration::from_secs(1), reasons.recv())
+            .await
+            .expect("local close must cancel the connected callback");
+        assert_eq!(closed, Some(reason));
+    }
+
+    timeout(Duration::from_secs(1), server.shutdown())
+        .await
+        .expect("shutdown must cancel the connected callback");
+
+    if reason == CloseReason::ServerShutdown {
+        assert_eq!(reasons.try_recv().unwrap(), reason);
+    }
+
+    assert!(sessions.try_recv().is_err());
+    assert!(reasons.try_recv().is_err());
+    assert_eq!(server.info().session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_a_blocked_connected_send() {
+    check_blocked_welcome(false, CloseReason::ServerShutdown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_close_cancels_a_blocked_state_connected_send() {
+    check_blocked_welcome(true, CloseReason::LocalClosed).await;
+}
+
 struct FailedWriter {
     panic_on_write: bool,
 }
@@ -436,6 +638,63 @@ async fn check_writer_failure(panic_on_write: bool, expected: CloseReason) {
     assert_eq!(reason, expected);
     assert_eq!(server.info().session_count(), 0);
     server.shutdown().await;
+}
+
+struct ReportUnregistration(mpsc::UnboundedSender<()>);
+
+impl Middleware for ReportUnregistration {
+    async fn unregister_session(&self, _session: &Session) {
+        self.0.send(()).unwrap();
+    }
+}
+
+async fn check_poisoned_reader(handshake: bool) {
+    // Reproduce a writer unwinding before the reader acquires the shared split lock.
+    let (reader, mut writer) = tokio::io::split(FailedWriter {
+        panic_on_write: true,
+    });
+    let write = supersocket::connection::catch_panic(writer.write_all(b"hello")).await;
+    assert!(write.is_err());
+
+    let (sender, mut unregistered) = mpsc::unbounded_channel();
+    let mut builder = echo_with_address().middleware(ReportUnregistration(sender));
+    if handshake {
+        builder = builder.require_handshake();
+    }
+
+    let (builder, mut reasons) = common::track_close_reasons(builder);
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    server
+        .serve_connection(
+            tokio::io::join(reader, common::Stall),
+            ConnectionInfo::default(),
+        )
+        .unwrap();
+
+    timeout(Duration::from_secs(1), unregistered.recv())
+        .await
+        .expect("read panic skipped middleware unregistration")
+        .unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap();
+
+    assert!(unregistered.try_recv().is_err());
+    if !handshake {
+        assert_eq!(reasons.try_recv().unwrap(), CloseReason::InternalError);
+    }
+
+    assert!(reasons.try_recv().is_err());
+    assert_eq!(server.info().session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poisoned_reader_runs_session_cleanup_once() {
+    check_poisoned_reader(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poisoned_handshake_reader_unregisters_without_connecting() {
+    check_poisoned_reader(true).await;
 }
 
 /// Waits for a preamble that never comes.

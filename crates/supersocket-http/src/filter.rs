@@ -226,43 +226,58 @@ enum Framing {
 /// with `chunked` and must not come with `Content-Length`, since a disagreement between the two
 /// is what request smuggling exploits, and every `Content-Length` value must be the same.
 fn body_framing(request: &HttpRequest) -> Result<Framing, ProtocolError> {
-    let mut encodings = header_values(request, "Transfer-Encoding").peekable();
+    // Check field presence before splitting the list. Empty fields still count as present.
+    let mut encodings = request.values("Transfer-Encoding").peekable();
     if encodings.peek().is_some() {
         if request.header("Content-Length").is_some() {
             return Err(ProtocolError::new(
                 "a request may not have both Transfer-Encoding and Content-Length",
             ));
         }
-        if !encodings
-            .last()
-            .is_some_and(|encoding| encoding.eq_ignore_ascii_case("chunked"))
-        {
+
+        let mut last = None;
+        for field in encodings {
+            last = framing_values(field)?.last();
+        }
+
+        if !last.is_some_and(|encoding| encoding.eq_ignore_ascii_case("chunked")) {
             return Err(ProtocolError::new(
                 "unsupported Transfer-Encoding: only chunked is understood",
             ));
         }
+
         return Ok(Framing::Chunked);
     }
+
     let mut length = None;
-    for value in header_values(request, "Content-Length") {
-        let parsed = value
-            .parse::<usize>()
-            .map_err(|_| ProtocolError::new("invalid Content-Length"))?;
-        if length.is_some_and(|length| length != parsed) {
-            return Err(ProtocolError::new("conflicting Content-Length values"));
+    for field in request.values("Content-Length") {
+        for value in framing_values(field)? {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| ProtocolError::new("invalid Content-Length"))?;
+            if length.is_some_and(|length| length != parsed) {
+                return Err(ProtocolError::new("conflicting Content-Length values"));
+            }
+
+            length = Some(parsed);
         }
-        length = Some(parsed);
     }
+
     Ok(Framing::Length(length.unwrap_or(0)))
 }
 
-/// The comma-separated values of every header field called `name`.
-fn header_values<'a>(request: &'a HttpRequest, name: &'a str) -> impl Iterator<Item = &'a str> {
-    request
-        .values(name)
-        .flat_map(|value| value.split(','))
+/// Empty list elements may be skipped, but every framing field must supply a value.
+fn framing_values(field: &str) -> Result<impl Iterator<Item = &str>, ProtocolError> {
+    let mut values = field
+        .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .peekable();
+    if values.peek().is_none() {
+        return Err(ProtocolError::new("empty body framing field"));
+    }
+
+    Ok(values)
 }
 
 /// Decode a complete chunk line in place, resuming at the first new byte after a short read.
@@ -506,6 +521,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_framing_fields_cannot_be_treated_as_absent() {
+        for fields in [
+            "Transfer-Encoding: \t\r\nContent-Length: 0",
+            "Content-Length: 0\r\ntransfer-encoding: , ,",
+            "Transfer-Encoding:",
+            "Transfer-Encoding: , \t,",
+            "Transfer-Encoding: \r\nTransfer-Encoding: chunked",
+            "Content-Length:",
+            "Content-Length: , ,",
+            "Content-Length: 4\r\nContent-Length: \t",
+        ] {
+            let mut filter = HttpFilter::default();
+            let mut buf = BytesMut::from(format!("POST / HTTP/1.1\r\n{fields}\r\n\r\n").as_bytes());
+
+            assert!(filter.filter(&mut buf).is_err(), "{fields:?}");
+        }
+    }
+
+    #[test]
     fn ambiguous_body_framing_is_rejected() {
         for head in [
             // Both ways of framing the body: what request smuggling relies on.
@@ -526,8 +560,10 @@ mod tests {
         let requests = feed(&[
             b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
             b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nContent-Length: , 2, 2,\r\n\r\nok",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
         ]);
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 4);
         assert!(
             requests
                 .iter()

@@ -37,7 +37,7 @@ async fn client_on(stream: impl Stream) -> WebSocketClient {
         sender,
         protocol: None,
         close_frame: None,
-        finished: false,
+        pending_pong: None,
         close_timeout: Duration::from_millis(25),
     }
 }
@@ -80,6 +80,185 @@ async fn masked_frames_keep_their_order_across_the_large_payload_boundary() {
     }
 
     assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn abandoning_a_fragment_when_full_closes_the_transport() {
+    use tokio::io::AsyncReadExt;
+
+    for capacity in [128 * 1024, 128] {
+        let (transport, mut peer) = tokio::io::duplex(capacity);
+        let mut client = client_on(transport).await;
+        let sender = client.sender();
+        let mut writer = sender.send_fragmented(MessageKind::Binary).await.unwrap();
+
+        // On the single-threaded runtime, drop runs before the writer can drain the
+        // first fragment. The empty final continuation cannot enter the full queue.
+        writer.write(&vec![b'a'; 65536]).await.unwrap();
+        drop(writer);
+
+        assert!(sender.is_closed());
+        assert_eq!(
+            sender.send_text("late").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        tokio::time::timeout(Duration::from_secs(1), sender.sender.closed())
+            .await
+            .expect("the writer must finish even when the peer stops reading");
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut wire))
+            .await
+            .expect("the peer must see EOF while the client is still alive")
+            .unwrap();
+        assert_eq!(wire.len(), capacity.min(65536 + 14));
+        assert_eq!(wire[0], OP_BINARY);
+        assert!(client.receive().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_fragment_during_a_close_handshake_still_allows_the_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (transport, mut peer) = tokio::io::duplex(128);
+    let mut client = client_on(transport).await;
+    let sender = client.sender();
+    let mut writer = sender.send_fragmented(MessageKind::Binary).await.unwrap();
+    writer.write(b"a").await.unwrap();
+
+    sender.close(CloseCode::NORMAL, "").unwrap();
+    drop(writer);
+
+    // The queue was sealed by the close frame. Read both frames before replying.
+    tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut [0; 7 + 8]))
+        .await
+        .unwrap()
+        .unwrap();
+    peer.write_all(b"\x88\x02\x03\xe8").await.unwrap();
+    assert!(client.receive().await.unwrap().is_none());
+    assert_eq!(
+        client.close_frame().map(|frame| frame.code),
+        Some(CloseCode::NORMAL)
+    );
+}
+
+#[tokio::test]
+async fn sends_waiting_for_a_fragment_recheck_close_before_starting_a_message() {
+    use std::pin::pin;
+    use tokio::io::AsyncReadExt;
+
+    let (transport, mut peer) = tokio::io::duplex(128 * 1024);
+    let client = client_on(transport).await;
+    let sender = client.sender();
+    let mut writer = sender.send_fragmented(MessageKind::Binary).await.unwrap();
+    writer.write(&vec![b'a'; 65536]).await.unwrap();
+
+    // Both sends pass their initial check and wait for the fragment writer.
+    let mut data = pin!(sender.send_text("late"));
+    let mut fragments = pin!(sender.send_fragmented(MessageKind::Text));
+    tokio::select! {
+        biased;
+        result = &mut data => panic!("unexpected send: {result:?}"),
+        result = &mut fragments => panic!("unexpected writer: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    // Pause close() after it claims the handshake but before it seals the queue.
+    // Dropping the writer while full cannot queue a final continuation.
+    sender.close_sent.store(true, Ordering::Release);
+    drop(writer);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        peer.read_exact(&mut vec![0; 65536 + 14]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let sent = data.await.err().map(|error| error.kind());
+    let started = fragments.await.err().map(|error| error.kind());
+    assert_eq!([sent, started], [Some(io::ErrorKind::BrokenPipe); 2]);
+    sender.send_close(Some(CloseCode::NORMAL), "").unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_receive_retries_a_blocked_pong_exactly_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (transport, mut peer) = tokio::io::duplex(128 * 1024);
+    let mut client = client_on(transport).await;
+    client.send_binary(&vec![b'a'; 65536]).await.unwrap();
+    peer.write_all(b"\x89\x01p").await.unwrap();
+
+    // Cancel while the Pong is waiting for room, then again after it has been
+    // queued but before a message arrives. Neither cancellation may lose or replay it.
+    for drain in [false, true] {
+        if drain {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                peer.read_exact(&mut vec![0; 65536 + 14]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        tokio::select! {
+            biased;
+            result = client.receive() => panic!("unexpected receive: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    peer.write_all(b"\x81\x01x").await.unwrap();
+    assert_eq!(
+        client.receive().await.unwrap(),
+        Some(Message::Text("x".into()))
+    );
+    client.close_transport().await;
+
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).await.unwrap();
+    assert_eq!(wire.len(), 7);
+    assert_eq!(&wire[..2], &[0x8a, 0x81]);
+    assert_eq!(wire[6] ^ wire[2], b'p');
+}
+
+#[tokio::test]
+async fn closing_after_a_cancelled_receive_skips_the_pending_pong() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (transport, mut peer) = tokio::io::duplex(128 * 1024);
+    let mut client = client_on(transport).await;
+    let sender = client.sender();
+    client.send_binary(&vec![b'a'; 65536]).await.unwrap();
+    peer.write_all(b"\x89\x01p").await.unwrap();
+
+    tokio::select! {
+        biased;
+        result = client.receive() => panic!("unexpected receive: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    assert_eq!(client.pending_pong.as_deref(), Some(&b"p"[..]));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        peer.read_exact(&mut vec![0; 65536 + 14]).await.unwrap();
+        sender.close(CloseCode::NORMAL, "").unwrap();
+
+        // Only the masked Close may appear between the data frame and EOF.
+        let mut close = [0; 8];
+        peer.read_exact(&mut close).await.unwrap();
+        assert_eq!(&close[..2], &[0x88, 0x82]);
+        assert_eq!(&[close[6] ^ close[2], close[7] ^ close[3]], b"\x03\xe8");
+        peer.write_all(b"\x88\x02\x03\xe8").await.unwrap();
+        assert!(client.receive().await.unwrap().is_none());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("the pending Pong delayed the close handshake");
+
+    assert_eq!(client.close_frame().unwrap().code, CloseCode::NORMAL);
+    assert!(client.pending_pong.is_none());
 }
 
 #[tokio::test]

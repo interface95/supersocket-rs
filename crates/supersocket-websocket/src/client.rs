@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use supersocket_client::{
     ClientBuilder, ClientOptions, ClientSender, Connector, EasyClient, ReadError,
 };
@@ -177,7 +177,7 @@ impl WebSocketClientBuilder {
             sender,
             protocol,
             close_frame: None,
-            finished: false,
+            pending_pong: None,
             close_timeout: self.options.close_timeout,
         })
     }
@@ -217,7 +217,7 @@ pub struct WebSocketClient {
     sender: WebSocketSender,
     protocol: Option<String>,
     close_frame: Option<CloseFrame>,
-    finished: bool,
+    pending_pong: Option<Bytes>,
     close_timeout: Duration,
 }
 
@@ -244,11 +244,21 @@ impl WebSocketClient {
     /// Waits for the next message. Returns `Ok(None)` once the connection is closed; then
     /// [`close_frame`](Self::close_frame) tells what the server said. Breaking the protocol is
     /// an error, after which the connection is closed.
+    ///
+    /// If cancelled while waiting for room to send a Pong, the next call retries it
+    /// before reading another frame.
     pub async fn receive(&mut self) -> Result<Option<Message>, ReadError> {
-        while !self.finished {
-            let Some(client) = &mut self.client else {
-                break;
-            };
+        while let Some(client) = &mut self.client {
+            if let Some(payload) = &self.pending_pong {
+                if !self.sender.close_sent.load(Ordering::Acquire) {
+                    let _ = self.sender.send_frame(FIN | OP_PONG, payload).await;
+                }
+
+                // No await between enqueueing the Pong and clearing it. A failed
+                // send means the queue is already sealed or closed.
+                self.pending_pong = None;
+            }
+
             let package = match client.receive().await {
                 Ok(Some(package)) => package,
                 Ok(None) => break,
@@ -260,8 +270,14 @@ impl WebSocketClient {
             match package.0 {
                 Package::Message(message) => return Ok(Some(message)),
                 Package::Ping(payload) => {
-                    if !self.sender.close_sent.load(Ordering::Acquire) {
-                        let _ = self.sender.send_frame(FIN | OP_PONG, &payload).await;
+                    // Keep the payload across cancellation only if the Pong must wait for room.
+                    if !self.sender.close_sent.load(Ordering::Acquire)
+                        && self
+                            .sender
+                            .try_send_frame(FIN | OP_PONG, &payload)
+                            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    {
+                        self.pending_pong = Some(payload);
                     }
                 }
                 Package::Close(frame) => {
@@ -288,7 +304,6 @@ impl WebSocketClient {
     }
 
     async fn close_transport(&mut self) {
-        self.finished = true;
         if let Some(client) = self.client.take() {
             // Closing starts before waiting for the writer. Taking ownership also releases the
             // read half if this future is cancelled, or once the writer's close timeout expires.
@@ -443,25 +458,31 @@ impl WebSocketSender {
     /// time; see [`FragmentWriter`]. Other messages wait until it is finished. The message is
     /// not compressed.
     pub async fn send_fragmented(&self, kind: MessageKind) -> io::Result<FragmentWriter<'_>> {
-        if self.close_sent.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the WebSocket connection is closing",
-            ));
-        }
+        self.ensure_not_closing()?;
         let sending = self.sending.write().await;
+        self.ensure_not_closing()?;
+
         Ok(FragmentWriter::new(self, sending, kind))
     }
 
-    async fn send_data(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    // Check before waiting and after acquiring the lock. A close can start while a
+    // send waits for fragments to finish, before the close frame seals the queue.
+    fn ensure_not_closing(&self) -> io::Result<()> {
         if self.close_sent.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "the WebSocket connection is closing",
             ));
         }
-        // Wait for a fragmented message that is being sent.
+
+        Ok(())
+    }
+
+    async fn send_data(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        self.ensure_not_closing()?;
         let _sending = self.sending.read().await;
+        self.ensure_not_closing()?;
+
         if let Some(encoder) = &self.compression {
             // With a shared window, a frame that a cancelled send left behind goes first.
             loop {
@@ -527,10 +548,11 @@ impl FrameSink for WebSocketSender {
     }
 
     fn abandon(&self) {
-        // Nothing may follow an unfinished message: seal the queue, which closes the connection
-        // once what is queued has been written.
-        self.close_sent.store(true, Ordering::Release);
-        let _ = self.sender.send_last(b"");
+        // If a close frame sealed the queue, let the handshake finish. Otherwise
+        // drain and close even if the receiving side and other senders stay alive.
+        if !self.close_sent.swap(true, Ordering::AcqRel) {
+            self.sender.start_close();
+        }
     }
 }
 

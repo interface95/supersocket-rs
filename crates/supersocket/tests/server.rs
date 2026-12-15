@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -1310,6 +1311,187 @@ struct FailsToStart;
 impl Middleware for FailsToStart {
     fn start(&self, _server: &ServerInfo) -> Result<(), BoxError> {
         Err("no database".into())
+    }
+}
+
+struct PausedStartup {
+    entered: mpsc::Sender<mpsc::Sender<bool>>,
+    shutdowns: Arc<AtomicUsize>,
+}
+
+impl Middleware for PausedStartup {
+    fn start(&self, _server: &ServerInfo) -> Result<(), BoxError> {
+        let (resume, resumed) = mpsc::channel();
+        self.entered.send(resume)?;
+        if !resumed.recv_timeout(WAIT)? {
+            return Err("startup rejected".into());
+        }
+
+        Ok(())
+    }
+
+    fn shutdown(&self, _server: &ServerInfo) {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn server_with_paused_startup() -> (
+    Server<TextPackage>,
+    mpsc::Receiver<mpsc::Sender<bool>>,
+    Arc<AtomicUsize>,
+) {
+    let (entered, starting) = mpsc::channel();
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let server = echo_lines()
+        .middleware(PausedStartup {
+            entered,
+            shutdowns: shutdowns.clone(),
+        })
+        .build()
+        .unwrap();
+    (server, starting, shutdowns)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_successful_start_admits_external_connections() {
+    let (server, starting, shutdowns) = server_with_paused_startup();
+    let other = server.clone();
+    let start = tokio::task::spawn_blocking(move || other.start());
+    let resume = starting.recv_timeout(WAIT).unwrap();
+
+    let during = server.serve_connection(common::Stall, ConnectionInfo::default());
+    let status = server.status();
+    let duplicate = server.start();
+    resume.send(false).unwrap();
+    let result = start.await.unwrap();
+
+    assert!(matches!(during, Err(supersocket::Error::NotRunning)));
+    assert_eq!(status, ServerStatus::Starting);
+    assert!(matches!(duplicate, Err(supersocket::Error::AlreadyStarted)));
+    assert!(matches!(result, Err(supersocket::Error::Middleware(_))));
+    assert_eq!(server.status(), ServerStatus::Idle);
+    assert_eq!(server.info().session_count(), 0);
+    assert!(matches!(
+        server.serve_connection(common::Stall, ConnectionInfo::default()),
+        Err(supersocket::Error::NotRunning)
+    ));
+
+    // A retry can start normally, and draining only stops the listeners.
+    let other = server.clone();
+    let retry = tokio::task::spawn_blocking(move || other.start());
+    starting.recv_timeout(WAIT).unwrap().send(true).unwrap();
+    retry.await.unwrap().unwrap();
+    server.stop_accepting();
+    let (mut client, stream) = tokio::io::duplex(32);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    client.write_all(b"hi\r\n").await.unwrap();
+    let mut reply = [0; 4];
+    timeout(WAIT, client.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    server.shutdown().await;
+
+    assert_eq!(&reply, b"hi\r\n");
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(server.info().session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_during_startup_waits_for_rollback_and_prevents_publication() {
+    let (server, starting, shutdowns) = server_with_paused_startup();
+    let other = server.clone();
+    let start = tokio::task::spawn_blocking(move || other.start());
+    let resume = starting.recv_timeout(WAIT).unwrap();
+
+    // Poll shutdown once and drop that waiter. The request must still stand.
+    let stopped_early = tokio::select! {
+        biased;
+        () = server.shutdown() => true,
+        () = std::future::ready(()) => false,
+    };
+    let status = server.status();
+    let stops_before_resume = shutdowns.load(Ordering::SeqCst);
+    resume.send(true).unwrap();
+    let result = start.await.unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    server.shutdown().await;
+
+    assert!(!stopped_early);
+    assert_eq!(status, ServerStatus::Stopping);
+    assert_eq!(stops_before_resume, 0);
+    assert!(matches!(result, Err(supersocket::Error::NotRunning)));
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(server.status(), ServerStatus::Stopped);
+    assert!(server.start().is_err());
+}
+
+#[tokio::test]
+async fn shutdown_before_start_is_final_and_skips_middleware() {
+    let (server, _starting, shutdowns) = server_with_paused_startup();
+
+    server.shutdown().await;
+
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
+    assert_eq!(server.status(), ServerStatus::Stopped);
+    assert!(server.start().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_middleware_cleanup_during_rollback_and_normal_shutdown() {
+    struct PausedShutdown(mpsc::Sender<mpsc::Sender<()>>, Arc<AtomicUsize>);
+
+    impl Middleware for PausedShutdown {
+        fn shutdown(&self, _server: &ServerInfo) {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                let (resume, resumed) = mpsc::channel();
+                self.0.send(resume).unwrap();
+                resumed.recv_timeout(WAIT).unwrap();
+            }
+        }
+    }
+
+    for rollback in [true, false] {
+        let (entered, stopping) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut builder = echo_lines().middleware(PausedShutdown(entered, calls.clone()));
+        if rollback {
+            builder = builder.middleware(FailsToStart);
+        }
+
+        let server = builder.build().unwrap();
+        let other = server.clone();
+        let first = if rollback {
+            tokio::task::spawn_blocking(move || {
+                assert!(matches!(
+                    other.start(),
+                    Err(supersocket::Error::Middleware(_))
+                ));
+            })
+        } else {
+            server.start().unwrap();
+            tokio::spawn(async move { other.shutdown().await })
+        };
+        let resume = stopping.recv_timeout(WAIT).unwrap();
+
+        let returned_early = tokio::select! {
+            biased;
+            () = server.shutdown() => true,
+            () = std::future::ready(()) => false,
+        };
+        let status = server.status();
+        let admission = server.serve_connection(common::Stall, ConnectionInfo::default());
+        resume.send(()).unwrap();
+        timeout(WAIT, first).await.unwrap().unwrap();
+        timeout(WAIT, server.shutdown()).await.unwrap();
+
+        assert!(!returned_early);
+        assert_eq!(status, ServerStatus::Stopping);
+        assert!(matches!(admission, Err(supersocket::Error::NotRunning)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.status(), ServerStatus::Stopped);
     }
 }
 

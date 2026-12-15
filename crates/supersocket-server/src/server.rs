@@ -5,14 +5,11 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
-use supersocket_connection::{Stream, catch_panic};
+use supersocket_connection::{Stream, catch_panic, catch_panic_sync};
 use supersocket_proto::{BoxFilter, PipelineFilter};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
@@ -25,7 +22,7 @@ use crate::{
     layer::{DynStreamLayer, StreamLayer},
     listener::{DynListener, ListenAddr, Listener},
     middleware::{DynMiddleware, Middleware},
-    options::{ListenOptions, ServerOptions},
+    options::{ListenOptions, ServerOptions, checked_deadline},
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState},
 };
 
@@ -169,20 +166,25 @@ where
     Fut: Future<Output = HandlerResult>,
 {
     let handled = catch_panic(async {
-        // Most handlers finish without ever waiting. Setting up a timer costs about as much as
-        // handling a small package, so one is set up only once the handler does wait. Keep the
-        // original deadline so synchronous work in the first poll counts against the limit.
-        let deadline = tokio::time::Instant::now() + limit;
+        // Most handlers finish on their first poll. Only compute a deadline when they wait,
+        // counting synchronous work from before the handler's future was constructed.
+        let started = tokio::time::Instant::now();
         let mut future = std::pin::pin!(start());
-        match std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await {
-            std::task::Poll::Ready(result) => Ok(result),
-            // timeout_at polls the handler first; an already-expired handler must not get a
-            // second poll in which it could finish before the timer is checked.
-            std::task::Poll::Pending if tokio::time::Instant::now() >= deadline => Err(()),
-            std::task::Poll::Pending => tokio::time::timeout_at(deadline, future)
-                .await
-                .map_err(|_| ()),
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await;
+        if let std::task::Poll::Ready(result) = first {
+            return Ok(result);
         }
+
+        // timeout_at polls the handler first. An expired handler must not get another poll.
+        let deadline = checked_deadline(started, limit).ok_or(())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| ())
     })
     .await;
     match handled {
@@ -347,6 +349,7 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     }
 
     /// Runs when a session connects, after [`SessionState::on_connected`].
+    /// The callback is skipped or cancelled if the session starts closing.
     pub fn on_connected<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(Session<S>) -> Fut + Send + Sync + 'static,
@@ -494,11 +497,10 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 layers: self.layers,
                 session_factory: self.session_factory,
                 endpoints,
-                listeners: std::sync::Mutex::new(self.listeners),
+                lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
                 connection_limit,
                 next_session_id: AtomicU64::new(1),
-                started: AtomicBool::new(false),
-                stopped: AtomicBool::new(false),
+                stopped: CancellationToken::new(),
                 accepting: CancellationToken::new(),
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
@@ -513,6 +515,8 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
 pub enum ServerStatus {
     /// Built, not started.
     Idle,
+    /// Binding listeners or starting middleware. Connections cannot be served yet.
+    Starting,
     /// Accepting connections and serving sessions.
     Running,
     /// The listeners are closed after [`Server::stop_accepting`]; the sessions go on.
@@ -527,6 +531,7 @@ impl fmt::Display for ServerStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Idle => "idle",
+            Self::Starting => "starting",
             Self::Running => "running",
             Self::Draining => "draining",
             Self::Stopping => "stopping",
@@ -538,6 +543,16 @@ impl fmt::Display for ServerStatus {
 /// A socket server. Build one with [`Server::builder`].
 pub struct Server<P, S = ()> {
     inner: Arc<ServerInner<P, S>>,
+}
+
+/// Admission and task registration must agree with shutdown about which work to wait for.
+enum Lifecycle {
+    Idle(Vec<Box<dyn DynListener>>),
+    Starting,
+    Running,
+    Stopping { started: bool },
+    Finalizing,
+    Stopped,
 }
 
 pub(crate) struct ServerInner<P, S> {
@@ -555,16 +570,22 @@ pub(crate) struct ServerInner<P, S> {
     pub(crate) session_factory: SessionFactory<S>,
     /// The listeners of the options: TCP and Unix sockets.
     endpoints: Vec<Arc<Endpoint>>,
-    /// Listeners of other transports, taken out when the server starts.
-    listeners: std::sync::Mutex<Vec<Box<dyn DynListener>>>,
+    lifecycle: Mutex<Lifecycle>,
     connection_limit: Option<Arc<Semaphore>>,
     pub(crate) next_session_id: AtomicU64,
-    started: AtomicBool,
-    stopped: AtomicBool,
+    stopped: CancellationToken,
     /// Cancelled to close the listeners while the sessions go on.
     accepting: CancellationToken,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tracker: TaskTracker,
+}
+
+impl<P, S> ServerInner<P, S> {
+    fn shutdown_middleware(&self, middleware: &dyn DynMiddleware<S>) {
+        if let Err(panic) = catch_panic_sync(|| middleware.shutdown(&self.info)) {
+            tracing::error!(%panic, "middleware shutdown panicked");
+        }
+    }
 }
 
 /// A listener of the options, prepared when the server is built and bound when it starts.
@@ -835,91 +856,131 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// Where the server is in its life.
     pub fn status(&self) -> ServerStatus {
         let server = &self.inner;
-        if server.stopped.load(Ordering::SeqCst) {
-            ServerStatus::Stopped
-        } else if server.shutdown.is_cancelled() {
-            ServerStatus::Stopping
-        } else if !server.started.load(Ordering::SeqCst) {
-            ServerStatus::Idle
-        } else if server.accepting.is_cancelled() {
-            ServerStatus::Draining
-        } else {
-            ServerStatus::Running
+        match *server.lifecycle.lock().unwrap() {
+            Lifecycle::Idle(_) => ServerStatus::Idle,
+            Lifecycle::Starting => ServerStatus::Starting,
+            Lifecycle::Running if server.accepting.is_cancelled() => ServerStatus::Draining,
+            Lifecycle::Running => ServerStatus::Running,
+            Lifecycle::Stopping { .. } | Lifecycle::Finalizing => ServerStatus::Stopping,
+            Lifecycle::Stopped => ServerStatus::Stopped,
         }
     }
 
     /// Binds all listeners and starts accepting connections. Returns where they listen, in the
     /// order of the options followed by the listeners added with [`ServerBuilder::listener`];
     /// a TCP listener bound to port 0 reports the port it got.
+    /// If shutdown interrupts startup, started middleware is shut down in reverse order and
+    /// the server cannot be restarted.
     pub fn start(&self) -> Result<Vec<ListenAddr>, Error> {
         let server = &self.inner;
-        if server.started.swap(true, Ordering::SeqCst) {
-            return Err(Error::AlreadyStarted);
-        }
-        // Binding can fail, most often because a port is taken; let the caller try again rather
-        // than leaving the server permanently marked as started.
-        let bind = || {
+
+        // Shutdown must wait for synchronous startup, including rollback and the registration
+        // of listener tasks. Never hold the lifecycle lock while calling application code.
+        let (_startup, listeners) = {
+            let mut lifecycle = server.lifecycle.lock().unwrap();
+            let Lifecycle::Idle(listeners) = &mut *lifecycle else {
+                return Err(Error::AlreadyStarted);
+            };
+
+            let listeners = std::mem::take(listeners);
+            *lifecycle = Lifecycle::Starting;
+            (server.tracker.token(), listeners)
+        };
+
+        let mut started = 0;
+        let mut prepare = || {
             let bound = server
                 .endpoints
                 .iter()
                 .map(|endpoint| Ok((endpoint.bind()?, endpoint.clone())))
                 .collect::<Result<Vec<_>, Error>>()?;
-            let addresses = bound
+            let mut addresses = bound
                 .iter()
                 .map(|(bound, _)| bound.local_addr())
                 .collect::<io::Result<Vec<_>>>()?;
-            Ok::<_, Error>((bound, addresses))
+
+            for middleware in &server.middlewares {
+                if self.status() != ServerStatus::Starting {
+                    return Err(Error::NotRunning);
+                }
+
+                catch_panic_sync(|| middleware.start(&server.info))
+                    .map_err(|panic| Error::Middleware(panic.into()))?
+                    .map_err(Error::Middleware)?;
+                started += 1;
+            }
+
+            for listener in &listeners {
+                if self.status() != ServerStatus::Starting {
+                    return Err(Error::NotRunning);
+                }
+
+                let address =
+                    catch_panic_sync(|| listener.local_addr()).map_err(io::Error::other)?;
+                addresses.push(address);
+            }
+
+            let mut lifecycle = server.lifecycle.lock().unwrap();
+            if !matches!(*lifecycle, Lifecycle::Starting) {
+                return Err(Error::NotRunning);
+            }
+
+            *lifecycle = Lifecycle::Running;
+            Ok((bound, addresses))
         };
-        let (bound, mut addresses) = match bind() {
+        let (bound, addresses) = match prepare() {
             Ok(result) => result,
             Err(error) => {
-                server.started.store(false, Ordering::SeqCst);
+                for middleware in server.middlewares[..started].iter().rev() {
+                    server.shutdown_middleware(middleware.as_ref());
+                }
+
+                let mut lifecycle = server.lifecycle.lock().unwrap();
+                if matches!(*lifecycle, Lifecycle::Starting) {
+                    *lifecycle = Lifecycle::Idle(listeners);
+                }
+
                 return Err(error);
             }
         };
+
         if server.package_handler.is_none() {
             tracing::warn!(
                 server = server.info.name(),
                 "no package handler or commands configured, packages are dropped"
             );
         }
-        let listeners = std::mem::take(&mut *server.listeners.lock().unwrap());
-        if server.endpoints.is_empty() && listeners.is_empty() {
+
+        if addresses.is_empty() {
             tracing::warn!(
                 server = server.info.name(),
                 "no listeners configured, only connections passed to serve_connection are served"
             );
         }
-        for (index, middleware) in server.middlewares.iter().enumerate() {
-            if let Err(error) = middleware.start(&server.info) {
-                // Undo what started: the listeners close when `bound` is dropped.
-                for started in server.middlewares[..index].iter().rev() {
-                    started.shutdown(&server.info);
-                }
-                *server.listeners.lock().unwrap() = listeners;
-                server.started.store(false, Ordering::SeqCst);
-                return Err(Error::Middleware(error));
-            }
-        }
+
         for ((bound, endpoint), address) in bound.into_iter().zip(&addresses) {
             tracing::info!(server = server.info.name(), %address, tls = endpoint.is_secure(), "listening");
             server
                 .tracker
                 .spawn(accept_loop(server.clone(), bound, endpoint));
         }
-        for listener in listeners {
-            let address = listener.local_addr();
+
+        for (listener, address) in listeners
+            .into_iter()
+            .zip(&addresses[server.endpoints.len()..])
+        {
             tracing::info!(server = server.info.name(), %address, "listening");
-            addresses.push(address);
             server
                 .tracker
                 .spawn(custom_accept_loop(server.clone(), listener));
         }
+
         if let Some(timeout) = server.info.options.idle_session_timeout {
             server
                 .tracker
                 .spawn(clear_idle_sessions(server.clone(), timeout));
         }
+
         Ok(addresses)
     }
 
@@ -927,8 +988,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// a Unix socket, stdin and stdout joined with `tokio::io::join`, a connection an HTTP server
     /// upgraded, or an in-memory pipe in a test. The session is like any other: the accept hook
     /// and middleware see it, stream layers wrap it, it joins the session container, and shutting
-    /// down closes it. `connection` tells its addresses. Fails with [`Error::NotRunning`] before
-    /// [`start`](Self::start) and after [`shutdown`](Self::shutdown), and with
+    /// down closes it. `connection` tells its addresses. Fails with [`Error::NotRunning`] until
+    /// [`start`](Self::start) succeeds and once [`shutdown`](Self::shutdown) begins, and with
     /// [`Error::ConnectionLimit`] at [`max_connections`](ServerOptions::max_connections). Must be
     /// called from within a Tokio runtime.
     pub fn serve_connection(
@@ -937,9 +998,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         connection: ConnectionInfo,
     ) -> Result<(), Error> {
         let server = &self.inner;
-        if !server.started.load(Ordering::SeqCst) || server.shutdown.is_cancelled() {
+        let lifecycle = server.lifecycle.lock().unwrap();
+        if !matches!(*lifecycle, Lifecycle::Running) {
             return Err(Error::NotRunning);
         }
+
         let permit = match &server.connection_limit {
             Some(limit) => Some(
                 limit
@@ -949,12 +1012,16 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             ),
             None => None,
         };
-        server.tracker.spawn(connection::serve_stream(
+
+        // Register before shutdown can close the tracker. Spawn outside the lock.
+        let task = server.tracker.track_future(connection::serve_stream(
             server.clone(),
             Box::new(stream),
             connection,
             permit,
         ));
+        drop(lifecycle);
+        tokio::spawn(task);
         Ok(())
     }
 
@@ -970,18 +1037,54 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     }
 
     /// Stops accepting connections, closes every session with [`CloseReason::ServerShutdown`] and
-    /// waits for them to finish.
+    /// waits for them to finish. During startup this waits for the current synchronous
+    /// callback and rolls back middleware that already started.
     pub async fn shutdown(&self) {
         let server = &self.inner;
         tracing::info!(server = server.info.name(), "shutting down");
+        let previous = {
+            let mut lifecycle = server.lifecycle.lock().unwrap();
+            match *lifecycle {
+                Lifecycle::Stopped => return,
+                Lifecycle::Stopping { .. } | Lifecycle::Finalizing => None,
+                _ => {
+                    let started = matches!(*lifecycle, Lifecycle::Running);
+                    let state = std::mem::replace(&mut *lifecycle, Lifecycle::Stopping { started });
+                    Some((state, server.tracker.token()))
+                }
+            }
+        };
+
         server.shutdown.cancel();
         server.tracker.close();
+
+        // Drop any listeners of an idle server outside the lock, before other waiters finish.
+        drop(previous);
         server.tracker.wait().await;
-        if !server.stopped.swap(true, Ordering::SeqCst) {
+
+        // Any waiter can finish shutdown if an earlier waiter was cancelled.
+        let finalize = {
+            let mut lifecycle = server.lifecycle.lock().unwrap();
+            if let Lifecycle::Stopping { started } = *lifecycle {
+                *lifecycle = Lifecycle::Finalizing;
+                Some(started)
+            } else {
+                None
+            }
+        };
+        let Some(started) = finalize else {
+            server.stopped.cancelled().await;
+            return;
+        };
+
+        if started {
             for middleware in &server.middlewares {
-                middleware.shutdown(&server.info);
+                server.shutdown_middleware(middleware.as_ref());
             }
         }
+
+        *server.lifecycle.lock().unwrap() = Lifecycle::Stopped;
+        server.stopped.cancel();
         tracing::info!(server = server.info.name(), "stopped");
     }
 
@@ -1145,18 +1248,25 @@ async fn clear_idle_sessions<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     timeout: Duration,
 ) {
-    let mut interval = tokio::time::interval(server.info.options.clear_idle_session_interval);
-    interval.tick().await;
-    loop {
+    let interval = server.info.options.clear_idle_session_interval;
+    let mut tick = tokio::time::Instant::now();
+
+    // Keep a fixed cadence, even when a scan takes time. An interval near the clock's
+    // limit may no longer fit by the time startup finishes.
+    while let Some(next) = checked_deadline(tick, interval) {
         tokio::select! {
             _ = server.shutdown.cancelled() => return,
-            _ = interval.tick() => {
-                let now = Instant::now();
-                for session in server.info.sessions.find(|session| now.duration_since(session.last_active_time()) >= timeout) {
-                    tracing::debug!(session = session.id(), "closing idle session");
-                    session.close(CloseReason::Timeout);
-                }
-            }
+            _ = tokio::time::sleep_until(next) => tick = next,
+        }
+
+        let now = Instant::now();
+        for session in server
+            .info
+            .sessions
+            .find(|session| now.duration_since(session.last_active_time()) >= timeout)
+        {
+            tracing::debug!(session = session.id(), "closing idle session");
+            session.close(CloseReason::Timeout);
         }
     }
 }
@@ -1179,4 +1289,24 @@ pub async fn shutdown_signal() -> io::Result<()> {
 #[cfg(not(unix))]
 pub async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unrepresentable_handler_deadlines_time_out_before_a_second_poll() {
+        let mut polls = 0;
+        let handler = std::future::poll_fn(|_| {
+            polls += 1;
+            assert_eq!(polls, 1, "handler polled after deadline overflow");
+            std::task::Poll::Pending
+        });
+
+        let result = handle_with_limit(Duration::MAX, || handler).await;
+
+        assert_eq!(polls, 1);
+        assert!(matches!(result, Err(PackageError::Timeout(Duration::MAX))));
+    }
 }

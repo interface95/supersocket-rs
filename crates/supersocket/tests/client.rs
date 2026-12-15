@@ -200,11 +200,18 @@ async fn receiving_closes_the_sender_when_the_receive_task_panics() {
     );
 }
 
-struct WriteFailure;
+#[derive(Clone, Copy)]
+enum WriteFailure {
+    BrokenPipe,
+    Panic,
+}
 
 impl AsyncWrite for WriteFailure {
     fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        match *self {
+            Self::BrokenPipe => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Self::Panic => panic!("custom stream write panicked"),
+        }
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
@@ -216,10 +223,7 @@ impl AsyncWrite for WriteFailure {
 
 impl Connector for WriteFailure {
     async fn connect(&self, _: &Endpoint, _: Option<Connection>) -> io::Result<Connection> {
-        Ok(Connection::new(tokio::io::join(
-            &b"hello\r\n"[..],
-            WriteFailure,
-        )))
+        Ok(Connection::new(tokio::io::join(&b"hello\r\n"[..], *self)))
     }
 }
 
@@ -228,7 +232,7 @@ async fn receiving_drops_a_pending_handler_when_the_writer_fails() {
     let (started, mut entered) = mpsc::unbounded_channel();
     let (done, mut dropped) = mpsc::unbounded_channel();
     let sender = EasyClient::builder(LineFilter::default)
-        .proxy(WriteFailure)
+        .proxy(WriteFailure::BrokenPipe)
         .connect("127.0.0.1:1")
         .await
         .unwrap()
@@ -248,6 +252,67 @@ async fn receiving_drops_a_pending_handler_when_the_writer_fails() {
         .await
         .expect("a write failure left the handler running")
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_writer_panic_releases_waiters_and_rejects_later_sends() {
+    for limit in [1, 2] {
+        let client = EasyClient::builder(LineFilter::default)
+            .proxy(WriteFailure::Panic)
+            .configure(|options| options.send_buffer_limit = limit)
+            .connect("127.0.0.1:1")
+            .await
+            .unwrap();
+        let sender = client.sender();
+
+        // On this runtime the writer cannot run until the next wait. With a limit of
+        // one the next send is already waiting for room when the writer panics.
+        sender.send(b"a").await.unwrap();
+        if limit == 1 {
+            let error = timeout(WAIT, sender.send(b"b"))
+                .await
+                .expect("the writer left a sender waiting for room")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+
+        timeout(WAIT, sender.closed()).await.unwrap();
+        assert_eq!(
+            sender.try_send(b"c").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            timeout(WAIT, sender.send(b"d"))
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}
+
+#[test]
+fn shutting_down_before_the_writer_first_runs_closes_the_queue() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = runtime
+        .block_on(
+            EasyClient::builder(LineFilter::default)
+                .proxy(StallConnector)
+                .connect("127.0.0.1:1"),
+        )
+        .unwrap();
+
+    drop(runtime);
+
+    assert!(client.sender().is_closed());
+    assert_eq!(
+        client.sender().try_send(b"late").unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

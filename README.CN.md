@@ -270,9 +270,13 @@ Server::builder(LineFilter::default)
 
 达到连接上限时，每个监听器最多暂存一个已接受、等待空位的连接，其余连接留在监听队列中。
 获得空位后，`handshake_timeout` 覆盖 PROXY protocol 头、TLS 握手、流包装层和协议握手；等待空位不计入这个时限。
-滚动重启时，`stop_accepting()` 先关掉监听器、让已有会话继续跑完；`run_until(signal)` 让服务端运行到你自己的
-future 完成为止，而不是只能等 Ctrl+C 或 SIGTERM。`Server` 实现了 `Clone`，别的任务可以拿着句柄做这些事；
-`server.status()` 告诉你服务端处于空闲、运行、排空、停止中还是已停止。
+绑定监听器和启动中间件期间，`server.status()` 返回 `ServerStatus::Starting`。`serve_connection()` 从启动成功后
+才开始接受连接。若启动期间请求停机，`shutdown()` 会等待启动过程回滚。会话开始关闭时，仍在等待的
+`on_connected` 回调会被取消，跨 `await` 持有的资源应通过 `Drop` 释放。
+
+滚动重启时，`stop_accepting()` 先关掉监听器，让已有会话继续跑完。排空期间仍可用 `serve_connection()`
+交入连接。`run_until(signal)` 让服务端运行到你自己的 future 完成为止。`Server` 实现了 `Clone`，别的任务
+可以通过克隆的句柄查询状态和请求关闭。
 
 ### 客户端
 
@@ -295,7 +299,8 @@ let sender = client.start_receive(async |sender, package| {
 sender.close().await; // 先把队列里的数据发完，最多等 close_timeout
 ```
 
-后台任务不会让连接一直开着：最后一个发送句柄被丢弃时，连接也会这样关闭。
+如果只需要发起关闭，可调用 `sender.start_close()`，稍后再用 `sender.closed().await` 等待完成。
+丢弃最后一个发送句柄也会启动关闭流程。
 
 连接由一串连接器建立，对应 SuperSocket 的 `IConnector`：第一个负责打开连接，后面的依次往外包一层。
 
@@ -535,7 +540,9 @@ server.serve_connection(stream, ConnectionInfo::default())?; // 管道没有 IP 
 
 反过来，会话也可以把连接交还出来，对应 SuperSocket 的 `DetachAsync`：`session.detach()` 在排队数据发完后以
 `CloseReason::Detached` 关闭会话，返回的 future 给出原始连接和提前读到的字节，交给另一个协议或服务端接管；
-排队数据没能写出去时给出 `None`。要在别的任务里 await 它：交接发生在处理函数返回之后。
+排队数据没能写出去时给出 `None`。交接发生在处理函数返回之后，请在另一个任务中等待。
+如果必须从当前包结束处切换协议，请使用串行处理或将 `max_in_flight` 设为 1。更高的并发上限允许
+框架提前分派后续包，交接时只能保留尚未消费的字节。
 
 ```rust
 let detaching = session.detach()?;
