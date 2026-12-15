@@ -96,6 +96,10 @@ impl Middleware<UserState> for ConnectionLimit {
     }
 
     async fn register_session(&self, session: &UserSession) -> bool {
+        #[allow(
+            deprecated,
+            reason = "AtomicUsize::try_update requires Rust 1.95, above our 1.85 MSRV"
+        )]
         let admitted = self
             .active
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
