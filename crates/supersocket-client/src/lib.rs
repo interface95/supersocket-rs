@@ -1,9 +1,9 @@
 //! Client side of supersocket-rs, modeled on SuperSocket's `EasyClient`.
 //!
 //! An [`EasyClient`] opens its connection through a chain of [`Connector`]s: a
-//! [`TcpConnector`] or a proxy first, then layers such as TLS. It cuts what the server sends into
-//! packages with the same pipeline filters the server uses, and sends through a queue that writes
-//! in batches, like a server session.
+//! [`TcpConnector`], [custom transport](ClientBuilder::transport) or proxy first, then layers
+//! such as TLS. It cuts what the server sends into packages with the same pipeline filters
+//! the server uses, and sends through a queue that writes in batches, like a server session.
 //!
 //! ```no_run
 //! use supersocket_client::EasyClient;

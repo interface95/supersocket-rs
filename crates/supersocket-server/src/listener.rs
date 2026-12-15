@@ -60,7 +60,8 @@ impl From<SocketAddr> for ListenAddr {
 /// the connection limit, the stream layers and the handshake timeout apply, and
 /// [`Server::stop_accepting`](crate::Server::stop_accepting) stops the listener.
 ///
-/// A listener is bound when it is created; the server accepts from it once started.
+/// A listener is bound when it is created; the server accepts from it once started. To defer
+/// binding until startup, register a [`ListenerFactory`] instead.
 ///
 /// ```
 /// use std::io;
@@ -94,6 +95,30 @@ pub trait Listener: Send + 'static {
     fn accept(
         &mut self,
     ) -> impl Future<Output = io::Result<Option<(BoxStream, ConnectionInfo)>>> + Send;
+}
+
+/// Creates a custom listener during [`Server::start`](crate::Server::start).
+/// Register a factory or a closure with
+/// [`ServerBuilder::listener_factory`](crate::ServerBuilder::listener_factory).
+pub trait ListenerFactory: Send + Sync + 'static {
+    /// The type of listener created by this factory.
+    type Listener: Listener;
+
+    /// Binds a fresh listener synchronously. If startup fails and is retried, the previous
+    /// listener is dropped and this method is called again.
+    fn bind(&self) -> io::Result<Self::Listener>;
+}
+
+impl<F, L> ListenerFactory for F
+where
+    F: Fn() -> io::Result<L> + Send + Sync + 'static,
+    L: Listener,
+{
+    type Listener = L;
+
+    fn bind(&self) -> io::Result<L> {
+        self()
+    }
 }
 
 // Traits with async methods cannot be used as trait objects directly, so the server keeps

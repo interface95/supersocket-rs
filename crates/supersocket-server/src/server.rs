@@ -22,7 +22,7 @@ use crate::{
     connection_factory::{ConnectionFactory, ListenerSetup},
     filter_factory::{FilterContext, FilterFactory},
     layer::{DynStreamLayer, StreamLayer},
-    listener::{DynListener, ListenAddr, Listener},
+    listener::{DynListener, ListenAddr, Listener, ListenerFactory},
     middleware::{DynMiddleware, Middleware},
     options::{ListenOptions, ServerOptions, checked_deadline},
     scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
@@ -264,7 +264,7 @@ pub struct ServerBuilder<P, S = ()> {
     sessions: Option<SessionContainer<S>>,
     scheduler: Option<Box<dyn DynPackageHandlingScheduler<P, S>>>,
     /// Listeners of other transports, besides those in the options.
-    listeners: Vec<Box<dyn DynListener>>,
+    listeners: Vec<ListenerRegistration>,
 }
 
 impl<P: Send + 'static> ServerBuilder<P> {
@@ -517,7 +517,21 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// socket listeners of the options do not cover; see [`Listener`]. Its connections are served
     /// like the others, and [`Server::stop_accepting`] stops it.
     pub fn listener(mut self, listener: impl Listener) -> Self {
-        self.listeners.push(Box::new(listener));
+        self.listeners
+            .push(ListenerRegistration::Bound(Box::new(listener)));
+        self
+    }
+
+    /// Binds a custom listener when [`Server::start`] runs, before middleware starts. Accepts
+    /// a [`ListenerFactory`] or a closure returning an [`io::Result`] of a listener.
+    ///
+    /// If startup fails, the server drops listeners created by factories and keeps those
+    /// registered with [`Self::listener`]. A retry calls the factories again.
+    pub fn listener_factory(mut self, factory: impl ListenerFactory) -> Self {
+        self.listeners
+            .push(ListenerRegistration::Factory(Box::new(move || {
+                Ok(Box::new(factory.bind()?))
+            })));
         self
     }
 
@@ -643,9 +657,14 @@ pub struct Server<P, S = ()> {
     inner: Arc<ServerInner<P, S>>,
 }
 
+enum ListenerRegistration {
+    Bound(Box<dyn DynListener>),
+    Factory(Box<dyn Fn() -> io::Result<Box<dyn DynListener>> + Send + Sync>),
+}
+
 /// Admission and task registration must agree with shutdown about which work to wait for.
 enum Lifecycle {
-    Idle(Vec<Box<dyn DynListener>>),
+    Idle(Vec<ListenerRegistration>),
     Starting,
     Running,
     Stopping { started: bool },
@@ -1005,8 +1024,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     }
 
     /// Binds all listeners and starts accepting connections. Returns where they listen, in the
-    /// order of the options followed by the listeners added with [`ServerBuilder::listener`];
-    /// a TCP listener bound to port 0 reports the port it got.
+    /// order of the options followed by custom listeners and factories in registration order.
+    /// A TCP listener bound to port 0 reports the port it got.
     /// If shutdown interrupts startup, started middleware is shut down in reverse order and
     /// the server cannot be restarted.
     pub fn start(&self) -> Result<Vec<ListenAddr>, Error> {
@@ -1037,6 +1056,18 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 .map(|(bound, _)| bound.local_addr())
                 .collect::<io::Result<Vec<_>>>()?;
 
+            // Keep factory results local to this attempt, so rollback only retains registrations.
+            let mut created = Vec::new();
+            for registration in &listeners {
+                if let ListenerRegistration::Factory(bind) = registration {
+                    if self.status() != ServerStatus::Starting {
+                        return Err(Error::NotRunning);
+                    }
+
+                    created.push(catch_panic_sync(bind).map_err(io::Error::other)??);
+                }
+            }
+
             for middleware in &server.middlewares {
                 if self.status() != ServerStatus::Starting {
                     return Err(Error::NotRunning);
@@ -1048,11 +1079,18 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 started += 1;
             }
 
-            for listener in &listeners {
+            let mut fresh = created.iter();
+            for registration in &listeners {
                 if self.status() != ServerStatus::Starting {
                     return Err(Error::NotRunning);
                 }
 
+                let listener = match registration {
+                    ListenerRegistration::Bound(listener) => listener,
+                    ListenerRegistration::Factory(_) => {
+                        fresh.next().expect("one listener per factory")
+                    }
+                };
                 let address =
                     catch_panic_sync(|| listener.local_addr()).map_err(io::Error::other)?;
                 addresses.push(address);
@@ -1064,9 +1102,9 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             }
 
             *lifecycle = Lifecycle::Running;
-            Ok((bound, addresses))
+            Ok((bound, created, addresses))
         };
-        let (bound, addresses) = match prepare() {
+        let (bound, created, addresses) = match prepare() {
             Ok(result) => result,
             Err(error) => {
                 for middleware in server.middlewares[..started].iter().rev() {
@@ -1103,10 +1141,15 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 .spawn(accept_loop(server.clone(), bound, endpoint));
         }
 
-        for (listener, address) in listeners
+        let mut fresh = created.into_iter();
+        for (registration, address) in listeners
             .into_iter()
             .zip(&addresses[server.endpoints.len()..])
         {
+            let listener = match registration {
+                ListenerRegistration::Bound(listener) => listener,
+                ListenerRegistration::Factory(_) => fresh.next().expect("one listener per factory"),
+            };
             tracing::info!(server = server.info.name(), %address, "listening");
             server
                 .tracker

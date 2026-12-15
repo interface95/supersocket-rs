@@ -19,7 +19,7 @@ tls = ["supersocket-server/tls", "supersocket-client?/tls", "supersocket-websock
 ## Loading `ServerOptions` from TOML or JSON files with environment overrides.
 config = ["supersocket-server/config"]
 ## The client, `EasyClient`, and with `websocket` the WebSocket client.
-client = ["dep:supersocket-client", "supersocket-websocket?/client"]
+client = ["dep:supersocket-client", "supersocket-websocket?/client", "supersocket-kcp?/client"]
 ## HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 proxy = ["client", "supersocket-client/proxy"]
 ## The WebSocket server, and with `client` the WebSocket client.
@@ -34,6 +34,8 @@ deflate = ["websocket", "supersocket-websocket/deflate"]
 json = ["supersocket-server/json", "supersocket-websocket?/json"]
 ## The UDP listener, `udp::UdpListener`, which serves datagrams as sessions.
 udp = ["dep:supersocket-udp"]
+## Reliable KCP streams over UDP, with an optional SuperSocket handshake.
+kcp = ["dep:supersocket-kcp"]
 ## HTTP/1.1 in the `http` module: a request filter, responses, keep-alive and Server-Sent Events.
 http = ["dep:supersocket-http"]
 
@@ -44,6 +46,7 @@ supersocket-server.workspace = true
 supersocket-client = { workspace = true, optional = true }
 supersocket-websocket = { workspace = true, optional = true }
 supersocket-udp = { workspace = true, optional = true }
+supersocket-kcp = { workspace = true, optional = true }
 supersocket-http = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -93,6 +96,14 @@ required-features = ["http"]
 name = "udp_echo_server"
 required-features = ["udp"]
 
+[[example]]
+name = "kcp_echo_server"
+required-features = ["kcp"]
+
+[[example]]
+name = "kcp_echo_client"
+required-features = ["kcp", "client"]
+
 [[test]]
 name = "tls"
 required-features = ["tls"]
@@ -136,6 +147,18 @@ required-features = ["udp"]
 [[test]]
 name = "http"
 required-features = ["http"]
+
+[[test]]
+name = "kcp"
+required-features = ["kcp"]
+
+[[test]]
+name = "kcp_transport"
+required-features = ["kcp", "client"]
+
+[[test]]
+name = "kcp_client"
+required-features = ["kcp", "client"]
 
 [lints]
 workspace = true

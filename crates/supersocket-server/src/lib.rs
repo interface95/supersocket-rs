@@ -62,7 +62,7 @@ pub use json::{Json, JsonCommand};
 #[cfg(feature = "gzip")]
 pub use layer::GzipLayer;
 pub use layer::StreamLayer;
-pub use listener::{ListenAddr, Listener};
+pub use listener::{ListenAddr, Listener, ListenerFactory};
 pub use middleware::Middleware;
 pub use options::{ListenOptions, PackageHandling, ServerOptions, TlsOptions};
 pub use proxy_protocol::{ProxyCommand, ProxyInfo};

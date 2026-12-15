@@ -51,7 +51,9 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use supersocket_connection::{BoxStream, catch_panic_sync};
-use supersocket_server::{ConnectionInfo, ListenAddr, Listener};
+use supersocket_server::{
+    ConnectionInfo, ListenAddr, Listener, ListenerFactory, ServerBuilder, SessionState,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UdpSocket,
@@ -94,6 +96,42 @@ const DEFAULT_SEND_SIZE: usize = 8 * 1024;
 
 /// How many datagrams may wait for a session that is busy; further ones are dropped.
 const QUEUE_CAPACITY: usize = 64;
+
+/// Binds a UDP listener when the server starts. For custom session keys or queue settings,
+/// pass a closure to [`ServerBuilder::listener_factory`] instead.
+#[derive(Debug, Clone)]
+pub struct UdpListenerFactory {
+    address: String,
+}
+
+impl UdpListenerFactory {
+    /// A socket address or host and port, resolved at startup.
+    pub fn new(address: impl ToString) -> Self {
+        Self {
+            address: address.to_string(),
+        }
+    }
+}
+
+impl ListenerFactory for UdpListenerFactory {
+    type Listener = UdpListener;
+
+    fn bind(&self) -> io::Result<UdpListener> {
+        UdpListener::from_std(std::net::UdpSocket::bind(&self.address)?)
+    }
+}
+
+/// Adds UDP listeners to a server.
+pub trait UdpServerBuilderExt {
+    /// Binds a UDP socket at server startup, with one session per peer address.
+    fn listen_udp(self, address: impl ToString) -> Self;
+}
+
+impl<P: Send + 'static, S: SessionState> UdpServerBuilderExt for ServerBuilder<P, S> {
+    fn listen_udp(self, address: impl ToString) -> Self {
+        self.listener_factory(UdpListenerFactory::new(address))
+    }
+}
 
 /// A UDP socket that serves datagrams as sessions; see the [crate] documentation. Add it
 /// to a server with [`ServerBuilder::listener`](supersocket_server::ServerBuilder::listener).
@@ -174,7 +212,10 @@ impl Entry {
 impl UdpListener {
     /// Binds a UDP socket at `address`. Must be called from within a Tokio runtime.
     pub fn bind(address: SocketAddr) -> io::Result<Self> {
-        let socket = std::net::UdpSocket::bind(address)?;
+        Self::from_std(std::net::UdpSocket::bind(address)?)
+    }
+
+    fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         Self::from_socket(UdpSocket::from_std(socket)?)
     }
