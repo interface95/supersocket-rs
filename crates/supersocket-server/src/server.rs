@@ -1267,6 +1267,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
 ) {
     loop {
         let accepted = tokio::select! {
+            biased;
             _ = server.shutdown.cancelled() => break,
             _ = server.accepting.cancelled() => break,
             accepted = bound.accept() => accepted,
@@ -1334,6 +1335,7 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
 ) {
     loop {
         let accepted = tokio::select! {
+            biased;
             _ = server.shutdown.cancelled() => return,
             _ = server.accepting.cancelled() => return,
             accepted = listener.accept() => accepted,
@@ -1370,8 +1372,11 @@ async fn acquire_permit<P, S>(
     server: &ServerInner<P, S>,
 ) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
     let Some(limit) = &server.connection_limit else {
-        return Some(None);
+        // The listener can finish an accept while cancellation is already in progress.
+        return (!server.accepting.is_cancelled() && !server.shutdown.is_cancelled())
+            .then_some(None);
     };
+
     tokio::select! {
         biased;
         _ = server.shutdown.cancelled() => None,
@@ -1401,7 +1406,7 @@ async fn clear_idle_sessions<P: Send + 'static, S: SessionState>(
         for session in server
             .info
             .sessions
-            .find(|session| now.duration_since(session.last_active_time()) >= timeout)
+            .find_locked(|session| now.duration_since(session.last_active_time()) >= timeout)
         {
             tracing::debug!(session = session.id(), "closing idle session");
             session.close(CloseReason::Timeout);

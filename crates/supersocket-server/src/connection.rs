@@ -43,8 +43,14 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
         // Set up in a block of its own, so that nothing of it is kept while the session runs.
         let Some(session) = ({
             let (mut stream, mut connection) = (stream, connection);
-            let Some(buffered) =
-                read_proxy_header(&listener, &mut stream, &mut connection, deadline).await
+            let Some(buffered) = read_proxy_header(
+                &listener,
+                &mut stream,
+                &mut connection,
+                &server.shutdown,
+                deadline,
+            )
+            .await
             else {
                 return;
             };
@@ -87,8 +93,14 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
         let _permit = permit;
         let Some(session) = ({
             let (mut stream, mut connection) = (stream, connection);
-            let Some(buffered) =
-                read_proxy_header(&listener, &mut stream, &mut connection, deadline).await
+            let Some(buffered) = read_proxy_header(
+                &listener,
+                &mut stream,
+                &mut connection,
+                &server.shutdown,
+                deadline,
+            )
+            .await
             else {
                 return;
             };
@@ -99,13 +111,17 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
             // Bytes that arrived with a PROXY protocol header are the start of the handshake.
             // Boxed, so that the session does not keep the handshake's state.
             let stream = Rewind::new(buffered.freeze(), stream);
-            let stream = match Box::pin(tls.accept(stream, deadline)).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    tracing::debug!(%error, "TLS handshake failed");
-                    return;
-                }
+            let Some(stream) = Box::pin(setup_io(
+                &server.shutdown,
+                deadline,
+                "TLS handshake",
+                tls.accept(stream),
+            ))
+            .await
+            else {
+                return;
             };
+
             connection.secure = true;
             connection.tls = Some(Box::new(crate::TlsInfo::new(stream.get_ref().1)));
             let (reader, writer) = tokio::io::split(stream);
@@ -191,7 +207,14 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (mut stream, mut connection) = (stream, connection);
-    let Some(buffered) = read_proxy_header(listener, &mut stream, &mut connection, deadline).await
+    let Some(buffered) = read_proxy_header(
+        listener,
+        &mut stream,
+        &mut connection,
+        &server.shutdown,
+        deadline,
+    )
+    .await
     else {
         return;
     };
@@ -201,13 +224,17 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
     let stream = Rewind::new(buffered.freeze(), stream);
     #[cfg(feature = "tls")]
     let stream: BoxStream = if let Some(tls) = &listener.tls {
-        let stream = match Box::pin(tls.accept(stream, deadline)).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::debug!(%error, "TLS handshake failed");
-                return;
-            }
+        let Some(stream) = Box::pin(setup_io(
+            &server.shutdown,
+            deadline,
+            "TLS handshake",
+            tls.accept(stream),
+        ))
+        .await
+        else {
+            return;
         };
+
         connection.secure = true;
         connection.tls = Some(Box::new(crate::TlsInfo::new(stream.get_ref().1)));
         Box::new(stream)
@@ -293,7 +320,8 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
         .or(server.setup.factory.as_deref());
     if let Some(factory) = factory {
         let create = async { factory.create(wrapping.await?, &connection).await };
-        let Some(parts) = setup_io(&server.shutdown, deadline, create).await else {
+        let Some(parts) = setup_io(&server.shutdown, deadline, "connection factory", create).await
+        else {
             return;
         };
 
@@ -312,7 +340,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
     }
 
     // Preserve the concrete reader on transports that do not need custom I/O halves.
-    let Some(stream) = setup_io(&server.shutdown, deadline, wrapping).await else {
+    let Some(stream) = setup_io(&server.shutdown, deadline, "stream layers", wrapping).await else {
         return;
     };
     let (reader, writer) = tokio::io::split(stream);
@@ -329,17 +357,18 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
     }
 }
 
-/// Stream layers and the optional factory share the connection's original deadline.
+/// All setup stages share the original connection deadline and stop on server shutdown.
 async fn setup_io<T>(
     shutdown: &tokio_util::sync::CancellationToken,
     deadline: Instant,
+    stage: &'static str,
     setup: impl Future<Output = std::io::Result<T>>,
 ) -> Option<T> {
     let result = tokio::select! {
         biased;
         () = shutdown.cancelled() => return None,
         () = tokio::time::sleep_until(deadline) => {
-            tracing::debug!("connection setup timed out");
+            tracing::debug!(stage, "connection setup timed out");
             return None;
         }
         result = catch_panic(setup) => result,
@@ -347,11 +376,11 @@ async fn setup_io<T>(
     match result {
         Ok(Ok(io)) => Some(io),
         Ok(Err(error)) => {
-            tracing::debug!(%error, "connection setup failed");
+            tracing::debug!(stage, %error, "connection setup failed");
             None
         }
         Err(panic) => {
-            tracing::error!(%panic, "connection setup panicked");
+            tracing::error!(stage, %panic, "connection setup panicked");
             None
         }
     }
@@ -407,28 +436,18 @@ async fn read_proxy_header(
     listener: &Endpoint,
     stream: &mut (impl AsyncRead + Unpin),
     connection: &mut ConnectionInfo,
+    shutdown: &tokio_util::sync::CancellationToken,
     deadline: Instant,
 ) -> Option<BytesMut> {
     if !listener.options.proxy_protocol {
         return Some(BytesMut::new());
     }
+
     let header = proxy_protocol::read_header(stream, connection.remote_addr);
-    match tokio::time::timeout_at(deadline, header).await {
-        Ok(Ok((info, rest))) => {
-            connection.set_proxy(info);
-            tracing::Span::current()
-                .record("remote", tracing::field::display(connection.remote_addr));
-            Some(rest)
-        }
-        Ok(Err(error)) => {
-            tracing::debug!(%error, "invalid PROXY protocol header");
-            None
-        }
-        Err(_) => {
-            tracing::debug!("timed out waiting for the PROXY protocol header");
-            None
-        }
-    }
+    let (info, rest) = setup_io(shutdown, deadline, "PROXY header", header).await?;
+    connection.set_proxy(info);
+    tracing::Span::current().record("remote", tracing::field::display(connection.remote_addr));
+    Some(rest)
 }
 
 /// Creates the session and the reader of its packages, which starts with `buffered`, and returns
@@ -526,8 +545,6 @@ async fn run_session<P, S, R>(
 
     if let Err(reason) = register(&server, &session, deadline).await {
         tracing::debug!(%reason, "session registration failed");
-        session.close(reason);
-        session.close_send_queue();
         if tokio::time::timeout_at(close_deadline(&server), &mut writer_task)
             .await
             .is_err()
@@ -666,7 +683,9 @@ async fn register<P, S: SessionState>(
         if let Err(reason) = result {
             session.close(reason);
 
-            // Rollback itself may await a handover requested during registration.
+            // Rollback may try to send into a full queue or await a pending handover.
+            // Reject new sends while the writer drains any reply already accepted.
+            session.close_send_queue();
             session.hand_over(None);
             for registered in server.middlewares[..index].iter().rev() {
                 if let Err(panic) =

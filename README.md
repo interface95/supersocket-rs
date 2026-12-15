@@ -265,6 +265,8 @@ its address or TLS client certificate, by `.session_with(|connection| S { .. })`
 After choosing the state type, use `.session_store(store)` to replace the default in-memory
 store. A `SessionStore<S>` provides synchronous insert, removal, lookup by ID and iteration.
 Keep blocking I/O out of these calls. The server manages publication, counts and cleanup.
+`sessions().find(...)` takes a snapshot before calling your predicate, so it can look up other
+sessions. Use `for_each` for a quick pass that never calls back into the container.
 After authenticating a connected session, call `session.bind_key(device_id)` to look it up with
 `server.info().sessions().get_by_key(device_id)`. Each session can own one key. The latest
 binding wins and closing the previous owner leaves the new binding intact. Call
@@ -310,6 +312,7 @@ cancels queued work. In concurrent mode packages can reach the scheduler out of 
 `idle_session_timeout` closes sessions that neither received nor sent anything for that long, so
 a session that only pushes data, such as a Server-Sent Events stream, stays open.
 `session.last_received_time()` and `last_sent_time()` tell the two apart.
+An empty send or an encoder that appends no bytes leaves the idle timer unchanged.
 
 ### Accepting connections, limits and shutdown
 
@@ -360,6 +363,9 @@ sender.close().await; // sends what is queued first, for up to `close_timeout`
 
 To start closing immediately and wait later, call `sender.start_close()` and then
 `sender.closed().await`. Dropping the last sender also starts the closing process.
+You can call `is_closed()` and `start_close()` inside a send encoder. The writer drains the
+current encoding if it succeeds. Avoid nested sends because the encoder holds the queue lock.
+A client `receive_buffer_size` of zero uses the 4 KiB default.
 
 The connection is built by a chain of connectors, like SuperSocket's `IConnector`: the first
 one opens it, later ones wrap it.
@@ -692,6 +698,8 @@ A task of its own receives the datagrams, so the sessions go on while the server
 connection slot for a new peer; that peer's first datagram is lost then, as a network would lose
 it. Empty datagrams are ignored, and a reply larger than `max_send_size` (8 KiB by default) goes
 out as several datagrams.
+The listener truncates incoming datagrams to `max_datagram_size` before computing the session
+key. On Windows it receives into a buffer of at least 64 KiB to preserve the sender address.
 
 If a receive is interrupted or a peer causes a connection reset or refusal, the listener
 keeps existing sessions and retries immediately. Consecutive failures trigger a backoff
@@ -710,6 +718,9 @@ With the `http` feature, `HttpFilter` cuts a connection into `HttpRequest`s, bod
 with keep-alive and chunked bodies, like SuperSocket's `SuperSocket.Http`. `respond` answers
 with an `HttpResponse` and keeps the connection alive when both sides allow it, and `start_sse`
 opens a Server-Sent Events stream with an optional heartbeat, sent only while nothing else is.
+A zero interval disables the heartbeat. For an ordinary fixed-length response the encoder uses
+the actual body length and the final keep-alive decision, even if you supplied conflicting headers.
+Use `keep_alive(false)` to request closure. For `HEAD`, `respond` omits the body.
 For `204 No Content`, the encoder omits the body, `Content-Length` and `Transfer-Encoding`,
 even if the application supplied them.
 Requests whose body framing is ambiguous, such as `Transfer-Encoding` together with

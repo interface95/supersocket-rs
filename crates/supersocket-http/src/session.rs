@@ -3,7 +3,7 @@ use std::{fmt, future::Future, io, time::Duration};
 use bytes::BytesMut;
 use supersocket_server::{CloseReason, Session, SessionState};
 
-use crate::{HttpRequest, HttpResponse, HttpVersion};
+use crate::{HttpRequest, HttpResponse};
 
 /// Sending HTTP responses on a [`Session`].
 pub trait HttpSessionExt {
@@ -16,6 +16,7 @@ pub trait HttpSessionExt {
 
     /// Answers `request` with `response`, keeping the connection alive for the next request only
     /// when both allow it; see [`HttpRequest::keep_alive`] and [`HttpResponse::keep_alive`].
+    /// For `HEAD`, sends the headers without the body.
     fn respond(
         &self,
         request: &HttpRequest,
@@ -67,13 +68,7 @@ impl<S: SessionState> HttpSessionExt for Session<S> {
     }
 
     async fn respond(&self, request: &HttpRequest, response: HttpResponse) -> io::Result<()> {
-        let keep_alive = request.keep_alive() && response.is_keep_alive();
-        let mut response = response.keep_alive(keep_alive);
-        // An HTTP/1.0 client only reuses the connection when told so.
-        if keep_alive && request.version() == HttpVersion::Http10 {
-            response = response.header("Connection", "keep-alive");
-        }
-        self.send_response(response).await
+        self.send_response(response.for_request(request)).await
     }
 
     async fn start_sse(&self, options: SseOptions) -> io::Result<SseWriter<S>> {
@@ -95,7 +90,7 @@ impl<S: SessionState> HttpSessionExt for Session<S> {
         let writer = SseWriter {
             session: self.clone(),
         };
-        if let Some(interval) = options.keep_alive {
+        if let Some(interval) = options.keep_alive.filter(|interval| !interval.is_zero()) {
             let writer = writer.clone();
             tokio::spawn(async move {
                 loop {
@@ -128,7 +123,7 @@ pub struct SseOptions {
     /// the client's own.
     pub retry: Option<Duration>,
     /// Send a comment line this often while nothing else is sent, so that proxies and clients
-    /// do not take the stream for dead. Default: none.
+    /// do not take the stream for dead. Zero disables heartbeats. Default: none.
     pub keep_alive: Option<Duration>,
 }
 
@@ -145,7 +140,7 @@ impl SseOptions {
         self
     }
 
-    /// Sends a comment line every `interval` while nothing else is sent.
+    /// Sends a comment line every `interval` while nothing else is sent. Zero disables heartbeats.
     pub fn keep_alive(mut self, interval: Duration) -> Self {
         self.keep_alive = Some(interval);
         self

@@ -241,6 +241,7 @@ session.server().sessions().for_each(|other| {
 
 选择会话状态后，可用 `.session_store(store)` 替换默认的内存存储。自定义 `SessionStore<S>` 提供
 同步的插入、移除、按 ID 查询和遍历操作，避免在其中执行阻塞 I/O。框架负责登记、统计和关闭清理。
+`sessions().find(...)` 先取得快照，筛选时可以回查其他会话。只做快速遍历且无需回查容器时，可用 `for_each`。
 认证完成且会话已连接后，调用 `session.bind_key(device_id)` 绑定业务标识，通过
 `server.info().sessions().get_by_key(device_id)` 查询。一个会话只能绑定一个标识，重复绑定时由新会话接管。
 旧连接关闭不会清除新绑定，也可以调用 `session.unbind_key()` 主动解绑。
@@ -280,6 +281,7 @@ Server::builder(LineFilter::default)
 
 `idle_session_timeout` 关掉在这段时间里既没收到也没发出任何数据的会话，所以只往外推数据的会话（比如 Server-Sent Events 流）
 不会被当成空闲。`session.last_received_time()` 和 `last_sent_time()` 分别给出两者的时间。
+发送空数据或编码器没有追加任何字节时，空闲计时保持不变。
 
 ### 接受连接、上限和关闭
 
@@ -325,6 +327,8 @@ sender.close().await; // 先把队列里的数据发完，最多等 close_timeou
 
 如果只需要发起关闭，可调用 `sender.start_close()`，稍后再用 `sender.closed().await` 等待完成。
 丢弃最后一个发送句柄也会启动关闭流程。
+发送编码器内可以调用 `is_closed()` 和 `start_close()`。当前编码成功后，写入任务会排空这些数据。
+编码器执行时持有队列锁，请避免嵌套发送。客户端将 `receive_buffer_size` 设为零时使用默认的 4 KiB。
 
 连接由一串连接器建立，对应 SuperSocket 的 `IConnector`：第一个负责打开连接，后面的依次往外包一层。
 
@@ -612,6 +616,7 @@ Server::builder(LineFilter::default)
 
 数据报由一个单独的任务接收，所以服务端为新对端等待连接名额时，已有会话照常收发；那个新对端的第一个数据报这时会丢掉，
 就像网络丢包一样。空数据报会被忽略，超过 `max_send_size`（默认 8 KiB）的回复会拆成多个数据报发出。
+监听器先按 `max_datagram_size` 截断收到的数据报，再计算会话键。Windows 上的接收缓冲区至少为 64 KiB，以便保留发送方地址。
 
 收包被中断，或收到对端重置、拒绝连接等错误时，监听器会保留已有会话并立即重试。连续失败时会逐步延长重试间隔，
 最长 100 ms。成功收包后，重试间隔重置。
@@ -627,7 +632,9 @@ Server::builder(LineFilter::default)
 
 开启 `http` feature 后，`HttpFilter` 把连接切成一个个 `HttpRequest`（含正文），支持 keep-alive 和分块正文，对应 SuperSocket 的
 `SuperSocket.Http`。`respond` 用 `HttpResponse` 应答，双方都允许时保持连接；`start_sse` 打开一条 Server-Sent Events 流，
-可以带心跳，心跳只在没有其他数据发出时才发。编码 `204 No Content` 响应时，即使应用显式设置了正文、
+可以带心跳，心跳只在没有其他数据发出时才发。间隔为零时禁用心跳。普通定长响应使用正文的实际字节数和最终的连接复用决定，
+即使手填的响应头与之冲突也一样。要关闭连接请用 `keep_alive(false)`。对于 `HEAD` 请求，`respond` 会省略正文。
+编码 `204 No Content` 响应时，即使应用显式设置了正文、
 `Content-Length` 或 `Transfer-Encoding`，编码器也会省略它们。正文定界有歧义的请求（比如同时带 `Transfer-Encoding` 和 `Content-Length`）
 按 RFC 9112 的要求拒绝。这是给在自己协议之外还要提供健康检查、推送流之类接口的服务用的小型 HTTP，不是 Web 框架。
 

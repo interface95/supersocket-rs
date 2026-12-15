@@ -231,6 +231,97 @@ async fn server_sent_events_stream_until_the_session_closes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_headers_follow_the_body_and_the_connection_lifecycle() {
+    let (server, address) = start(Server::builder(HttpFilter::default).on_package(
+        async |session, request| {
+            let response = HttpResponse::ok()
+                .header("Content-Length", "1")
+                .header("Connection", "close")
+                .header("coNNection", "keep-alive")
+                .body("你好");
+            session.respond(&request, response).await?;
+            Ok(())
+        },
+    ));
+    let mut client = Client::connect(address).await;
+
+    client
+        .send(b"GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .await;
+
+    for connection in ["keep-alive", "close"] {
+        let (status, headers, body) = read_response(&mut client).await;
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(
+            headers,
+            [
+                "Content-Length: 6".to_owned(),
+                format!("Connection: {connection}")
+            ]
+        );
+        assert_eq!(body, "你好");
+    }
+
+    client.expect_closed().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn head_keeps_the_representation_length_without_sending_content() {
+    let (server, address) = start(Server::builder(HttpFilter::default).on_package(
+        async |session, request| {
+            let response = if request.path() == "/metadata" {
+                HttpResponse::ok().header("Content-Length", "42")
+            } else {
+                HttpResponse::ok().body("hello")
+            };
+            session.respond(&request, response).await?;
+            Ok(())
+        },
+    ));
+    let mut client = Client::connect(address).await;
+
+    client
+        .send(b"HEAD /metadata HTTP/1.1\r\n\r\nHEAD / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n")
+        .await;
+
+    for length in [42, 5] {
+        assert_eq!(client.line().await, "HTTP/1.1 200 OK");
+        assert_eq!(client.line().await, format!("Content-Length: {length}"));
+        assert_eq!(client.line().await, "");
+    }
+
+    let (status, _, body) = read_response(&mut client).await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(body, "hello");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_sse_interval_disables_heartbeats() {
+    let (server, address) = start(Server::builder(HttpFilter::default).on_package(
+        async |session, _| {
+            session
+                .start_sse(SseOptions {
+                    keep_alive: Some(Duration::ZERO),
+                    ..SseOptions::default()
+                })
+                .await?;
+            Ok(())
+        },
+    ));
+    let mut client = Client::connect(address).await;
+    client.send(b"GET /events HTTP/1.1\r\n\r\n").await;
+    let (status, _, _) = read_response(&mut client).await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+
+    let result = tokio::time::timeout(Duration::from_millis(50), client.reader().read_u8()).await;
+
+    assert!(result.is_err(), "unexpected SSE output: {result:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_requests_close_the_connection() {
     let (builder, mut reasons) = common::track_close_reasons(service());
     let (server, address) = start(builder);

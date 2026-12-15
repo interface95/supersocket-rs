@@ -396,7 +396,7 @@ impl<S> Session<S> {
             + Duration::from_millis(self.inner.last_received_ms.load(Ordering::Relaxed))
     }
 
-    /// When data was last queued to be sent to the peer.
+    /// When data was last queued to be sent to the peer. Empty sends do not count as activity.
     pub fn last_sent_time(&self) -> Instant {
         self.inner.started_at
             + Duration::from_millis(self.inner.last_sent_ms.load(Ordering::Relaxed))
@@ -445,24 +445,23 @@ impl<S> Session<S> {
     /// this waits until the writer has taken them. Fails once the session has stopped sending,
     /// which happens after it closed and its last data was queued.
     pub async fn send(&self, data: impl AsRef<[u8]>) -> io::Result<()> {
-        self.inner.send_queue.send(data.as_ref()).await?;
-        self.touch_sent();
-        Ok(())
+        self.send_vectored(&[data.as_ref()]).await
     }
 
     /// Queues `data` without waiting: fails with [`ErrorKind::WouldBlock`](io::ErrorKind::WouldBlock)
     /// while the send buffer limit is reached. For broadcasts, where a session that reads slowly
     /// should be skipped rather than hold up the others.
     pub fn try_send(&self, data: impl AsRef<[u8]>) -> io::Result<()> {
-        self.inner.send_queue.try_send(data.as_ref())?;
-        self.touch_sent();
-        Ok(())
+        self.try_send_vectored(&[data.as_ref()])
     }
 
     /// Queues `parts` back to back as one piece without waiting, like [`try_send`](Self::try_send).
     pub fn try_send_vectored(&self, parts: &[&[u8]]) -> io::Result<()> {
         self.inner.send_queue.try_send_vectored(parts)?;
-        self.touch_sent();
+        if parts.iter().any(|part| !part.is_empty()) {
+            self.touch_sent();
+        }
+
         Ok(())
     }
 
@@ -471,7 +470,10 @@ impl<S> Session<S> {
     /// payload.
     pub async fn send_vectored(&self, parts: &[&[u8]]) -> io::Result<()> {
         self.inner.send_queue.send_vectored(parts).await?;
-        self.touch_sent();
+        if parts.iter().any(|part| !part.is_empty()) {
+            self.touch_sent();
+        }
+
         Ok(())
     }
 
@@ -479,8 +481,12 @@ impl<S> Session<S> {
     /// fail, while what is queued is still sent and the session keeps reading. For a goodbye
     /// message that nothing may follow, such as a WebSocket close frame.
     pub fn send_last(&self, data: impl AsRef<[u8]>) -> io::Result<()> {
-        self.inner.send_queue.send_last(data.as_ref())?;
-        self.touch_sent();
+        let data = data.as_ref();
+        self.inner.send_queue.send_last(data)?;
+        if !data.is_empty() {
+            self.touch_sent();
+        }
+
         Ok(())
     }
 
@@ -519,9 +525,10 @@ impl<S> Session<S> {
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.inner.send_queue.send_with(write).await?;
-        self.touch_sent();
-        Ok(())
+        self.inner
+            .send_queue
+            .send_with(self.track_write(write))
+            .await
     }
 
     /// Formats `args` straight into the send buffer and queues it like [`send`](Self::send).
@@ -562,9 +569,7 @@ impl<S> Session<S> {
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.inner.send_queue.try_send_with(write)?;
-        self.touch_sent();
-        Ok(())
+        self.inner.send_queue.try_send_with(self.track_write(write))
     }
 
     /// Completes once the session is closed or closing, for tasks that should stop with it.
@@ -680,6 +685,22 @@ impl<S> Session<S> {
             .store(elapsed, Ordering::Relaxed);
     }
 
+    /// A successful encoder can append nothing, even to a batch that already has data.
+    fn track_write<E>(
+        &self,
+        write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
+    ) -> impl FnOnce(&mut BytesMut) -> Result<(), E> {
+        move |buf| {
+            let before = buf.len();
+            write(buf)?;
+            if buf.len() > before {
+                self.touch_sent();
+            }
+
+            Ok(())
+        }
+    }
+
     /// Records that data was queued to be sent.
     fn touch_sent(&self) {
         let elapsed = self.inner.started_at.elapsed().as_millis() as u64;
@@ -788,6 +809,61 @@ mod tests {
 
     use super::*;
     use crate::Server;
+
+    #[tokio::test]
+    async fn empty_sends_do_not_advance_the_idle_clock() {
+        let (connected, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(LineFilter::default)
+            .on_connected(move |session| {
+                connected.send(session).unwrap();
+                std::future::ready(())
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+        let (_peer, stream) = tokio::io::duplex(32);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        let session = tokio::time::timeout(Duration::from_secs(2), sessions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The session clock has millisecond precision.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        session
+            .send_with::<io::Error>(|buf| {
+                buf.extend_from_slice(b"sent");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let sent = session.last_sent_time();
+        assert!(sent > session.last_received_time());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        session.send([]).await.unwrap();
+        session.try_send([]).unwrap();
+        session.send_vectored(&[b"", b""]).await.unwrap();
+        session.try_send_vectored(&[]).unwrap();
+        session.send_with::<io::Error>(|_| Ok(())).await.unwrap();
+        session.try_send_with::<io::Error>(|_| Ok(())).unwrap();
+        let failed = session.try_send_with(|buf| {
+            buf.extend_from_slice(b"discarded");
+            Err(io::Error::other("encoding failed"))
+        });
+        assert!(failed.is_err());
+        session.send_last([]).unwrap();
+
+        assert_eq!(session.last_sent_time(), sent);
+        assert_eq!(session.last_active_time(), sent);
+        assert_eq!(
+            session.try_send([]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        server.shutdown().await;
+    }
 
     #[tokio::test]
     async fn the_container_refuses_a_session_cancelled_before_publication() {

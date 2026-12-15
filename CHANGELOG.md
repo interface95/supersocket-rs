@@ -68,6 +68,10 @@ The first release.
   bytes on detach. Transport read panics follow the normal session cleanup path.
 - Session closure cancels a blocked error callback. A successful detach immediately rejects
   new and waiting sends while the writer drains previously accepted data.
+- Rejected sessions close their send queue before middleware rollback. Stopping acceptance
+  discards connections returned during cancellation. Shutdown cancels pending PROXY and TLS
+  handshakes.
+- Session queries run predicates outside store locks. Empty sends no longer reset idle time.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
@@ -82,6 +86,8 @@ The first release.
   exits, existing streams can drain queued datagrams and then observe EOF.
 - The UDP listener keeps existing sessions and accepts new peers after transient receive
   errors. It retries once immediately and backs off on consecutive errors.
+- On Windows, datagrams exceeding a smaller configured limit are truncated before routing
+  without ending the receive task.
 
 ### HTTP (`supersocket-http`, feature `http`)
 
@@ -93,9 +99,14 @@ The first release.
   byte, and SSE output copies whole fields before replacing embedded line breaks.
 - Empty body framing fields are rejected, including an empty transfer encoding alongside a length.
 - A 204 response omits the body and any Content-Length or Transfer-Encoding fields.
+- Fixed-length responses use the actual body length and keep-alive decision. Responses to
+  HEAD omit the payload. SSE detection reads all Accept fields and a zero heartbeat interval
+  disables heartbeats.
 
 ### Client (`supersocket-client`)
 
+- Send encoders can inspect the closed state or request closure without locking the queue
+  twice. A zero receive buffer size uses the default for partial packages.
 - `EasyClient` with reusable builders and connector chains: TCP, TLS, HTTP CONNECT, SOCKS4 and
   SOCKS5 proxies (feature `proxy`), and gzip; receiving by pulling or through a handler.
 - Proxy connectors laid out like SuperSocket's: `HttpConnector`, `Socks4Connector` and

@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -43,8 +43,8 @@ use tokio::{
 /// ```
 pub struct SendQueue {
     state: Mutex<State>,
-    /// A session can request a handover inside an encoder that already holds `state`.
-    sealed: AtomicBool,
+    /// Closing or handing over from inside an encoder must not lock the queue again.
+    status: AtomicU8,
     data_available: Notify,
     drained: Notify,
     limit: usize,
@@ -55,10 +55,14 @@ struct State {
     pending: BytesMut,
     /// Bytes the writer took and is still writing.
     in_flight: usize,
-    closed: bool,
-    /// The transport is handed over once the queue is written: the writer leaves it open.
-    detaching: bool,
 }
+
+// Status only advances. Sealing rejects new sends but keeps the writer running.
+// Closing also drains and finishes the writer. Detaching leaves the transport open.
+const OPEN: u8 = 0;
+const SEALED: u8 = 1;
+const CLOSED: u8 = 2;
+const DETACHED: u8 = 3;
 
 /// The initial capacity of a new batch in the send buffer: room for a batch of small messages,
 /// within the size the allocator serves from its thread cache.
@@ -71,7 +75,7 @@ impl SendQueue {
     pub fn new(limit: usize) -> Self {
         Self {
             state: Mutex::default(),
-            sealed: AtomicBool::new(false),
+            status: AtomicU8::new(OPEN),
             data_available: Notify::new(),
             drained: Notify::new(),
             limit,
@@ -150,7 +154,7 @@ impl SendQueue {
     /// Whether more data may be queued: an error once the queue is closed, `false` while the
     /// limit is reached.
     fn has_room(&self, state: &State) -> io::Result<bool> {
-        if state.closed || self.sealed.load(Ordering::Acquire) {
+        if self.status.load(Ordering::Acquire) != OPEN {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
 
@@ -244,12 +248,19 @@ impl SendQueue {
     pub fn send_last(&self, data: &[u8]) -> io::Result<()> {
         {
             let mut state = self.state.lock().unwrap();
-            if state.closed || self.sealed.swap(true, Ordering::AcqRel) {
+            if self
+                .status
+                .compare_exchange(OPEN, SEALED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
+
             state.pending.extend_from_slice(data);
         }
+
         self.data_available.notify_one();
+
         // Senders waiting for room fail now instead of waiting.
         self.drained.notify_waiters();
         Ok(())
@@ -259,13 +270,14 @@ impl SendQueue {
     /// may finish, even when it calls this method itself. The writer keeps running until
     /// [`close`](Self::close) or [`detach`](Self::detach).
     pub fn seal(&self) {
-        self.sealed.store(true, Ordering::Release);
+        self.status.fetch_max(SEALED, Ordering::Release);
         self.drained.notify_waiters();
     }
 
-    /// Stops accepting data. The writer sends what is already queued and finishes.
+    /// Stops accepting data. The writer drains queued data, including the output of an
+    /// encoder already running, then finishes.
     pub fn close(&self) {
-        self.state.lock().unwrap().closed = true;
+        self.status.fetch_max(CLOSED, Ordering::Release);
         self.data_available.notify_one();
         self.drained.notify_waiters();
     }
@@ -273,18 +285,14 @@ impl SendQueue {
     /// Stops accepting data like [`close`](Self::close), but the writer leaves the transport
     /// open once it has written what is queued, for a connection that is taken over.
     pub fn detach(&self) {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.closed = true;
-            state.detaching = true;
-        }
+        self.status.store(DETACHED, Ordering::Release);
         self.data_available.notify_one();
         self.drained.notify_waiters();
     }
 
     /// Whether the queue has been closed.
     pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap().closed
+        self.status.load(Ordering::Acquire) >= CLOSED
     }
 
     /// Writes queued data to `writer` until the queue is closed and empty, then shuts `writer`
@@ -305,7 +313,7 @@ impl SendQueue {
                 state.in_flight = 0;
                 let wake_senders = was_full && !self.is_full(&state);
                 if state.pending.is_empty() {
-                    if state.closed {
+                    if self.is_closed() {
                         break;
                     }
 
@@ -345,7 +353,7 @@ impl SendQueue {
                 return Err(error);
             }
         }
-        if self.state.lock().unwrap().detaching {
+        if self.status.load(Ordering::Acquire) == DETACHED {
             return Ok(());
         }
         writer.shutdown().await
@@ -358,7 +366,7 @@ impl fmt::Debug for SendQueue {
         f.debug_struct("SendQueue")
             .field("pending", &state.pending.len())
             .field("in_flight", &state.in_flight)
-            .field("closed", &state.closed)
+            .field("closed", &self.is_closed())
             .field("limit", &self.limit)
             .finish()
     }
@@ -488,6 +496,12 @@ mod tests {
         });
         queue.send(b"last words").await.unwrap();
         queue.detach();
+
+        // Redundant cleanup must not change the writer's handover into a shutdown.
+        queue.close();
+        queue.seal();
+
+        assert!(queue.is_closed());
         assert_eq!(
             queue.send(b"late").await.unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
