@@ -511,6 +511,15 @@ impl Lease {
     }
 }
 
+impl Lease {
+    /// Whether the current thread is a worker of the pool this lease keeps alive.
+    pub(crate) fn on_worker(&self) -> bool {
+        CURRENT_WORKER
+            .try_with(|cell| cell.get().is_some_and(|(pool, _)| pool == self.shared.id))
+            .unwrap_or(false)
+    }
+}
+
 impl Clone for Lease {
     fn clone(&self) -> Self {
         let mut state = self

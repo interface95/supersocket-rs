@@ -1750,3 +1750,74 @@ async fn shutdown_still_finishes_after_the_start_runtime_is_gone() {
         .expect("the stopped server kept the pool alive")
         .expect("pool shutdown succeeds");
 }
+
+#[test]
+fn a_supervisor_dropped_before_its_first_poll_still_cancels_the_server() {
+    let pool = WorkerPool::new(1).expect("pool builds");
+    // Nothing drives this runtime, so no task spawned on it is ever polled.
+    let starter = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    {
+        let _starter = starter.enter();
+        server.start().expect("server starts");
+    }
+    assert!(!server.inner.shutdown.is_cancelled());
+
+    drop(starter);
+
+    assert!(
+        server.inner.shutdown.is_cancelled(),
+        "a supervisor that was never polled left the server running without its runtime"
+    );
+    let finisher = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    finisher.block_on(async {
+        timeout(TIMEOUT, server.shutdown())
+            .await
+            .expect("shutdown waited for the runtime that is gone");
+        assert_eq!(server.status(), ServerStatus::Stopped);
+        timeout(TIMEOUT, pool.shutdown())
+            .await
+            .expect("the stopped server kept the pool alive")
+            .expect("pool shutdown succeeds");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_future_that_is_no_longer_polled_does_not_keep_the_pool_alive() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    server.start().expect("server starts");
+
+    // A caller outside the pool polls its shutdown once and then only keeps the future. The
+    // token keeps the drain open for that poll, whatever the accept loop does meanwhile.
+    let draining = server.inner.tracker.token();
+    let mut parked = Box::pin(server.shutdown());
+    let first = poll_fn(|cx| Poll::Ready(parked.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "shutdown finished on its first poll");
+    drop(draining);
+
+    timeout(TIMEOUT, server.shutdown())
+        .await
+        .expect("another caller could not finish the shutdown");
+
+    assert_eq!(server.status(), ServerStatus::Stopped);
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("a shutdown future that is no longer polled kept the pool alive")
+        .expect("pool shutdown succeeds");
+    drop(parked);
+}

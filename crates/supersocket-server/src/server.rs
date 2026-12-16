@@ -617,14 +617,15 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// that called [`Server::start`]: each TCP or Unix connection is assigned to one worker in
     /// turn and stays there. The sessions of all workers share this server's session container,
     /// connection limit and shutdown. Connections from custom listeners and
-    /// [`Server::serve_connection`] keep running on the caller's runtime, which drives their
-    /// I/O. See [`WorkerPool`] for what running on a worker means for handlers. Several servers
-    /// may share a pool; a server never shuts it down.
+    /// [`Server::serve_connection`] run on the runtime that called [`Server::start`]; a stream
+    /// that is handed over keeps the I/O driver of the runtime it was created on. See
+    /// [`WorkerPool`] for what running on a worker means for handlers. Several servers may share
+    /// a pool; a server never shuts it down.
     ///
     /// [`Server::start`] fails with [`Error::WorkerPool`] and starts nothing if the pool is
     /// closed or has failed. A started server keeps the pool's threads alive until its shutdown
-    /// has finished, and so does each half of a connection taken over with
-    /// [`Session::detach`] until it is dropped.
+    /// has finished. So does each half of a connection on a worker that was taken over with
+    /// [`Session::detach`], until it is dropped.
     ///
     /// If a worker thread dies, the server shuts down. The sessions that ran on that worker are
     /// removed from the container, but their tasks are dropped rather than finished, so
@@ -970,6 +971,19 @@ impl<P, S> ServerInner<P, S> {
             .unwrap()
             .as_ref()
             .and_then(|active| active.lease.clone())
+    }
+
+    /// A lease for a caller that runs on a worker of the server's pool, so that the workers
+    /// outlive what the caller still has to do. A caller anywhere else gets none: it does not
+    /// depend on the workers and must not keep them alive.
+    fn worker_caller_lease(&self) -> Option<Lease> {
+        self.active_runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|active| active.lease.as_ref())
+            .filter(|lease| lease.on_worker())
+            .cloned()
     }
 
     fn caller_runtime(&self) -> Option<Handle> {
@@ -1526,12 +1540,14 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             }
         };
 
-        if let (Some(pool), Some(supervisor_stop), Some(runtime)) =
-            (&pool, supervisor_stop, caller_runtime)
-        {
-            let failed = pool.failed_token();
-            let weak = Arc::downgrade(server);
-            runtime.spawn(supervise_worker_pool(weak, failed, supervisor_stop));
+        if let (Some(pool), Some(stop), Some(runtime)) = (&pool, supervisor_stop, caller_runtime) {
+            // The guard exists before the task does: a supervisor that is dropped before its
+            // first poll, or that the runtime refuses, must still close the sessions.
+            let orphaned = Orphaned {
+                server: Some(Arc::downgrade(server)),
+                stop,
+            };
+            runtime.spawn(supervise_worker_pool(orphaned, pool.failed_token()));
         }
 
         if server.package_handler.is_none() {
@@ -1752,9 +1768,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
             // Finishing the shutdown releases the server's lease, which may stop the workers.
             // A task on a worker that awaits this future must still be resumed, so it holds a
-            // lease of its own until it returns. `finish_shutdown` takes the server's lease
-            // under this lock: a caller that has to wait for a started server gets a lease.
-            (previous, server.clone_pool_lease())
+            // lease of its own until this future completes or is dropped. `finish_shutdown`
+            // takes the server's lease under this lock, so such a caller either sees `Stopped`
+            // above or gets its lease here.
+            (previous, server.worker_caller_lease())
         };
 
         server.cancel_shutdown();
@@ -1923,17 +1940,12 @@ impl<P, S> Drop for Orphaned<P, S> {
 /// It runs until the server has stopped, so a worker that fails during a shutdown whose
 /// callers gave up still finishes that shutdown.
 async fn supervise_worker_pool<P: Send + 'static, S: SessionState>(
-    server: Weak<ServerInner<P, S>>,
+    mut orphaned: Orphaned<P, S>,
     failed: CancellationToken,
-    stop: CancellationToken,
 ) {
-    let mut orphaned = Orphaned {
-        server: Some(server),
-        stop: stop.clone(),
-    };
     tokio::select! {
         biased;
-        () = stop.cancelled() => return,
+        () = orphaned.stop.cancelled() => return,
         () = failed.cancelled() => {}
     }
 

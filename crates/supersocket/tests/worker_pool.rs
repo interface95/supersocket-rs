@@ -2181,8 +2181,20 @@ async fn serve_connection_from_another_runtime_runs_on_the_runtime_that_started_
     timeout(WAIT, pool.shutdown()).await.unwrap().unwrap();
 }
 
+async fn welcome_worker(client: &mut Client) -> String {
+    let line = client.line().await;
+    let (greeting, thread) = split_tagged_reply(&line);
+
+    assert_eq!(greeting, "welcome");
+    assert!(
+        is_worker_thread(thread),
+        "expected the handshake on a worker thread, got {thread:?}"
+    );
+    thread.to_owned()
+}
+
 async fn check_handshake_deadline_passes_while_worker_is_blocked(handoff: WorkerHandoff) {
-    let pool = WorkerPool::new(1).unwrap();
+    let pool = WorkerPool::new(2).unwrap();
     let limit = Duration::from_secs(1);
     let (blocked_tx, mut blocked_rx) = mpsc::unbounded_channel();
     let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
@@ -2206,11 +2218,13 @@ async fn check_handshake_deadline_passes_while_worker_is_blocked(handoff: Worker
                 async move {
                     if !session.is_handshake_complete() {
                         session.complete_handshake();
-                        session.send("welcome\r\n").await?;
+                        session
+                            .send(format!("welcome:{}\r\n", current_thread_name()))
+                            .await?;
                         return Ok(());
                     }
 
-                    // Blocks the only worker thread, as a misbehaving handler would.
+                    // Blocks this worker thread, as a misbehaving handler would.
                     let _ = blocked_tx.send(());
                     let _ = release_rx.lock().unwrap().recv_timeout(WAIT);
                     session
@@ -2220,32 +2234,46 @@ async fn check_handshake_deadline_passes_while_worker_is_blocked(handoff: Worker
                 }
             }),
     );
+
+    // Connections take the two workers in turn, so the first and the third share one.
     let mut blocker = Client::connect(address).await;
     blocker.send(b"hello\r\n").await;
-    assert_eq!(blocker.line().await, "welcome");
-    timeout(WAIT, connected_rx.recv()).await.unwrap().unwrap();
+    let blocked_worker = welcome_worker(&mut blocker).await;
+    let mut neighbour = Client::connect(address).await;
+    neighbour.send(b"hello\r\n").await;
+    let free_worker = welcome_worker(&mut neighbour).await;
+    assert_ne!(blocked_worker, free_worker);
     blocker.send(b"block\r\n").await;
     timeout(WAIT, blocked_rx.recv()).await.unwrap().unwrap();
 
-    // The server accepts this connection on the caller's runtime, where its deadline starts,
-    // and queues it on the blocked worker. The deadline passes while it waits there.
-    let mut silent = TcpStream::connect(address).await.unwrap();
-    tokio::time::sleep(limit + Duration::from_millis(300)).await;
-    let released = Instant::now();
-    release_tx.send(()).unwrap();
-    let mut rest = Vec::new();
-    let _ = timeout(WAIT, silent.read_to_end(&mut rest))
-        .await
-        .expect("the connection that waited on the blocked worker was not closed");
-    let closed_after = released.elapsed();
+    // The third connection is accepted on the runtime that started the server, where its
+    // deadline starts, and waits on the blocked worker with its handshake already sent.
+    let mut waiting = TcpStream::connect(address).await.unwrap();
+    waiting.write_all(b"hello\r\n").await.unwrap();
 
-    assert!(rest.is_empty());
+    // A listener accepts in order: once the fourth connection has shaken hands on the free
+    // worker, the third has been admitted. From here its deadline passes for certain.
+    let mut later = Client::connect(address).await;
+    later.send(b"hello\r\n").await;
+    assert_eq!(welcome_worker(&mut later).await, free_worker);
+    tokio::time::sleep(limit + Duration::from_millis(100)).await;
+    release_tx.send(()).unwrap();
+    let mut reply = Vec::new();
+    let _ = timeout(WAIT, waiting.read_to_end(&mut reply))
+        .await
+        .expect("a connection past its handshake deadline was served instead of closed");
+
     assert!(
-        closed_after < limit / 2,
-        "the wait on the blocked worker must count against the handshake timeout, \
-         but the connection stayed open for {closed_after:?} after the worker resumed"
+        reply.is_empty(),
+        "the wait on the blocked worker must count against the handshake timeout, but the \
+         handshake was answered with {:?}",
+        String::from_utf8_lossy(&reply)
     );
     assert_eq!(blocker.line().await, "block:released");
+    for _ in 0..3 {
+        timeout(WAIT, connected_rx.recv()).await.unwrap().unwrap();
+    }
+
     assert!(
         connected_rx.try_recv().is_err(),
         "a connection past its handshake deadline must not connect"
