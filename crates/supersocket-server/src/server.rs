@@ -988,8 +988,12 @@ impl<P, S> ServerInner<P, S> {
     /// what the server is doing: a server that is idle or starting has no lease to share, and
     /// may be running by the time this caller shuts it down. `finish_shutdown` takes the pool
     /// handle and publishes `Stopped` under the lifecycle lock held here, so a caller on a
-    /// worker either asks the pool or learns that the server has stopped. This runs before
-    /// every poll, because a future can be handed from one task to another between two polls.
+    /// worker either asks the pool or learns that the server has stopped. A start that rolls
+    /// back releases its lease under the same lock, so the server never gives up a lease of its
+    /// own while a caller is here. The pool refuses once the workers have been told to stop,
+    /// which takes a server without a lease of its own, idle or rolled back; nothing can keep
+    /// the caller's task then. This runs before every poll, because a future can be handed from
+    /// one task to another between two polls.
     fn follow_shutdown_caller(&self, held: &mut Option<Lease>) -> bool {
         let released = {
             let lifecycle = self.info.lifecycle.lock().unwrap();
@@ -1455,7 +1459,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         // Shutdown must wait for synchronous startup, including rollback and the registration
         // of listener tasks. Never hold the lifecycle lock while calling application code.
-        let (_startup, listeners) = {
+        let (startup, listeners) = {
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
             let Lifecycle::Idle(listeners) = &mut *lifecycle else {
                 return Err(Error::AlreadyStarted);
@@ -1467,9 +1471,12 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         };
 
         let pool = server.worker_pool.lock().unwrap().clone();
+        // Outlives `prepare`: a start that fails gives its lease up only at the end of its
+        // rollback.
+        let mut lease = None;
         let mut started = 0;
         let mut prepare = || {
-            let lease = pool.as_ref().map(WorkerPool::lease).transpose()?;
+            lease = pool.as_ref().map(WorkerPool::lease).transpose()?;
             let bound = server
                 .endpoints
                 .iter()
@@ -1541,7 +1548,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             if pool.is_some() {
                 *server.active_runtime.lock().unwrap() = Some(ActiveRuntime {
                     handle: caller_runtime.clone(),
-                    lease,
+                    lease: lease.take(),
                     _supervisor_stop: supervisor_stop
                         .as_ref()
                         .map(|token| token.clone().drop_guard()),
@@ -1558,11 +1565,22 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                     server.shutdown_middleware(middleware.as_ref());
                 }
 
-                let mut lifecycle = server.info.lifecycle.lock().unwrap();
-                if matches!(*lifecycle, Lifecycle::Starting) {
-                    *lifecycle = Lifecycle::Idle(listeners);
+                {
+                    let mut lifecycle = server.info.lifecycle.lock().unwrap();
+                    if matches!(*lifecycle, Lifecycle::Starting) {
+                        *lifecycle = Lifecycle::Idle(listeners);
+                    }
                 }
 
+                // A task on a worker that awaits the shutdown of this server takes a lease of
+                // its own, and until it has one this lease may be all that keeps the workers
+                // running. So it goes last: after the startup token, for which such a task
+                // waits, and under the lifecycle lock, which a caller holds while it takes its
+                // lease.
+                drop(startup);
+                let lifecycle = server.info.lifecycle.lock().unwrap();
+                drop(lease);
+                drop(lifecycle);
                 return Err(error);
             }
         };
@@ -1777,8 +1795,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// The shutdown waits for handlers that are running, so a handler or another session
     /// callback of this server must not await it: it would wait for itself. Start a task for it
     /// instead, with `tokio::spawn`. Such a task may run anywhere, a worker of the server's
-    /// [`WorkerPool`] included: it is resumed before the workers stop. A future that was last
-    /// polled on a worker keeps the pool's threads alive until it completes or is dropped.
+    /// [`WorkerPool`] included: while it waits there it keeps the pool's threads running, so it
+    /// is resumed before they stop. Two things are beyond it: threads that had already been
+    /// told to stop when the task was polled, because the pool was closed or dropped and
+    /// nothing used it any more, and the death of the thread the task is on. A future that was
+    /// last polled on a worker keeps the pool's threads alive until it completes or is dropped.
     pub async fn shutdown(&self) {
         let server = &self.inner;
         if !server.uses_worker_pool {

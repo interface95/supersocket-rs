@@ -4,12 +4,13 @@ use std::{
     io,
     pin::{Pin, pin},
     sync::{
-        Arc, Barrier, Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
     },
     task::Poll,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use supersocket_connection::BoxStream;
@@ -18,7 +19,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex},
     net::TcpStream,
     sync::{mpsc, oneshot},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use super::*;
@@ -1927,37 +1928,67 @@ async fn a_shutdown_future_moved_off_a_worker_does_not_keep_the_pool_alive() {
     drop(moved);
 }
 
-/// Holds `Server::start` inside a middleware until the test lets it go on.
+/// Holds a synchronous callback of the server until the test lets it go on. Dropping the
+/// test's end lets it go on as well, so a failing test leaves no thread blocked.
+struct Gate {
+    reached: mpsc::UnboundedSender<()>,
+    pass: Mutex<std_mpsc::Receiver<()>>,
+}
+
+impl Gate {
+    fn new() -> (Self, mpsc::UnboundedReceiver<()>, std_mpsc::Sender<()>) {
+        let (reached, reached_rx) = mpsc::unbounded_channel();
+        let (pass_tx, pass) = std_mpsc::channel();
+        let gate = Self {
+            reached,
+            pass: Mutex::new(pass),
+        };
+        (gate, reached_rx, pass_tx)
+    }
+
+    fn hold(&self) {
+        let _ = self.reached.send(());
+        let _ = self.pass.lock().unwrap().recv();
+    }
+}
+
+/// Holds `Server::start` inside a middleware, and the rollback of a failed start as well if
+/// the test asks for it.
 struct PausedStart {
-    entered: Arc<Barrier>,
-    leave: Arc<Barrier>,
+    start: Gate,
+    rollback: Option<Gate>,
 }
 
 impl Middleware for PausedStart {
     fn start(&self, _server: &ServerInfo) -> HandlerResult {
-        self.entered.wait();
-        self.leave.wait();
+        self.start.hold();
         Ok(())
+    }
+
+    fn shutdown(&self, _server: &ServerInfo) {
+        if let Some(rollback) = &self.rollback {
+            rollback.hold();
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_task_awaiting_the_shutdown_of_a_starting_server_survives_the_rollback() {
     let pool = WorkerPool::new(1).expect("pool builds");
-    let entered = Arc::new(Barrier::new(2));
-    let leave = Arc::new(Barrier::new(2));
+    let (gate, mut entered, leave) = Gate::new();
     let server = Server::builder(LineFilter::default)
         .worker_pool(pool.clone())
         .middleware(PausedStart {
-            entered: Arc::clone(&entered),
-            leave: Arc::clone(&leave),
+            start: gate,
+            rollback: None,
         })
         .build()
         .expect("server builds");
     let starting = server.clone();
     let start = tokio::task::spawn_blocking(move || starting.start());
-    tokio::task::spawn_blocking(move || entered.wait())
+    timeout(TIMEOUT, entered.recv())
         .await
+        .expect("the start never reached the middleware")
         .expect("the start never reached the middleware");
 
     // The server is still starting when a task on a worker asks for its shutdown.
@@ -1974,11 +2005,15 @@ async fn a_worker_task_awaiting_the_shutdown_of_a_starting_server_survives_the_r
         .expect("the worker never polled the shutdown")
         .expect("the worker dropped the shutdown");
 
+    assert_eq!(
+        pool.lease_count(),
+        2,
+        "the shutdown caller on a worker holds no lease besides the one of the start"
+    );
+
     // The start rolls back, and from then on only the waiter can keep the workers alive.
     pool.close();
-    tokio::task::spawn_blocking(move || leave.wait())
-        .await
-        .expect("the middleware never returned");
+    leave.send(()).expect("the start left the middleware early");
     let started = timeout(TIMEOUT, start)
         .await
         .expect("start did not return")
@@ -1992,5 +2027,151 @@ async fn a_worker_task_awaiting_the_shutdown_of_a_starting_server_survives_the_r
         .await
         .expect("the shutdown on the worker never finished")
         .expect("the workers stopped before the shutdown caller on one of them resumed");
+    assert_eq!(status, ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_rolls_back_does_not_overtake_a_shutdown_caller_taking_its_lease() {
+    let pool = WorkerPool::new(1).expect("pool builds");
+    let (start_gate, mut start_reached, start_pass) = Gate::new();
+    let (rollback_gate, mut rollback_reached, rollback_pass) = Gate::new();
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .middleware(PausedStart {
+            start: start_gate,
+            rollback: Some(rollback_gate),
+        })
+        .build()
+        .expect("server builds");
+    let starting = server.clone();
+    let start = tokio::task::spawn_blocking(move || starting.start());
+    timeout(TIMEOUT, start_reached.recv())
+        .await
+        .expect("the start never reached the middleware")
+        .expect("the start never reached the middleware");
+
+    // A thread of its own holds the server's pool handle, which a shutdown caller locks after
+    // the lifecycle and before it asks the pool for a lease.
+    let holding = server.clone();
+    let (held_tx, held_rx) = oneshot::channel();
+    let (unlock_tx, unlock_rx) = std_mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        let handle = holding.inner.worker_pool.lock().unwrap();
+        let _ = held_tx.send(());
+        let _ = unlock_rx.recv();
+        drop(handle);
+    });
+    timeout(TIMEOUT, held_rx)
+        .await
+        .expect("the pool handle was never locked")
+        .expect("the pool handle was never locked");
+
+    // The caller on the worker stops there, in the middle of its first poll, holding the
+    // lifecycle lock. Nothing else takes that lock at this point.
+    let waiter = server.clone();
+    let (polled_tx, polled_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    pool.spawn_on(0, async move {
+        await_after_registered(waiter.shutdown(), polled_tx).await;
+        let _ = done_tx.send(waiter.status());
+    })
+    .expect("spawn_on succeeds");
+    let deadline = Instant::now() + TIMEOUT;
+    while server.inner.info.lifecycle.try_lock().is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the shutdown caller never took the lifecycle lock"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+
+    // Meanwhile the pool is closed and the start fails. Its rollback is all that is left of it.
+    pool.close();
+    start_pass
+        .send(())
+        .expect("the start left the middleware early");
+    timeout(TIMEOUT, rollback_reached.recv())
+        .await
+        .expect("the start never rolled back")
+        .expect("the start never rolled back");
+
+    // Only now does the caller get to ask the pool for its lease.
+    unlock_tx
+        .send(())
+        .expect("the pool handle was unlocked early");
+    holder
+        .join()
+        .expect("the thread holding the pool handle panicked");
+    timeout(TIMEOUT, polled_rx)
+        .await
+        .expect("the worker never polled the shutdown")
+        .expect("the worker dropped the shutdown");
+
+    assert_eq!(
+        pool.lease_count(),
+        2,
+        "the start gave up its lease while a shutdown caller on a worker was taking one"
+    );
+    rollback_pass
+        .send(())
+        .expect("the rollback left the middleware early");
+    let started = timeout(TIMEOUT, start)
+        .await
+        .expect("start did not return")
+        .expect("start panicked");
+
+    assert!(started.is_err(), "a closed pool must fail the start");
+    let status = timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the shutdown on the worker never finished")
+        .expect("the workers stopped before the shutdown caller on one of them resumed");
+    assert_eq!(status, ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_caller_on_a_worker_has_its_lease_before_the_server_has_one() {
+    let pool = WorkerPool::new(1).expect("pool builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .build()
+        .expect("server builds");
+
+    // The two steps of one poll of `shutdown`, with the test in between: the caller's lease
+    // while the server is idle, then the shutdown itself, by which time the server runs.
+    let waiter = server.clone();
+    let (followed_tx, followed_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel();
+    pool.spawn_on(0, async move {
+        let mut lease = None;
+        let stopped = waiter.inner.follow_shutdown_caller(&mut lease);
+        let _ = followed_tx.send(stopped);
+        let _ = resume_rx.await;
+        waiter.run_shutdown().await;
+        drop(lease);
+        let _ = done_tx.send(waiter.status());
+    })
+    .expect("spawn_on succeeds");
+    let stopped = timeout(TIMEOUT, followed_rx)
+        .await
+        .expect("the worker never ran the task")
+        .expect("the worker dropped the task");
+
+    assert!(!stopped, "an idle server was reported as stopped");
+    assert_eq!(
+        pool.lease_count(),
+        1,
+        "a shutdown caller on a worker got no lease while the server was idle"
+    );
+
+    // From here on the server holds the only pool handle and a lease of its own.
+    server.start().expect("server starts");
+    drop(pool);
+    resume_tx.send(()).expect("the task on the worker is gone");
+    let status = timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the shutdown on the worker never finished")
+        .expect("the workers stopped before the shutdown caller on one of them resumed");
+
     assert_eq!(status, ServerStatus::Stopped);
 }

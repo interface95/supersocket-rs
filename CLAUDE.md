@@ -174,7 +174,10 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
 - Lifetime (`worker_pool.rs`): workers stop when the pool is closed or its last handle is dropped
   **and** no `Lease` is left. `Server::start` takes a lease before it binds or starts anything
   and checks the pool again (`check_usable`) after the startup callbacks, just before `Running`
-  (`Error::WorkerPool` if the pool is closed or failed). `finish_shutdown` releases the lease
+  (`Error::WorkerPool` if the pool is closed or failed). A start that fails keeps its lease to
+  the end of its rollback and releases it after the startup token, under the lifecycle lock: a
+  `shutdown()` caller on a worker may be taking its own lease, or waiting for that token, and
+  this lease may be all that keeps the workers running. `finish_shutdown` releases the lease
   together with the server's pool handle. A session on a worker (`on_worker` in `connection.rs`)
   clones that lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A
   server never closes a pool.
@@ -187,8 +190,9 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
 - Shutdown of a server with a pool spawns finalization on the runtime that started it
   (`ActiveRuntime`), never on a worker. `FinalizeGuard` runs `finish_shutdown` even if that task
   is dropped. A `shutdown()` future holds a lease of its own while it is polled on a worker of
-  the server's pool, so the task is resumed before the workers stop, and holds none while it is
-  polled anywhere else: a future that is kept but no longer polled must not keep the pool alive.
+  the server's pool, so the task is resumed before the workers stop (unless they had been told
+  to stop before that poll, or its worker dies), and holds none while it is polled anywhere
+  else: a future that is kept but no longer polled must not keep the pool alive.
   `follow_shutdown_caller` decides this before every poll, since a future can be handed to
   another task between polls, under the lifecycle lock in which `finish_shutdown` takes the
   server's pool handle and publishes `Stopped`. The lease comes from the pool
