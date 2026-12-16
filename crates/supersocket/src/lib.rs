@@ -71,7 +71,9 @@ pub use supersocket_server::{
     StreamLayer, TlsOptions, shutdown_signal,
 };
 #[cfg(feature = "config")]
-pub use supersocket_server::{Bootstrap, BootstrapError, ConfigError, HostedServer, ServerHost};
+pub use supersocket_server::{
+    Bootstrap, BootstrapError, ConfigError, HostedServer, ServerConfig, ServerHost,
+};
 pub use supersocket_server::{
     ConnectionFactory, ConnectionParts, FilterContext, FilterFactory, ListenerSetup,
     PackageHandlingScheduler, PackageTask, SessionStore,
@@ -101,7 +103,7 @@ pub mod prelude {
     #[cfg(feature = "kcp")]
     pub use supersocket_kcp::KcpServerBuilderExt;
     #[cfg(feature = "config")]
-    pub use supersocket_server::Bootstrap;
+    pub use supersocket_server::{Bootstrap, ServerConfig};
     #[cfg(feature = "udp")]
     pub use supersocket_udp::UdpServerBuilderExt;
 }

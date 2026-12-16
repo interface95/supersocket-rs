@@ -6,6 +6,11 @@ use crate::{ListenOptions, ServerOptions};
 
 pub(crate) enum ConfigChange<'a> {
     Add(&'a ServerConfig),
+    Update {
+        index: usize,
+        before: &'a ServerConfig,
+        after: &'a ServerConfig,
+    },
     Remove(usize),
 }
 
@@ -53,6 +58,14 @@ impl ConfigChange<'_> {
             Self::Remove(index) if index < servers.len() => {
                 servers.remove(index);
             }
+            Self::Update {
+                index,
+                before,
+                after,
+            } => {
+                let raw = servers.get_mut(index).ok_or_else(invalid_array)?;
+                patch(Field::Json(raw), &entry(before)?, &entry(after)?)?;
+            }
             Self::Remove(_) => return Err(invalid_array()),
         }
 
@@ -65,6 +78,17 @@ impl ConfigChange<'_> {
         let mut doc = text.parse::<DocumentMut>().map_err(|_| invalid_array())?;
         let servers = doc.get_mut("servers").ok_or_else(invalid_array)?;
         match (servers, self) {
+            (
+                servers,
+                Self::Update {
+                    index,
+                    before,
+                    after,
+                },
+            ) => {
+                let raw = servers.get_mut(index).ok_or_else(invalid_array)?;
+                patch(Field::Toml(raw), &entry(before)?, &entry(after)?)?;
+            }
             (Item::ArrayOfTables(tables), Self::Add(server)) => tables.push(table(server)?),
             (Item::Value(toml_edit::Value::Array(array)), Self::Add(server)) => {
                 array.push(table(server)?.into_inline_table());
@@ -95,6 +119,129 @@ impl ConfigChange<'_> {
 
         Ok(doc.to_string())
     }
+}
+
+enum Field<'a> {
+    Json(&'a mut Value),
+    Toml(&'a mut Item),
+}
+
+// Compare the two effective entries but apply differences to the original document. Copying
+// an entire listener when just one setting changed would persist its environment overrides.
+fn patch(mut field: Field<'_>, before: &Value, after: &Value) -> Result<(), ConfigError> {
+    match (before, after) {
+        (Value::Object(old), Value::Object(new)) => {
+            for key in old.keys().filter(|key| !new.contains_key(*key)) {
+                match &mut field {
+                    Field::Json(raw) => {
+                        raw.as_object_mut().ok_or_else(invalid_array)?.remove(key);
+                    }
+                    Field::Toml(raw) => {
+                        raw.as_table_like_mut()
+                            .ok_or_else(invalid_array)?
+                            .remove(key);
+                    }
+                }
+            }
+
+            for (key, value) in new {
+                let previous = old.get(key).unwrap_or(&Value::Null);
+                if previous == value {
+                    continue;
+                }
+
+                let child = match &mut field {
+                    Field::Json(raw) => Field::Json(
+                        raw.as_object_mut()
+                            .ok_or_else(invalid_array)?
+                            .entry(key)
+                            .or_insert(Value::Null),
+                    ),
+                    Field::Toml(raw) => Field::Toml(
+                        raw.as_table_like_mut()
+                            .ok_or_else(invalid_array)?
+                            .entry(key)
+                            .or_insert(Item::None),
+                    ),
+                };
+                patch(child, previous, value)?;
+            }
+        }
+        (Value::Array(old), Value::Array(new)) => {
+            // Listeners are addressed by their index, just like environment overrides.
+            for (i, (previous, value)) in old.iter().zip(new).enumerate() {
+                if previous == value {
+                    continue;
+                }
+
+                let child = match &mut field {
+                    Field::Json(raw) => Field::Json(raw.get_mut(i).ok_or_else(invalid_array)?),
+                    Field::Toml(raw) => Field::Toml(raw.get_mut(i).ok_or_else(invalid_array)?),
+                };
+                patch(child, previous, value)?;
+            }
+
+            if old.len() != new.len() {
+                resize_listeners(field, old.len(), new)?;
+            }
+        }
+        _ => match field {
+            Field::Json(raw) => *raw = after.clone(),
+            Field::Toml(raw) => {
+                let mut value = toml_value(after)?;
+                if let Some(old) = raw.as_value() {
+                    *value.decor_mut() = old.decor().clone();
+                }
+
+                *raw = Item::Value(value);
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn resize_listeners(
+    field: Field<'_>,
+    previous_len: usize,
+    new: &[Value],
+) -> Result<(), ConfigError> {
+    let extra = new.iter().skip(previous_len);
+    match field {
+        Field::Json(Value::Array(raw)) => {
+            raw.truncate(new.len());
+            raw.extend(extra.cloned());
+        }
+        Field::Toml(Item::ArrayOfTables(raw)) => {
+            while raw.len() > new.len() {
+                raw.remove(new.len());
+            }
+
+            for item in extra {
+                raw.push(
+                    toml_edit::ser::to_document(item)
+                        .map_err(|_| invalid_array())?
+                        .into_table(),
+                );
+            }
+        }
+        Field::Toml(Item::Value(toml_edit::Value::Array(raw))) => {
+            while raw.len() > new.len() {
+                raw.remove(new.len());
+            }
+
+            for item in extra {
+                raw.push(toml_value(item)?);
+            }
+        }
+        _ => return Err(invalid_array()),
+    }
+    Ok(())
+}
+
+fn toml_value(value: &Value) -> Result<toml_edit::Value, ConfigError> {
+    serde::Serialize::serialize(value, toml_edit::ser::ValueSerializer::new())
+        .map_err(|_| ConfigError::Invalid("cannot encode server options as TOML".into()))
 }
 
 fn table(server: &ServerConfig) -> Result<toml_edit::Table, ConfigError> {
@@ -151,6 +298,135 @@ mod tests {
                 package_handling: PackageHandling::Concurrent { max_in_flight: 4 },
                 ..ServerOptions::default()
             },
+        }
+    }
+
+    #[test]
+    fn updates_only_changed_fields_even_inside_an_overridden_listener() {
+        for (file, original) in [
+            (
+                "servers.json",
+                r#"{"servers":[{"name":"old","server_type":"echo","max_connections":7,"listeners":[{"address":"127.0.0.1:1","backlog":"123","tls":{"cert":"old.pem","key":"file.pem"}}]},{"name":"other","server_type":"echo"}]}"#,
+            ),
+            (
+                "servers.toml",
+                r#"# header
+[[servers]]
+name = 'old' # name
+server_type = "echo"
+max_connections = 7
+[[servers.listeners]]
+address = '127.0.0.1:1' # raw address
+backlog = "123"
+[servers.listeners.tls]
+cert = "old.pem"
+key = "file.pem"
+[[servers]]
+name = "other" # untouched
+server_type = "echo"
+"#,
+            ),
+            (
+                "inline.toml",
+                r#"servers = [{name="old",server_type="echo",max_connections=7,listeners=[{address="127.0.0.1:1",backlog="123",tls={cert="old.pem",key="file.pem"}}]},{name="other",server_type="echo"}] # keep"#,
+            ),
+        ] {
+            let vars = [
+                (
+                    "APP__SERVERS__0__LISTENERS__0__ADDRESS".into(),
+                    "127.0.0.1:2".into(),
+                ),
+                (
+                    "APP__SERVERS__0__LISTENERS__0__TLS__KEY".into(),
+                    "env.pem".into(),
+                ),
+            ];
+            let source = ConfigSource::new(Path::new(file), "APP", vars).unwrap();
+            let servers = source.parse(original).unwrap();
+            let before = &servers[0];
+            let mut after = before.clone();
+            after.server_type = "new_type".into();
+            after.options.name = "new".into();
+            after.options.max_connections = None;
+            after.options.idle_session_timeout = Some(Duration::from_secs(20));
+            after.options.listeners[0].no_delay = false;
+            after.options.listeners[0].tls.as_mut().unwrap().cert = "new.pem".into();
+
+            let saved = source
+                .render_change(
+                    original,
+                    ConfigChange::Update {
+                        index: 0,
+                        before,
+                        after: &after,
+                    },
+                )
+                .unwrap();
+
+            assert!(
+                !saved.contains("127.0.0.1:2") && !saved.contains("env.pem"),
+                "{saved}"
+            );
+            assert!(
+                saved.contains("127.0.0.1:1") && saved.contains("file.pem"),
+                "{saved}"
+            );
+            assert!(saved.contains("\"123\""), "{saved}");
+            assert_eq!(source.parse(&saved).unwrap(), [after, servers[1].clone()]);
+
+            if file == "servers.toml" {
+                assert!(saved.starts_with("# header"), "{saved}");
+                assert!(
+                    saved.contains("address = '127.0.0.1:1' # raw address"),
+                    "{saved}"
+                );
+                assert!(
+                    saved.contains("# name") && saved.contains("# untouched"),
+                    "{saved}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn updates_can_resize_and_clear_listener_lists_in_both_formats() {
+        for (file, original) in [
+            (
+                "config.json",
+                r#"{"servers":[{"name":"a","server_type":"line","listeners":[{"address":"127.0.0.1:1"}]}]}"#,
+            ),
+            (
+                "inline.toml",
+                r#"servers = [{name="a", server_type="line", listeners=[{address="127.0.0.1:1"}]}]"#,
+            ),
+            (
+                "config.toml",
+                "[[servers]]\nname='a'\nserver_type='line'\n[[servers.listeners]]\naddress='127.0.0.1:1'\n",
+            ),
+        ] {
+            let source = ConfigSource::new(Path::new(file), "APP", []).unwrap();
+            let mut current = original.to_owned();
+
+            for count in [3, 2, 0, 1] {
+                let before = source.parse(&current).unwrap().remove(0);
+                let mut after = before.clone();
+                after.options.listeners = (0..count)
+                    .map(|port| ListenOptions::new(format!("127.0.0.1:{port}")))
+                    .collect();
+
+                current = source
+                    .render_change(
+                        &current,
+                        ConfigChange::Update {
+                            index: 0,
+                            before: &before,
+                            after: &after,
+                        },
+                    )
+                    .unwrap();
+
+                assert_eq!(source.parse(&current).unwrap(), [after], "{current}");
+            }
         }
     }
 

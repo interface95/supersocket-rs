@@ -1,5 +1,5 @@
 //! Start named servers from the working directory's `servers.json` or an explicit file.
-//! Edit the file to reload it. Console `add` and `remove` commands update that file.
+//! Edit the file to reload it. Console `add`, `update` and `remove` commands save to that file.
 //!
 //! ```sh
 //! cargo run --example bootstrap --features config
@@ -7,6 +7,7 @@
 //! ```
 //!
 //! Connect a client to port 4040, then type `send "first" hello` in the server console.
+//! Try `update "first" max_connections 200` or `update "first" address 127.0.0.1:5050`.
 
 use std::io;
 
@@ -30,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     status(&host);
-    println!("The add and remove commands save changes to the configuration file.");
+    println!("The add, update and remove commands save changes to the configuration file.");
     let result = console(&host).await;
     host.shutdown().await;
     result?;
@@ -49,8 +50,12 @@ fn status(host: &ServerHost) {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
+        let limit = server
+            .options()
+            .max_connections
+            .map_or_else(|| "none".into(), |n| n.to_string());
         println!(
-            "{} ({}) {}  sessions={}  {}",
+            "{} ({}) {}  sessions={}  max_connections={limit}  {}",
             server.name(),
             server.server_type(),
             server.status(),
@@ -89,7 +94,11 @@ async fn console(host: &ServerHost) -> io::Result<()> {
     }
 }
 
-const HELP: &str = r#"status | reload | add "NAME" ADDRESS | remove NAME | send "NAME" MESSAGE | drain NAME | stop NAME | quit"#;
+const HELP: &str = concat!(
+    r#"status | reload | add "NAME" ADDRESS | remove NAME | send "NAME" MESSAGE | "#,
+    r#"update "NAME" address HOST:PORT | update "NAME" max_connections N|none | "#,
+    r#"update "NAME" name NEW NAME | drain NAME | stop NAME | quit"#,
+);
 
 async fn execute(host: &ServerHost, line: &str) -> Result<(), BootstrapError> {
     let (command, args) = line.split_once(' ').unwrap_or((line, ""));
@@ -107,6 +116,15 @@ async fn execute(host: &ServerHost, line: &str) -> Result<(), BootstrapError> {
                 ..ServerOptions::default()
             };
             host.add("echo", options).await?;
+        }
+        "update" => {
+            let Some((name, change)) = parse_update(args) else {
+                eprintln!("{HELP}");
+                return Ok(());
+            };
+
+            host.update(name, |config| change.apply(&mut config.options))
+                .await?;
         }
         "remove" => {
             if !host.remove(args).await? {
@@ -163,6 +181,60 @@ fn parse_target(args: &str) -> Option<(&str, &str)> {
     Some((name, rest.strip_prefix(' ')?))
 }
 
+enum Update<'a> {
+    Address(&'a str),
+    MaxConnections(Option<usize>),
+    Name(&'a str),
+}
+
+fn parse_update(args: &str) -> Option<(&str, Update<'_>)> {
+    let (name, edit) = parse_target(args)?;
+    let (field, value) = edit.split_once(' ')?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+
+    let change = match field {
+        "address" => Update::Address(value),
+        "max_connections" if value == "none" => Update::MaxConnections(None),
+        "max_connections" => Update::MaxConnections(Some(value.parse().ok()?)),
+        "name" => {
+            let new_name = match value.strip_prefix('"') {
+                Some(quoted) => quoted.strip_suffix('"')?,
+                None => value,
+            };
+            if new_name.trim().is_empty() || new_name.contains('"') {
+                return None;
+            }
+
+            Update::Name(new_name)
+        }
+        _ => return None,
+    };
+    Some((name, change))
+}
+
+impl Update<'_> {
+    fn apply(self, options: &mut ServerOptions) {
+        match self {
+            Self::Address(address) => {
+                let tcp = options
+                    .listeners
+                    .iter_mut()
+                    .find(|listener| listener.path.is_none());
+                if let Some(listener) = tcp {
+                    listener.address = address.into();
+                } else {
+                    options.listeners.push(ListenOptions::new(address));
+                }
+            }
+            Self::MaxConnections(limit) => options.max_connections = limit,
+            Self::Name(name) => options.name = name.into(),
+        }
+    }
+}
+
 #[test]
 fn console_does_not_send_to_a_prefix_of_the_instance_name() {
     assert_eq!(parse_target("first team hello"), None);
@@ -174,4 +246,64 @@ fn console_does_not_send_to_a_prefix_of_the_instance_name() {
         parse_target(r#""first" team hello"#),
         Some(("first", "team hello"))
     );
+}
+
+#[test]
+fn renamed_instances_can_be_targeted_by_the_next_command() {
+    let (_, rename) = parse_update(r#""first" name "first team""#).unwrap();
+    let mut options = ServerOptions::default();
+    rename.apply(&mut options);
+
+    let (target, _) = parse_target(r#""first team" welcome"#).unwrap();
+    assert_eq!(options.name, target);
+    assert!(parse_update(r#""first" name "broken"#).is_none());
+    assert!(parse_update(r#""first" name embedded"quote"#).is_none());
+    assert!(parse_update(r#""first" name """#).is_none());
+}
+
+#[test]
+fn address_update_preserves_unix_listeners_and_tcp_settings() {
+    let mut tcp = ListenOptions::new("127.0.0.1:4040");
+    tcp.no_delay = false;
+    tcp.tls = Some(supersocket::TlsOptions::new("cert.pem", "local.pem"));
+    let mut options = ServerOptions {
+        listeners: vec![
+            ListenOptions::unix("local.sock"),
+            tcp,
+            ListenOptions::new("127.0.0.1:4041"),
+        ],
+        ..ServerOptions::default()
+    };
+    let mut expected = options.clone();
+    expected.listeners[1].address = "127.0.0.1:5050".into();
+
+    let (name, change) = parse_update(r#""first team" address 127.0.0.1:5050"#).unwrap();
+    change.apply(&mut options);
+
+    assert_eq!(name, "first team");
+    assert_eq!(options, expected);
+}
+
+#[test]
+fn updates_can_add_a_listener_rename_and_clear_a_limit() {
+    let mut options = ServerOptions::default();
+    for args in [
+        r#""first" address 127.0.0.1:0"#,
+        r#""first" max_connections 5"#,
+        r#""first" name new name"#,
+    ] {
+        parse_update(args).unwrap().1.apply(&mut options);
+    }
+
+    assert_eq!(options.listeners, [ListenOptions::new("127.0.0.1:0")]);
+    assert_eq!(options.name, "new name");
+    assert_eq!(options.max_connections, Some(5));
+
+    let (_, clear) = parse_update(r#""new name" max_connections none"#).unwrap();
+    clear.apply(&mut options);
+
+    assert_eq!(options.max_connections, None);
+    assert!(parse_update(r#""first" max_connections abc"#).is_none());
+    assert!(parse_update(r#""first" name "#).is_none());
+    assert!(parse_update(r#""first" typo 42"#).is_none());
 }

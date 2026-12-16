@@ -120,10 +120,14 @@ impl ServerOptions {
     }
 }
 
+/// The effective configuration of one named instance, editable with
+/// [`ServerHost::update`](crate::ServerHost::update).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ServerConfig {
-    pub(crate) server_type: String,
-    pub(crate) options: ServerOptions,
+pub struct ServerConfig {
+    /// The type registered with [`Bootstrap::register`](crate::Bootstrap::register).
+    pub server_type: String,
+    /// The instance name, listeners and connection settings.
+    pub options: ServerOptions,
 }
 
 /// A stable filename and the overrides captured when loading the host.

@@ -992,7 +992,7 @@ to look up sessions, push messages or close connections. A type mismatch returns
 The host checks file contents once a second by default, for both TOML and JSON. It reapplies
 the environment overrides captured at startup. Set `.reload_interval(Duration::from_secs(5))`
 to change the interval or `.reload_interval(Duration::ZERO)` for manual reloads only.
-Edit the `servers` array to add or remove instances. Use `servers = []` or `{"servers":[]}`
+Edit the `servers` array to add, update or remove instances. Use `servers = []` or `{"servers":[]}`
 to stop all instances while continuing to watch the file.
 
 - Instances match by name. Reordering keeps sessions alive. Changing the type or options replaces
@@ -1005,16 +1005,35 @@ to stop all instances while continuing to watch the file.
   or TCP socket buffer sizes on that address requires releasing and rebinding it first.
   Replacements using port zero receive a fresh port.
 
-Successful `host.add` and `host.remove` calls save the change to the original JSON or TOML file
-before returning, so it survives a restart. Atomic replacement uses a temporary file in the same
+Successful `host.add`, `host.update` and `host.remove` calls save changes to the original JSON or
+TOML file before returning. Atomic replacement uses a temporary file in the same
 directory and requires write access to both. Startup or save failures leave existing servers in
 place. Environment overrides stay out of the file. Saving JSON reformats the document.
 
-Run updates on the original Tokio runtime and use one writer per file. If an external edit is detected, load the valid file
-with `host.reload().await?` before retrying. Removal is rejected if shifting an indexed environment
-override would change another server. On `BootstrapError::Busy`, retry when the current update
-finishes. Both `host.stop_accepting()` and `host.shutdown().await` stop file watching and prevent
-further updates.
+Run updates on the original Tokio runtime and use one writer per file. If an external edit is
+detected, load the valid file with `host.reload().await?` before retrying. Edits that conflict
+with an environment override and removals that shift an override onto another server are
+rejected. On `BootstrapError::Busy`, retry when the current update finishes. Both
+`host.stop_accepting()` and `host.shutdown().await` stop file watching and prevent further updates.
+
+`host.update` finds the instance by its current name and passes a copy of its effective settings
+to the closure. Change multiple options at once, rename it with `config.options.name` or switch
+to another registered type with `config.server_type`. An actual change replaces that instance and
+closes its old connections. Other instances keep running. A no-op returns the same handle and
+skips writing the file.
+
+An update waits for old sessions to finish. A session callback that needs to update its own
+server should send the request to a separate management task and return without waiting.
+
+```rust
+let first = host.update("first", |config| {
+    config.options.max_connections = Some(200);
+    config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
+}).await?;
+assert_eq!(first.options().max_connections, Some(200));
+```
+
+You can also add and remove instances at runtime.
 
 ```rust
 let options = ServerOptions {
@@ -1032,6 +1051,16 @@ Run the [console example](crates/supersocket/examples/bootstrap.rs) from the rep
 then type `status`, `send "first" hello`, `drain first` and `stop first` in the server console.
 Port 4041 still accepts connections. Type `quit` to shut down all instances.
 Try `add "third" 127.0.0.1:4042` and `remove third` to save changes, or `reload` to reload immediately.
+Enter these commands one at a time to change the first TCP address, set and clear a connection
+limit, and rename the instance.
+
+```text
+update "first" address 127.0.0.1:5050
+update "first" max_connections 200
+update "first" max_connections none
+update "first" name primary
+```
+
 `drain`, `stop` and `quit` affect running instances only and leave their file entries intact.
 
 ```sh

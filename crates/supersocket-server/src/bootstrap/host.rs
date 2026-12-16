@@ -26,7 +26,8 @@ use crate::{
 ///
 /// Run updates on the original Tokio runtime. Concurrent changes return
 /// [`BootstrapError::Busy`] so a lifecycle callback cannot wait for its own update.
-/// Callbacks must not wait for the host itself to shut down.
+/// A session callback must not await removal or replacement of its own server, or shutdown
+/// of the host. Send the request to a separate management task and let the callback return.
 #[must_use = "dropping the host requests shutdown of its servers"]
 pub struct ServerHost {
     state: Arc<State>,
@@ -98,13 +99,18 @@ impl ServerHost {
 
     /// Looks up the current instance by its exact name.
     pub fn get(&self, name: &str) -> Option<Arc<HostedServer>> {
+        self.find(name).map(|(_, server)| server)
+    }
+
+    fn find(&self, name: &str) -> Option<(usize, Arc<HostedServer>)> {
         self.state
             .servers
             .read()
             .unwrap()
             .iter()
-            .find(|server| server.name() == name)
-            .cloned()
+            .enumerate()
+            .find(|(_, server)| server.name() == name)
+            .map(|(index, server)| (index, server.clone()))
     }
 
     /// Reads the original file again, even if its contents have not changed.
@@ -112,6 +118,18 @@ impl ServerHost {
     /// Changed and removed instances shut down after all replacements have started successfully.
     pub async fn reload(&self) -> Result<(), BootstrapError> {
         self.state.reload(true).await
+    }
+
+    fn check_new_name(&self, name: &str) -> Result<(), BootstrapError> {
+        if name.trim().is_empty() {
+            return Err(ConfigError::Invalid("server name cannot be blank".into()).into());
+        }
+
+        if self.get(name).is_some() {
+            return Err(BootstrapError::DuplicateName(name.to_owned()));
+        }
+
+        Ok(())
     }
 
     /// Starts one instance of a registered type and appends it to the original configuration.
@@ -122,13 +140,7 @@ impl ServerHost {
         options: ServerOptions,
     ) -> Result<Arc<HostedServer>, BootstrapError> {
         let mut contents = self.state.begin_update()?;
-        if options.name.trim().is_empty() {
-            return Err(ConfigError::Invalid("server name cannot be blank".into()).into());
-        }
-
-        if self.get(&options.name).is_some() {
-            return Err(BootstrapError::DuplicateName(options.name));
-        }
+        self.check_new_name(&options.name)?;
 
         let config = ServerConfig {
             server_type: server_type.into(),
@@ -142,15 +154,66 @@ impl ServerHost {
             .expect("the new server was published"))
     }
 
+    /// Edits a copy of a named instance's effective configuration and saves the changes to
+    /// the original JSON or TOML file. A rename keeps the instance's position in the file.
+    ///
+    /// Unchanged settings return the existing handle without writing or restarting. Otherwise
+    /// the replacement starts before the old instance is shut down, closing its sessions.
+    /// Validation, startup or save failures leave the previous instance running. Environment
+    /// overrides remain in effect. An edit that conflicts with them is rejected.
+    ///
+    /// This waits for the old server's sessions to finish. When updating from one of those
+    /// sessions, dispatch the request to a separate task without waiting for its result.
+    ///
+    /// ```no_run
+    /// # async fn example(host: &supersocket_server::ServerHost) -> Result<(), supersocket_server::BootstrapError> {
+    /// let updated = host.update("first", |config| {
+    ///     config.options.max_connections = Some(200);
+    ///     config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
+    /// }).await?;
+    /// assert_eq!(updated.options().max_connections, Some(200));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut ServerConfig),
+    ) -> Result<Arc<HostedServer>, BootstrapError> {
+        let mut contents = self.state.begin_update()?;
+        let (index, server) = self
+            .find(name)
+            .ok_or_else(|| BootstrapError::UnknownServer(name.to_owned()))?;
+
+        let before = server.config();
+        let mut after = before.clone();
+        catch_panic_sync(|| edit(&mut after)).map_err(|_| BootstrapError::UpdatePanicked {
+            name: name.to_owned(),
+        })?;
+        if after == before {
+            return Ok(server);
+        }
+
+        if after.options.name != name {
+            self.check_new_name(&after.options.name)?;
+        }
+
+        let change = ConfigChange::Update {
+            index,
+            before: &before,
+            after: &after,
+        };
+        self.state.save(&mut contents, change).await?;
+        Ok(self
+            .get(&after.options.name)
+            .expect("the updated server was published"))
+    }
+
     /// Removes an instance from the original configuration and waits for shutdown.
     /// Returns false if the name was absent. If saving fails the instance keeps running.
     pub async fn remove(&self, name: &str) -> Result<bool, BootstrapError> {
         let mut contents = self.state.begin_update()?;
-        let Some(index) = self
-            .servers()
-            .iter()
-            .position(|server| server.name() == name)
-        else {
+        let Some((index, _)) = self.find(name) else {
             return Ok(false);
         };
 
@@ -209,10 +272,7 @@ impl State {
             .read()
             .unwrap()
             .iter()
-            .map(|server| ServerConfig {
-                server_type: server.server_type.clone(),
-                options: server.inner.options().clone(),
-            })
+            .map(|server| server.config())
             .collect()
     }
 
@@ -232,6 +292,7 @@ impl State {
 
         match &change {
             ConfigChange::Add(server) => desired.push((*server).clone()),
+            ConfigChange::Update { index, after, .. } => desired[*index] = (*after).clone(),
             ConfigChange::Remove(index) => {
                 desired.remove(*index);
             }
@@ -361,7 +422,7 @@ impl State {
         for config in configs {
             let name = &config.options.name;
             if let Some(old) = retiring.get(name.as_str()) {
-                if old.server_type == config.server_type && old.inner.options() == &config.options {
+                if old.server_type == config.server_type && old.options() == &config.options {
                     slots.push(Some(Arc::clone(old)));
                     retiring.remove(name.as_str());
                     continue;
@@ -517,6 +578,80 @@ mod tests {
     use tokio::sync::Notify;
 
     use crate::{Bootstrap, Server};
+
+    #[tokio::test]
+    async fn failed_edit_leaves_the_instance_and_file_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        let initial = r#"{"servers":[{"name":"first","server_type":"echo"}]}"#;
+        fs::write(&path, initial).unwrap();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", || Server::builder(LineFilter::default))
+            .start()
+            .await
+            .unwrap();
+        let first = host.get("first").unwrap();
+
+        let result = host
+            .update("first", |config| {
+                config.options.max_connections = Some(20);
+                panic!("abandon edit");
+            })
+            .await;
+
+        assert!(
+            matches!(result, Err(super::BootstrapError::UpdatePanicked { name }) if name == "first")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        assert!(Arc::ptr_eq(&first, &host.get("first").unwrap()));
+        let updated = host
+            .update("first", |config| config.options.max_connections = Some(5))
+            .await
+            .unwrap();
+        assert_eq!(updated.options().max_connections, Some(5));
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_update_before_activation_preserves_the_original_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        let initial = r#"{"servers":[{"name":"first","server_type":"echo"}]}"#;
+        fs::write(&path, initial).unwrap();
+        let entered = Arc::new(Notify::new());
+        let signal = entered.clone();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", || Server::builder(LineFilter::default))
+            .register("slow", move || {
+                let signal = signal.clone();
+                Server::builder(LineFilter::default).on_started(move |_| {
+                    signal.notify_one();
+                    std::future::pending()
+                })
+            })
+            .start()
+            .await
+            .unwrap();
+        let first = host.get("first").unwrap();
+
+        tokio::select! {
+            result = host.update("first", |config| config.server_type = "slow".into()) => {
+                panic!("update unexpectedly finished: {result:?}");
+            }
+            () = entered.notified() => {}
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("startup did not begin"),
+        }
+
+        assert!(Arc::ptr_eq(&first, &host.get("first").unwrap()));
+        assert_eq!(first.status(), crate::ServerStatus::Running);
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        host.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_hook_cannot_wait_for_its_own_host_update() {

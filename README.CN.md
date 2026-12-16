@@ -882,11 +882,11 @@ signal?;
 对上面的回显服务，`first.as_server::<TextPackage, ()>()` 返回原类型的服务引用，
 可以通过 `server.info().sessions()` 查找会话、主动发送消息或关闭连接。类型不匹配时返回 `None`。
 
-#### 热重载与动态增删
+#### 热重载与动态增删改
 
 默认每秒检查一次文件内容，TOML 和 JSON 都支持热重载。启动时捕获的环境变量覆盖会在每次读取时重新应用。
 用 `.reload_interval(Duration::from_secs(5))` 调整间隔，或用 `.reload_interval(Duration::ZERO)`
-只保留手动重载。编辑 `servers` 数组即可增删实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
+只保留手动重载。编辑 `servers` 数组即可增加、修改或删除实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
 
 - 按名称匹配实例。仅调整顺序会保留连接，修改类型或选项会替换该实例并关闭它的旧会话。
   用 `host.get(name)` 取得当前句柄，旧句柄始终指向原实例。
@@ -895,13 +895,28 @@ signal?;
 - 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog` 或 TCP 套接字缓冲区大小需要先释放再绑定。
   端口写为 `0` 时，替换实例会重新分配端口。
 
-`host.add` 和 `host.remove` 成功返回时，已按原格式将变更保存到启动时读取的文件，重启后仍然生效。
+`host.add`、`host.update` 和 `host.remove` 成功返回时，已按原格式将变更保存到启动时读取的文件，重启后仍然生效。
 写入时在同目录准备临时文件并原子替换，需有文件和目录写权限。启动或保存失败时，保留原有服务。
 运行时的环境变量覆盖值不会写回。JSON 保存时会重新排版。
 
 请在原 Tokio 运行时操作。同一份文件应由一个进程写入。若检测到外部修改，先用 `host.reload().await?` 加载有效配置再试。
-若删除导致按索引设置的环境变量改变其他服务，操作会被拒绝。并发修改返回 `BootstrapError::Busy` 时，
+若修改与环境变量覆盖冲突，或删除导致按索引设置的环境变量改变其他服务，操作会被拒绝。并发修改返回 `BootstrapError::Busy` 时，
 请在本次更新完成后重试。`host.stop_accepting()` 和 `host.shutdown().await` 都会停止监听文件并禁止后续更新。
+
+`host.update` 按当前名称查找实例，把生效配置的副本交给闭包。可在一次调用中修改多个选项，也可通过
+`config.options.name` 重命名，或通过 `config.server_type` 切换到另一个已注册的类型。
+有实际变化时会替换该实例并关闭它的旧连接，其他实例不受影响。配置不变时，直接返回原句柄并跳过文件写入。
+更新会等待旧会话退出。如果从该服务的会话回调发起更新，请将请求交给独立管理任务并让回调返回，避免相互等待。
+
+```rust
+let first = host.update("first", |config| {
+    config.options.max_connections = Some(200);
+    config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
+}).await?;
+assert_eq!(first.options().max_connections, Some(200));
+```
+
+也可以在运行时添加和删除实例。
 
 ```rust
 let options = ServerOptions {
@@ -918,6 +933,15 @@ host.reload().await?;
 在仓库根目录运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
 `status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
 用 `add "third" 127.0.0.1:4042` 和 `remove third` 增删并保存服务，用 `reload` 立即重载。
+下面的命令可逐行输入，依次修改第一个 TCP 监听地址、设置连接上限、取消上限和重命名。
+
+```text
+update "first" address 127.0.0.1:5050
+update "first" max_connections 200
+update "first" max_connections none
+update "first" name primary
+```
+
 `drain`、`stop` 和 `quit` 只影响运行状态，不会删除文件中的配置。
 
 ```sh

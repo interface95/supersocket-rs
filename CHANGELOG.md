@@ -45,8 +45,9 @@ The first release.
   session access, draining and shutdown of individual servers or the whole group. A failed
   startup shuts down the instances already started.
   `Bootstrap::load_default` reads `servers.json` from the working directory. Hosts watch JSON
-  and TOML files, preserve unchanged sessions, and support explicit `reload`. Runtime `add`
-  and `remove` operations save to the original file before returning.
+  and TOML files, preserve unchanged sessions, and support explicit `reload`. Runtime `add`,
+  `update` and `remove` operations save to the original file before returning. Use `update` to
+  change options, rename an instance or switch its registered type in one operation.
   `get` and `servers` now return owned handles to keep lookups valid across updates.
 - Little work per package: the handling timeout only sets up a timer once a handler actually
   waits, serial handling does not touch the task set of concurrent handling, and a send batch

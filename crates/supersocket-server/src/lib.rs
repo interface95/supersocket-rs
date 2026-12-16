@@ -56,7 +56,7 @@ pub use command::{
     ContextFiltered, Filtered, FnContextFilter, KeyedPackage,
 };
 #[cfg(feature = "config")]
-pub use config::ConfigError;
+pub use config::{ConfigError, ServerConfig};
 pub use connection_factory::{ConnectionFactory, ConnectionParts, ListenerSetup};
 pub use error::{BoxError, Error, HandlerResult};
 pub use extensions::Extensions;

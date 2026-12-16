@@ -37,6 +37,17 @@ pub enum BootstrapError {
     #[error("server `{0}` already exists")]
     DuplicateName(String),
 
+    /// The instance requested for an update does not exist.
+    #[error("server `{0}` does not exist")]
+    UnknownServer(String),
+
+    /// The application panicked while editing a copy of an instance's configuration.
+    #[error("the configuration callback for server `{name}` panicked")]
+    UpdatePanicked {
+        /// The original instance name.
+        name: String,
+    },
+
     /// A registered server type was empty or whitespace.
     #[error("a registered server type cannot be blank")]
     EmptyType,
@@ -215,14 +226,26 @@ pub struct HostedServer {
 }
 
 impl HostedServer {
+    fn config(&self) -> ServerConfig {
+        ServerConfig {
+            server_type: self.server_type.clone(),
+            options: self.options().clone(),
+        }
+    }
+
     /// The unique instance name from the file.
     pub fn name(&self) -> &str {
-        self.inner.options().name.as_str()
+        &self.options().name
     }
 
     /// The registered type used to build this instance.
     pub fn server_type(&self) -> &str {
         &self.server_type
+    }
+
+    /// The effective options of this instance, including environment overrides.
+    pub fn options(&self) -> &ServerOptions {
+        self.inner.options()
     }
 
     /// Addresses reported at startup, including the actual ports chosen for port zero.

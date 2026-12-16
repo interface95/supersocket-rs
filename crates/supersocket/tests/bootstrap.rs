@@ -335,6 +335,182 @@ async fn runtime_changes_persist_to_toml_and_shutdown_is_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_successful_update_replaces_the_server_on_its_port() {
+    let file = ConfigFile::new("same-port.toml", SINGLE);
+    let host = file.load().register("line", echo).start().await.unwrap();
+    let first = host.get("first").unwrap();
+    let mut client = Client::connect(first.addresses()[0].tcp().unwrap()).await;
+    client.send("before\r\n").await;
+    assert_eq!(client.line().await, "before");
+
+    let same = host
+        .update("first", |config| config.options.max_connections = None)
+        .await
+        .unwrap();
+
+    assert!(Arc::ptr_eq(&first, &same));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), SINGLE);
+
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let failed = host
+        .update("first", |config| {
+            config.options.listeners[0].address = occupied.local_addr().unwrap().to_string();
+        })
+        .await;
+
+    assert!(matches!(
+        failed,
+        Err(BootstrapError::Start {
+            source: Error::Bind { .. },
+            ..
+        })
+    ));
+    assert!(Arc::ptr_eq(&first, &host.get("first").unwrap()));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), SINGLE);
+    client.send("after\r\n").await;
+    assert_eq!(client.line().await, "after");
+
+    let address = first.addresses()[0].tcp().unwrap();
+    let updated = host
+        .update("first", |config| {
+            config.options.listeners[0].address = address.to_string();
+            config.options.max_connections = Some(17);
+        })
+        .await
+        .unwrap();
+
+    client.expect_closed().await;
+    assert_eq!(first.status(), ServerStatus::Stopped);
+    assert_eq!(updated.addresses(), first.addresses());
+    assert_eq!(updated.options().max_connections, Some(17));
+    let mut peer = Client::connect(address).await;
+    peer.send("new\r\n").await;
+    assert_eq!(peer.line().await, "new");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_update_renames_and_switches_type_without_restarting_siblings() {
+    let file = ConfigFile::new(
+        "update.json",
+        r#"{"servers":[
+        {"name":"first","server_type":"line","listeners":[{"address":"127.0.0.1:0"}]},
+        {"name":"second","server_type":"line","listeners":[{"address":"127.0.0.1:0"}]}
+    ]}"#,
+    );
+    let load = || {
+        file.load()
+            .register("line", echo)
+            .register("commands", || Server::builder(CommandLineFilter::default))
+    };
+    let host = load().start().await.unwrap();
+    let second = host.get("second").unwrap();
+    let mut peer = Client::connect(second.addresses()[0].tcp().unwrap()).await;
+    peer.send("before\r\n").await;
+    assert_eq!(peer.line().await, "before");
+
+    let updated = host
+        .update("first", |config| {
+            config.options.name = "renamed".into();
+            config.server_type = "commands".into();
+            config.options.max_connections = Some(17);
+        })
+        .await
+        .unwrap();
+    host.reload().await.unwrap();
+
+    assert!(host.get("first").is_none());
+    assert!(Arc::ptr_eq(&updated, &host.get("renamed").unwrap()));
+    assert!(Arc::ptr_eq(&second, &host.get("second").unwrap()));
+    peer.send("after\r\n").await;
+    assert_eq!(peer.line().await, "after");
+    host.shutdown().await;
+
+    let restarted = load().start().await.unwrap();
+    let servers = restarted.servers();
+    assert_eq!(servers[0].name(), "renamed");
+    assert_eq!(servers[0].server_type(), "commands");
+    assert!(servers[0].as_server::<CommandPackage, ()>().is_some());
+    assert_eq!(servers[0].options().max_connections, Some(17));
+    assert_eq!(servers[1].name(), "second");
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn toml_update_preserves_an_overridden_listener_address_on_disk() {
+    let file = ConfigFile::new("update.toml", SINGLE);
+    let vars = [(
+        "APP__SERVERS__0__LISTENERS__0__ADDRESS".into(),
+        "localhost:0".into(),
+    )];
+    let host = Bootstrap::load_with_env(&file.0, "APP", vars)
+        .unwrap()
+        .reload_interval(Duration::ZERO)
+        .register("line", echo)
+        .start()
+        .await
+        .unwrap();
+
+    let updated = host
+        .update("first", |config| {
+            config.options.listeners[0].no_delay = false
+        })
+        .await
+        .unwrap();
+    let saved = fs::read_to_string(&file.0).unwrap();
+    let masked = host
+        .update("first", |config| {
+            config.options.listeners[0].address = "127.0.0.1:4444".into()
+        })
+        .await;
+
+    assert!(matches!(masked, Err(BootstrapError::Config(_))));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), saved);
+    assert!(Arc::ptr_eq(&updated, &host.get("first").unwrap()));
+    assert_eq!(updated.options().listeners[0].address, "localhost:0");
+    host.shutdown().await;
+
+    let restarted = file.load().register("line", echo).start().await.unwrap();
+    let first = restarted.get("first").unwrap();
+    let listener = &first.options().listeners[0];
+    assert_eq!(listener.address, "127.0.0.1:0");
+    assert!(!listener.no_delay);
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_updates_leave_the_instance_and_file_unchanged() {
+    let initial = format!("{SINGLE}{}", SINGLE.replace("first", "second"));
+    let file = ConfigFile::new("invalid-update.toml", &initial);
+    let host = file.load().register("line", echo).start().await.unwrap();
+    let first = host.get("first").unwrap();
+
+    assert!(matches!(
+        host.update("missing", |_| panic!("no matching instance")).await,
+        Err(BootstrapError::UnknownServer(name)) if name == "missing"
+    ));
+    assert!(matches!(
+        host.update("first", |config| config.options.name = "second".into()).await,
+        Err(BootstrapError::DuplicateName(name)) if name == "second"
+    ));
+    assert!(matches!(
+        host.update("first", |config| config.server_type = "missing".into())
+            .await,
+        Err(BootstrapError::UnknownType { .. })
+    ));
+    assert!(
+        host.update("first", |config| config.options.max_connections = Some(0))
+            .await
+            .is_err()
+    );
+
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), initial);
+    assert!(Arc::ptr_eq(&first, &host.get("first").unwrap()));
+    assert_eq!(first.status(), ServerStatus::Running);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn json_changes_survive_restart_without_saving_environment_values() {
     let file = ConfigFile::new(
         "persist.json",
@@ -420,11 +596,18 @@ async fn bind_and_write_failures_preserve_the_file_and_running_sessions() {
     readonly.set_readonly(true);
     fs::set_permissions(&file.0, readonly).unwrap();
     let add = host.add("line", line_options("new")).await;
+    let update = host
+        .update("first", |config| config.options.max_connections = Some(2))
+        .await;
     let remove = host.remove("first").await;
     fs::set_permissions(&file.0, permissions).unwrap();
 
     assert!(matches!(
         add,
+        Err(BootstrapError::Config(ConfigError::Write { .. }))
+    ));
+    assert!(matches!(
+        update,
         Err(BootstrapError::Config(ConfigError::Write { .. }))
     ));
     assert!(matches!(
@@ -487,6 +670,22 @@ async fn edits_during_startup_and_rejected_reloads_are_not_overwritten() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_sessions() {
+    // The watcher can briefly hold the update lock during either manual operation.
+    async fn retry_busy<T>(
+        mut operation: impl AsyncFnMut() -> Result<T, BootstrapError>,
+    ) -> Result<T, BootstrapError> {
+        timeout(WAIT, async {
+            loop {
+                match operation().await {
+                    Err(BootstrapError::Busy) => tokio::task::yield_now().await,
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .expect("watcher did not release the update lock")
+    }
+
     let first = r#"{"name":"first","server_type":"line","listeners":[{"address":"127.0.0.1:0"}]}"#;
     let second = first.replace("first", "second");
     let file = ConfigFile::new("watch.json", r#"{"servers":[]}"#);
@@ -497,13 +696,15 @@ async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_ses
         .start()
         .await
         .unwrap();
-    let original = host.add("line", line_options("first")).await.unwrap();
+    let original = retry_busy(|| host.add("line", line_options("first")))
+        .await
+        .unwrap();
     let mut client = Client::connect(original.addresses()[0].tcp().unwrap()).await;
     client.send("before\r\n").await;
     assert_eq!(client.line().await, "before");
 
     fs::write(&file.0, r#"{"servers":["#).unwrap();
-    let invalid = host.reload().await;
+    let invalid = retry_busy(|| host.reload()).await;
     assert!(
         matches!(invalid, Err(BootstrapError::Config(_))),
         "{invalid:?}"
