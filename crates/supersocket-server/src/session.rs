@@ -741,7 +741,13 @@ impl<S> Session<S> {
     /// Hands the connection over to whoever called [`detach`](Self::detach), or tells them that
     /// it is gone.
     pub(crate) fn hand_over(&self, detached: Option<Detached>) {
-        if let Some(sender) = self.inner.detaching.lock().unwrap().take() {
+        if let Some(sender) = self
+            .inner
+            .detaching
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             if let Some(detached) = detached {
                 let _ = sender.send(detached);
             }
@@ -825,6 +831,53 @@ impl<S> Session<S> {
     }
 }
 
+/// Wraps a detached half so its worker pool stays alive until after the I/O handle has dropped.
+struct LeasedIo<T> {
+    // Field order matters: `io` drops first while `_lease` still keeps the worker reactor alive.
+    io: T,
+    _lease: crate::worker_pool::Lease,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for LeasedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for LeasedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
 /// The connection of a session that the application took over with [`Session::detach`]: the
 /// two halves of the stream and the bytes read ahead of the last package.
 pub struct Detached {
@@ -837,6 +890,30 @@ pub struct Detached {
 }
 
 impl Detached {
+    pub(crate) fn with_lease<R, W>(
+        reader: R,
+        writer: W,
+        buffered: BytesMut,
+        lease: crate::worker_pool::Lease,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let reader_lease = lease.clone();
+        Self {
+            reader: Box::new(LeasedIo {
+                io: reader,
+                _lease: reader_lease,
+            }),
+            writer: Box::new(LeasedIo {
+                io: writer,
+                _lease: lease,
+            }),
+            buffered,
+        }
+    }
+
     /// Joins the halves into one stream, which first yields the buffered bytes.
     pub fn into_stream(self) -> BoxStream {
         Box::new(tokio::io::join(

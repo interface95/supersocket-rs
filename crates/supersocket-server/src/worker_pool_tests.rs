@@ -447,7 +447,7 @@ async fn drop_last_handle_on_worker_thread_is_safe() {
 async fn drop_last_lease_on_worker_thread_is_safe() {
     let (pool, mut exit_rx) =
         build_tracked_pool(WorkerPool::builder().workers(2), TestHooks::default());
-    let lease = pool.lease();
+    let lease = pool.lease().expect("lease on active pool");
     let (ping_tx, mut ping_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
     let (release_tx, release_rx) = oneshot::channel::<()>();
 
@@ -501,7 +501,7 @@ async fn tcp_stream_outlives_pool_handles_via_lease() {
 
     // Connect the `TcpStream` inside worker 0 so it registers with worker 0's I/O reactor,
     // then hand the live stream plus a `Lease` back to the caller's multi-thread runtime.
-    let lease = pool.lease();
+    let lease = pool.lease().expect("lease on active pool");
     let (stream_tx, stream_rx) = oneshot::channel();
     pool.spawn_on(0, async move {
         let stream = TcpStream::connect(addr).await.expect("connect from worker");
@@ -590,7 +590,7 @@ async fn shutdown_called_from_worker_returns_error_without_closing() {
 async fn shutdown_waits_for_lease_supports_multiple_callers_and_dropped_future() {
     let (pool, mut exit_rx) =
         build_tracked_pool(WorkerPool::builder().workers(2), TestHooks::default());
-    let lease = pool.lease();
+    let lease = pool.lease().expect("lease on active pool");
     let lease_clone = lease.clone();
 
     let (ping_tx, mut ping_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
@@ -667,7 +667,7 @@ async fn shutdown_waits_for_lease_supports_multiple_callers_and_dropped_future()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_rejects_spawn_and_drops_task_without_running() {
     let pool = WorkerPool::new(2).expect("pool builds");
-    let lease = pool.lease();
+    let lease = pool.lease().expect("lease on active pool");
 
     // Close twice to verify idempotency, even while a lease keeps workers alive.
     pool.close();
@@ -1042,7 +1042,7 @@ async fn worker_panic_while_closed_with_active_lease_still_marks_failed() {
     };
 
     let (pool, mut exit_rx) = build_tracked_pool(WorkerPool::builder().workers(2), hooks);
-    let lease = pool.lease();
+    let lease = pool.lease().expect("lease on active pool");
 
     // Closing while a lease is held does not yet ask workers to exit.
     pool.close();
@@ -1093,6 +1093,64 @@ async fn debug_and_error_formatting() {
         .await
         .expect("timed out shutting down pool")
         .expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_fails_when_pool_is_closed_stopped_or_failed() {
+    let (pool, mut exit_rx) =
+        build_tracked_pool(WorkerPool::builder().workers(2), TestHooks::default());
+
+    let lease = pool.lease().expect("lease succeeds while pool is open");
+    pool.close();
+
+    assert!(
+        matches!(pool.lease(), Err(WorkerPoolError::Closed)),
+        "lease must fail after close while workers still run"
+    );
+
+    // Cloning an existing active lease still succeeds and keeps workers alive.
+    let cloned = lease.clone();
+    drop(lease);
+    assert!(exit_rx.try_recv().is_err());
+
+    drop(cloned);
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("timed out shutting down closed pool")
+        .expect("shutdown succeeds");
+    let exited = expect_all_exits(&mut exit_rx, 2).await;
+    assert_eq!(exited, HashSet::from([0, 1]));
+
+    assert!(
+        matches!(pool.lease(), Err(WorkerPoolError::Closed)),
+        "lease must fail after pool has stopped"
+    );
+
+    // Failed pool must also reject new leases.
+    let (panic_tx, panic_rx) = oneshot::channel();
+    let mut faults = HashMap::new();
+    faults.insert(0, WorkerFault::Panic(panic_rx));
+    let (failed_pool, _failed_exit_rx) = build_tracked_pool(
+        WorkerPool::builder().workers(2),
+        TestHooks {
+            faults: Mutex::new(faults),
+            ..Default::default()
+        },
+    );
+    panic_tx.send(()).expect("trigger worker panic");
+    timeout(TIMEOUT, failed_pool.failed())
+        .await
+        .expect("timed out waiting for pool failure");
+
+    assert!(
+        matches!(failed_pool.lease(), Err(WorkerPoolError::Failed)),
+        "lease must fail on failed pool"
+    );
+
+    timeout(TIMEOUT, failed_pool.shutdown())
+        .await
+        .expect("timed out shutting down failed pool")
+        .expect("failed pool shutdown succeeds");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

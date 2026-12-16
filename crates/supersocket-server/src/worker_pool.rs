@@ -128,20 +128,26 @@ impl WorkerPool {
         self.inner.shared.failed.cancelled().await;
     }
 
-    // Used by the upcoming server integration stage.
-    #[allow(dead_code)]
     pub(crate) fn next_worker(&self) -> usize {
         self.inner.next_worker.fetch_add(1, Ordering::Relaxed) % self.inner.handles.len()
     }
 
-    // Used by the upcoming server integration stage.
-    #[allow(dead_code)]
+    pub(crate) fn peek_worker(&self) -> usize {
+        self.inner.next_worker.load(Ordering::Relaxed) % self.inner.handles.len()
+    }
+
+    pub(crate) fn advance_worker(&self) {
+        self.inner.next_worker.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn handle(&self, worker: usize) -> &Handle {
         &self.inner.handles[worker]
     }
 
-    // Used by the upcoming server integration stage.
-    #[allow(dead_code)]
+    pub(crate) fn failed_token(&self) -> CancellationToken {
+        self.inner.shared.failed.clone()
+    }
+
     pub(crate) fn spawn_on<F>(&self, worker: usize, task: F) -> Result<(), WorkerPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -174,10 +180,8 @@ impl WorkerPool {
         Ok(())
     }
 
-    // Used by the upcoming server integration stage.
-    #[allow(dead_code)]
-    pub(crate) fn lease(&self) -> Lease {
-        Lease::acquire(Arc::clone(&self.inner.shared))
+    pub(crate) fn lease(&self) -> Result<Lease, WorkerPoolError> {
+        Lease::try_acquire(Arc::clone(&self.inner.shared))
     }
 
     pub(crate) fn current_worker(&self) -> Option<usize> {
@@ -294,6 +298,14 @@ impl WorkerPoolBuilder {
             #[cfg(test)]
             Arc::new(TestHooks::default()),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_with_hooks(
+        self,
+        hooks: Arc<TestHooks>,
+    ) -> Result<WorkerPool, WorkerPoolError> {
+        self.build_inner(hooks)
     }
 
     fn build_inner(
@@ -433,34 +445,54 @@ pub enum WorkerPoolError {
     CalledFromWorker,
 }
 
-// Keep-alive token used by the upcoming server integration stage to keep worker runtimes alive
-// while sessions or detached transports still depend on them.
-#[allow(dead_code)]
+/// Keep-alive token that keeps worker runtimes alive while a server or detached transport still
+/// depends on them.
 #[derive(Debug)]
 pub(crate) struct Lease {
     shared: Arc<Shared>,
 }
 
-#[allow(dead_code)]
 impl Lease {
-    fn acquire(shared: Arc<Shared>) -> Self {
+    fn try_acquire(shared: Arc<Shared>) -> Result<Self, WorkerPoolError> {
         let mut state = shared
             .lifecycle
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if state.closed || state.stop_signaled {
+            return Err(WorkerPoolError::Closed);
+        }
+
+        if state.failed {
+            return Err(WorkerPoolError::Failed);
+        }
+
         state.leases = state
             .leases
             .checked_add(1)
             .expect("worker pool lease count overflow");
         drop(state);
 
-        Self { shared }
+        Ok(Self { shared })
     }
 }
 
 impl Clone for Lease {
     fn clone(&self) -> Self {
-        Self::acquire(Arc::clone(&self.shared))
+        let mut state = self
+            .shared
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        debug_assert!(state.leases > 0);
+        state.leases = state
+            .leases
+            .checked_add(1)
+            .expect("worker pool lease count overflow");
+        drop(state);
+
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
     }
 }
 
@@ -585,8 +617,6 @@ impl Shared {
         }
     }
 
-    // Called by `Lease::drop`, which is used by the upcoming server integration stage.
-    #[allow(dead_code)]
     fn release_lease(&self) {
         let should_stop = {
             let mut state = self
@@ -873,12 +903,12 @@ async fn wait_for_trigger(trigger: tokio::sync::oneshot::Receiver<()>) {
 
 #[cfg(test)]
 #[derive(Default)]
-struct TestHooks {
-    fail_thread_spawn_on: Option<usize>,
-    fail_runtime_build_on: Option<usize>,
-    on_worker_started: Option<tokio::sync::mpsc::UnboundedSender<usize>>,
-    on_worker_exit: Option<tokio::sync::mpsc::UnboundedSender<usize>>,
-    faults: Mutex<HashMap<usize, WorkerFault>>,
+pub(crate) struct TestHooks {
+    pub(crate) fail_thread_spawn_on: Option<usize>,
+    pub(crate) fail_runtime_build_on: Option<usize>,
+    pub(crate) on_worker_started: Option<tokio::sync::mpsc::UnboundedSender<usize>>,
+    pub(crate) on_worker_exit: Option<tokio::sync::mpsc::UnboundedSender<usize>>,
+    pub(crate) faults: Mutex<HashMap<usize, WorkerFault>>,
 }
 
 #[cfg(test)]
@@ -892,7 +922,7 @@ impl TestHooks {
 }
 
 #[cfg(test)]
-enum WorkerFault {
+pub(crate) enum WorkerFault {
     Panic(tokio::sync::oneshot::Receiver<()>),
     EarlyReturn(tokio::sync::oneshot::Receiver<()>),
 }

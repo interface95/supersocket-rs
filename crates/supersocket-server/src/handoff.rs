@@ -1,16 +1,19 @@
 //! Primitives for placing an accepted socket onto another Tokio runtime's I/O driver.
-//!
-//! This module is crate-private and unused for now; the next stage wires the chosen strategy into
-//! the server's per-worker runtime mode.
-#![allow(dead_code)]
 
-use std::{future::poll_fn, io, net::SocketAddr};
+use std::{
+    future::poll_fn,
+    io,
+    net::SocketAddr,
+    task::{Context, Poll},
+};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream, unix::SocketAddr as UnixSocketAddr};
 use tokio::{
     net::{TcpListener, TcpStream},
     runtime::Handle,
 };
+
+use crate::worker_pool::WorkerPool;
 
 /// How a connection accepted on the caller's runtime reaches a worker's I/O driver. Unstable:
 /// both ways exist so that they can be compared, and one of them will be removed.
@@ -23,6 +26,41 @@ pub enum WorkerHandoff {
     Enter,
     /// Registers the socket with the accepting runtime first, then moves it to the worker.
     Reregister,
+}
+
+fn poll_accept_tcp_on(
+    listener: &TcpListener,
+    worker: &Handle,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<(TcpStream, SocketAddr)>> {
+    // Enter `worker` only inside this synchronous poll step so the `EnterGuard` is always
+    // dropped before returning to the caller's executor and can never be held across an `.await`.
+    let _guard = worker.enter();
+    listener.poll_accept(cx)
+}
+
+/// Accepts one connection on `listener`, which stays registered with the runtime polling this
+/// future, and registers the accepted stream with the next worker's I/O driver in `pool`.
+///
+/// The worker index is read before each poll and the round-robin position advances only when a
+/// connection is accepted. The [`Handle::enter`] guard lives strictly inside the synchronous
+/// [`poll_fn`] closure and can never be held across an `.await`.
+pub(crate) async fn accept_tcp_on_pool(
+    listener: &TcpListener,
+    pool: &WorkerPool,
+) -> io::Result<(TcpStream, SocketAddr, usize)> {
+    poll_fn(|cx| {
+        let worker = pool.peek_worker();
+        match poll_accept_tcp_on(listener, pool.handle(worker), cx) {
+            Poll::Ready(Ok((stream, addr))) => {
+                pool.advance_worker();
+                Poll::Ready(Ok((stream, addr, worker)))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Accepts one connection on `listener`, which stays registered with the runtime polling this
@@ -41,17 +79,12 @@ pub enum WorkerHandoff {
 /// - Calling [`Handle::enter`] inside a task running on another runtime is supported in Tokio 1.54
 ///   so long as the returned guard is dropped before yielding. Here the guard lives strictly
 ///   inside the synchronous [`poll_fn`] closure and can never be held across an `.await`.
+#[cfg(test)]
 pub(crate) async fn accept_tcp_on(
     listener: &TcpListener,
     worker: &Handle,
 ) -> io::Result<(TcpStream, SocketAddr)> {
-    // Enter `worker` only inside the synchronous `poll_fn` closure so the `EnterGuard` is always
-    // dropped before returning to the caller's executor and can never be held across an `.await`.
-    poll_fn(|cx| {
-        let _guard = worker.enter();
-        listener.poll_accept(cx)
-    })
-    .await
+    poll_fn(|cx| poll_accept_tcp_on(listener, worker, cx)).await
 }
 
 /// Takes a stream off the current runtime's I/O driver. [`attach_tcp`] must then be called on the
@@ -88,6 +121,44 @@ pub(crate) fn attach_tcp(stream: std::net::TcpStream) -> io::Result<TcpStream> {
     TcpStream::from_std(stream)
 }
 
+#[cfg(unix)]
+fn poll_accept_unix_on(
+    listener: &UnixListener,
+    worker: &Handle,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<(UnixStream, UnixSocketAddr)>> {
+    // Enter `worker` only inside this synchronous poll step so the `EnterGuard` is always
+    // dropped before returning to the caller's executor and can never be held across an `.await`.
+    let _guard = worker.enter();
+    listener.poll_accept(cx)
+}
+
+/// Accepts one Unix domain socket connection on `listener`, which stays registered with the
+/// runtime polling this future, and registers the accepted stream with the next worker's I/O
+/// driver in `pool`.
+///
+/// The worker index is read before each poll and the round-robin position advances only when a
+/// connection is accepted. The [`Handle::enter`] guard lives strictly inside the synchronous
+/// [`poll_fn`] closure and can never be held across an `.await`.
+#[cfg(unix)]
+pub(crate) async fn accept_unix_on_pool(
+    listener: &UnixListener,
+    pool: &WorkerPool,
+) -> io::Result<(UnixStream, UnixSocketAddr, usize)> {
+    poll_fn(|cx| {
+        let worker = pool.peek_worker();
+        match poll_accept_unix_on(listener, pool.handle(worker), cx) {
+            Poll::Ready(Ok((stream, addr))) => {
+                pool.advance_worker();
+                Poll::Ready(Ok((stream, addr, worker)))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 /// Accepts one Unix domain socket connection on `listener`, which stays registered with the
 /// runtime polling this future, and registers the accepted stream with `worker`'s I/O driver.
 ///
@@ -103,18 +174,12 @@ pub(crate) fn attach_tcp(stream: std::net::TcpStream) -> io::Result<TcpStream> {
 ///   and drops the accepted socket.
 /// - The [`Handle::enter`] guard lives strictly inside the synchronous [`poll_fn`] closure and can
 ///   never be held across an `.await`.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) async fn accept_unix_on(
     listener: &UnixListener,
     worker: &Handle,
 ) -> io::Result<(UnixStream, UnixSocketAddr)> {
-    // Enter `worker` only inside the synchronous `poll_fn` closure so the `EnterGuard` is always
-    // dropped before returning to the caller's executor and can never be held across an `.await`.
-    poll_fn(|cx| {
-        let _guard = worker.enter();
-        listener.poll_accept(cx)
-    })
-    .await
+    poll_fn(|cx| poll_accept_unix_on(listener, worker, cx)).await
 }
 
 /// Takes a Unix stream off the current runtime's I/O driver. [`attach_unix`] must then be called

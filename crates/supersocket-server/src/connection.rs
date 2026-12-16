@@ -60,6 +60,7 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
     deadline: Instant,
+    on_worker: bool,
 ) {
     let Some((id, span, connection)) = accept(&server, &stream, &listener, deadline) else {
         return;
@@ -93,6 +94,7 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
                 writer,
                 InitialInput::Buffered(buffered),
                 deadline,
+                on_worker,
             )
         }) else {
             return;
@@ -113,6 +115,7 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
     deadline: Instant,
+    on_worker: bool,
 ) {
     let Some((id, span, connection)) = accept(&server, &stream, &listener, deadline) else {
         return;
@@ -161,6 +164,7 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
                 writer,
                 InitialInput::default(),
                 deadline,
+                on_worker,
             )
         }) else {
             return;
@@ -179,13 +183,17 @@ pub(crate) async fn serve_layered_tcp<P: Send + 'static, S: SessionState>(
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
     deadline: Instant,
+    on_worker: bool,
 ) {
     let Some((id, span, connection)) = accept(&server, &stream, &listener, deadline) else {
         return;
     };
     async move {
         let _permit = permit;
-        serve_endpoint(&server, id, stream, connection, &listener, deadline).await;
+        serve_endpoint(
+            &server, id, stream, connection, &listener, deadline, on_worker,
+        )
+        .await;
     }
     .instrument(span)
     .await
@@ -200,6 +208,7 @@ pub(crate) async fn serve_unix<P: Send + 'static, S: SessionState>(
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
     deadline: Instant,
+    on_worker: bool,
 ) {
     if deadline_expired(deadline) {
         tracing::debug!("connection setup timed out");
@@ -218,6 +227,7 @@ pub(crate) async fn serve_unix<P: Send + 'static, S: SessionState>(
             ConnectionInfo::default(),
             &listener,
             deadline,
+            on_worker,
         )
         .await;
     }
@@ -235,6 +245,7 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
     connection: ConnectionInfo,
     listener: &Endpoint,
     deadline: Instant,
+    on_worker: bool,
 ) where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -284,6 +295,7 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
         Some(&listener.setup),
         InitialInput::default(),
         deadline,
+        on_worker,
     )
     .await;
 }
@@ -319,6 +331,7 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
             setup.as_deref(),
             initial,
             deadline,
+            false,
         )
         .await;
     }
@@ -345,6 +358,7 @@ fn admit<P, S>(server: &ServerInner<P, S>, connection: &ConnectionInfo) -> bool 
 }
 
 /// Wraps `stream` with the stream layers, in the order they were added, then runs the session.
+#[allow(clippy::too_many_arguments)]
 async fn serve_layered<P: Send + 'static, S: SessionState>(
     server: &Arc<ServerInner<P, S>>,
     id: u64,
@@ -353,6 +367,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
     local: Option<&ListenerSetup>,
     initial: InitialInput<P>,
     deadline: Instant,
+    on_worker: bool,
 ) {
     let wrapping = async {
         let mut stream = stream;
@@ -381,6 +396,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
             parts.writer,
             initial,
             deadline,
+            on_worker,
         ) {
             session.await;
         }
@@ -392,7 +408,9 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
         return;
     };
     let (reader, writer) = tokio::io::split(stream);
-    if let Some(session) = start(server, id, connection, reader, writer, initial, deadline) {
+    if let Some(session) = start(
+        server, id, connection, reader, writer, initial, deadline, on_worker,
+    ) {
         session.await;
     }
 }
@@ -516,6 +534,7 @@ fn read_options(options: &ServerOptions) -> ReadOptions {
 
 /// Creates the session and the reader of its packages, which starts with `initial`, and returns
 /// the task that runs the session; `None` when the pipeline filter cannot be created.
+#[allow(clippy::too_many_arguments)]
 fn start<P, S, R, W>(
     server: &Arc<ServerInner<P, S>>,
     id: u64,
@@ -524,6 +543,7 @@ fn start<P, S, R, W>(
     writer: W,
     initial: InitialInput<P>,
     deadline: Instant,
+    on_worker: bool,
 ) -> Option<impl Future<Output = ()> + use<P, S, R, W>>
 where
     P: Send + 'static,
@@ -591,12 +611,13 @@ where
         writer,
         handshake,
         deadline,
+        on_worker,
     ))
 }
 
 /// Makes sure a session never outlives its connection task, even if the task unwinds: the send
-/// queue closes and the session leaves the container. On the normal path these already happened
-/// and repeating them has no effect.
+/// queue closes, any pending detach handover is cancelled, and the session leaves the container.
+/// On the normal path these already happened and repeating them has no effect.
 struct Cleanup<S> {
     session: Session<S>,
 }
@@ -605,6 +626,7 @@ impl<S> Drop for Cleanup<S> {
     fn drop(&mut self) {
         self.session.close(CloseReason::InternalError);
         self.session.close_send_queue();
+        self.session.hand_over(None);
         self.session.server().sessions().remove(&self.session);
         self.session.mark_closed();
     }
@@ -752,6 +774,7 @@ async fn run_session<P, S, R, W>(
     writer: W,
     initial_handshake: Option<Box<P>>,
     deadline: Instant,
+    on_worker: bool,
 ) where
     P: Send + 'static,
     S: SessionState,
@@ -812,10 +835,14 @@ async fn run_session<P, S, R, W>(
         .flatten();
     if detaching {
         let (reader, buffered) = packages.into_parts();
-        session.hand_over(transport.map(|writer| crate::Detached {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
-            buffered,
+        let lease = on_worker.then(|| server.clone_pool_lease()).flatten();
+        session.hand_over(transport.map(|writer| match lease {
+            Some(lease) => crate::Detached::with_lease(reader, writer, buffered, lease),
+            None => crate::Detached {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                buffered,
+            },
         }));
     } else {
         drop(packages);
