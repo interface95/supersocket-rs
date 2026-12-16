@@ -157,7 +157,8 @@ pub struct ConnectionInfo {
     pub(crate) local_addr: SocketAddr,
     pub(crate) secure: bool,
     pub(crate) proxy: Option<Box<ProxyInfo>>,
-    datagram_limit: Option<std::num::NonZeroUsize>,
+    // Fits beside the secure flag in the existing padding of a 64-bit connection.
+    datagram_limit: Option<std::num::NonZeroU32>,
     transport_key: Option<Arc<dyn Any + Send + Sync>>,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<Box<crate::TlsInfo>>,
@@ -186,9 +187,11 @@ impl ConnectionInfo {
     }
 
     /// Requests one atomic transport write per nonempty send, rejecting packets
-    /// larger than `limit` bytes (minimum one). Only for packet-oriented writers.
+    /// larger than `limit` bytes. For packet-oriented writers only. The limit is
+    /// clamped to 1 through `u32::MAX`, well above the largest UDP datagram.
     pub fn with_datagram_limit(mut self, limit: usize) -> Self {
-        self.datagram_limit = std::num::NonZeroUsize::new(limit.max(1));
+        let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+        self.datagram_limit = std::num::NonZeroU32::new(limit.max(1));
         self
     }
 
@@ -322,7 +325,7 @@ impl<S: SessionState> Session<S> {
     ) -> Self {
         let limit = server.options().send_buffer_limit;
         let send_queue = match connection.datagram_limit {
-            Some(size) => SendQueue::datagrams(limit, size.get()),
+            Some(size) => SendQueue::datagrams(limit, size.get() as usize),
             None => SendQueue::new(limit),
         };
         Self {
@@ -848,6 +851,26 @@ mod tests {
 
     use super::*;
     use crate::Server;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn datagram_limit_fits_in_the_existing_connection_metadata_padding() {
+        let connection = ConnectionInfo::default().with_datagram_limit(65_536);
+        // Two addresses, the transport key, the proxy and the status word,
+        // plus the optional TLS pointer. This is stored inline in every session.
+        let words = 4 + usize::from(cfg!(feature = "tls"));
+        let budget = 2 * size_of::<SocketAddr>() + words * size_of::<usize>();
+        assert!(
+            size_of_val(&connection) <= budget,
+            "connection metadata grew beyond {budget} bytes"
+        );
+        assert_eq!(connection.datagram_limit.unwrap().get(), 65_536);
+
+        let min = connection.clone().with_datagram_limit(0);
+        let max = connection.with_datagram_limit(usize::MAX);
+        assert_eq!(min.datagram_limit.unwrap().get(), 1);
+        assert_eq!(max.datagram_limit.unwrap().get(), u32::MAX);
+    }
 
     #[tokio::test]
     async fn empty_sends_do_not_advance_the_idle_clock() {

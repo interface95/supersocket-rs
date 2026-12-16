@@ -493,6 +493,7 @@ async fn the_client_can_send_in_fragments() {
     server.shutdown().await;
 }
 
+#[cfg(feature = "deflate")]
 mod post_upgrade_codec {
     use supersocket::{
         Error,
@@ -732,62 +733,64 @@ mod post_upgrade_codec {
             CloseCode::MESSAGE_TOO_BIG
         );
     }
+}
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn post_upgrade_client_stream_communicates_with_server_after_manual_http_upgrade() {
-        let (server, address) = start(WebSocketServer::builder().on_message(
-            async |session, message| {
-                session.ping(b"srv-ping").await?;
-                session.send(&message).await?;
-                Ok(())
-            },
-        ));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_upgrade_client_stream_communicates_with_server_after_manual_http_upgrade() {
+    use supersocket::{bytes::Bytes, websocket::WebSocketUpgrade};
 
-        let mut tcp = TcpStream::connect(address).await.unwrap();
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let req = format!(
-            "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
+    let (server, address) = start(WebSocketServer::builder().on_message(
+        async |session, message| {
+            session.ping(b"srv-ping").await?;
+            session.send(&message).await?;
+            Ok(())
+        },
+    ));
+
+    let mut tcp = TcpStream::connect(address).await.unwrap();
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        );
-        tcp.write_all(req.as_bytes()).await.unwrap();
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
 
-        let mut buf = vec![0u8; 1024];
-        let mut filled = 0;
-        let head_end = loop {
-            let n = tcp.read(&mut buf[filled..]).await.unwrap();
-            filled += n;
-            if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = std::str::from_utf8(&buf[..head_end]).unwrap();
-        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
-        assert!(head.contains(&derive_accept_key(key.as_bytes())), "{head}");
+    let mut buf = vec![0u8; 1024];
+    let mut filled = 0;
+    let head_end = loop {
+        let n = tcp.read(&mut buf[filled..]).await.unwrap();
+        filled += n;
+        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    assert!(head.contains(&derive_accept_key(key.as_bytes())), "{head}");
 
-        let tail = Bytes::copy_from_slice(&buf[head_end..filled]);
-        let mut stream = WebSocketUpgrade::client()
-            .buffered(tail)
-            .into_stream(tcp)
-            .unwrap();
+    let tail = Bytes::copy_from_slice(&buf[head_end..filled]);
+    let mut stream = WebSocketUpgrade::client()
+        .buffered(tail)
+        .into_stream(tcp)
+        .unwrap();
 
-        stream
-            .send_fragmented(&Message::from("post-upgrade-hello"), 5)
-            .await
-            .unwrap();
-        // receive() automatically answers the server's Ping with Pong and returns the message!
-        let reply = timeout(WAIT, stream.receive()).await.unwrap().unwrap();
-        assert_eq!(reply, Some(Message::from("post-upgrade-hello")));
+    stream
+        .send_fragmented(&Message::from("post-upgrade-hello"), 5)
+        .await
+        .unwrap();
+    // receive() automatically answers the server's Ping with Pong and returns the message!
+    let reply = timeout(WAIT, stream.receive()).await.unwrap().unwrap();
+    assert_eq!(reply, Some(Message::from("post-upgrade-hello")));
 
-        stream.close(CloseCode::NORMAL, "bye").await.unwrap();
-        assert_eq!(
-            timeout(WAIT, stream.receive()).await.unwrap().unwrap(),
-            None
-        );
-        assert_eq!(
-            stream.close_frame().map(|f| f.code),
-            Some(CloseCode::NORMAL)
-        );
+    stream.close(CloseCode::NORMAL, "bye").await.unwrap();
+    assert_eq!(
+        timeout(WAIT, stream.receive()).await.unwrap().unwrap(),
+        None
+    );
+    assert_eq!(
+        stream.close_frame().map(|f| f.code),
+        Some(CloseCode::NORMAL)
+    );
 
-        server.shutdown().await;
-    }
+    server.shutdown().await;
 }

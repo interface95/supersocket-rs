@@ -844,8 +844,9 @@ async fn requests_that_are_not_handshakes_get_an_http_error() {
 async fn connections_that_never_upgrade_time_out() {
     let limit = Duration::from_millis(200);
     let (server, address) = start(echo().configure(|options| options.handshake_timeout = limit));
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    // The server can accept before the client task resumes from connect().
     let started = tokio::time::Instant::now();
+    let mut stream = TcpStream::connect(address).await.unwrap();
     let mut rest = Vec::new();
     timeout(WAIT, stream.read_to_end(&mut rest))
         .await
@@ -1331,14 +1332,15 @@ mod parity_audit {
     };
 
     use supersocket::{
-        CommandFilter, Error, Json, ListenAddr, Listener, ListenerFactory, ServerStatus,
+        CommandFilter, Error, ListenAddr, Listener, ListenerFactory, ServerStatus,
         bytes::{Buf, Bytes, BytesMut},
         websocket::{
-            ExtensionError, ExtensionOffer, HandshakeRequest, JsonWebSocketCommand,
-            NegotiatedExtension, RsvBits, WebSocketExtension, WebSocketExtensionFactory,
-            WebSocketRole, WebSocketUpgrade,
+            ExtensionError, ExtensionOffer, HandshakeRequest, NegotiatedExtension, RsvBits,
+            WebSocketExtension, WebSocketExtensionFactory, WebSocketRole, WebSocketUpgrade,
         },
     };
+    #[cfg(feature = "json")]
+    use supersocket::{Json, websocket::JsonWebSocketCommand};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1512,13 +1514,16 @@ mod parity_audit {
         }
     }
 
+    #[cfg(feature = "json")]
     #[derive(serde::Deserialize)]
     struct EchoPayload {
         msg: String,
     }
 
+    #[cfg(feature = "json")]
     struct JsonSecret;
 
+    #[cfg(feature = "json")]
     impl JsonWebSocketCommand for JsonSecret {
         type Value = EchoPayload;
 
@@ -1596,15 +1601,16 @@ mod parity_audit {
                                 events: trace_default.clone(),
                             },
                         )
-                        .add_filtered(
-                            Json(JsonSecret),
-                            TraceFilter {
-                                label: "jsecret",
-                                allow_prefix: Some("{\"msg\":\"allow"),
-                                events: trace_default,
-                            },
-                        )
                         .add(PublicCommand);
+                    #[cfg(feature = "json")]
+                    commands.add_filtered(
+                        Json(JsonSecret),
+                        TraceFilter {
+                            label: "jsecret",
+                            allow_prefix: Some("{\"msg\":\"allow"),
+                            events: trace_default,
+                        },
+                    );
                 })
                 .subprotocol("admin", move |sub| {
                     sub.commands(move |commands| {
@@ -1643,27 +1649,33 @@ mod parity_audit {
             .unwrap();
         assert_eq!(next(&mut ws).await.to_text().unwrap(), "secret:ok:42");
 
-        ws.send(tungstenite::Message::text("JSECRET {\"msg\":\"deny\"}"))
-            .await
-            .unwrap();
-        ws.send(tungstenite::Message::text("JSECRET {\"msg\":\"allowed\"}"))
-            .await
-            .unwrap();
-        assert_eq!(next(&mut ws).await.to_text().unwrap(), "json:allowed");
+        #[cfg(feature = "json")]
+        {
+            ws.send(tungstenite::Message::text("JSECRET {\"msg\":\"deny\"}"))
+                .await
+                .unwrap();
+            ws.send(tungstenite::Message::text("JSECRET {\"msg\":\"allowed\"}"))
+                .await
+                .unwrap();
+            assert_eq!(next(&mut ws).await.to_text().unwrap(), "json:allowed");
+        }
         ws.close(None).await.unwrap();
 
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                "before:global:SECRET:/api",
-                "before:secret:SECRET:/api",
-                "after:global:SECRET:true",
-                "before:global:PUBLIC:/api",
-                "after:global:PUBLIC:true",
-                "before:global:SECRET:/api",
-                "before:secret:SECRET:/api",
-                "after:secret:SECRET:true",
-                "after:global:SECRET:true",
+        let expected = vec![
+            "before:global:SECRET:/api",
+            "before:secret:SECRET:/api",
+            "after:global:SECRET:true",
+            "before:global:PUBLIC:/api",
+            "after:global:PUBLIC:true",
+            "before:global:SECRET:/api",
+            "before:secret:SECRET:/api",
+            "after:secret:SECRET:true",
+            "after:global:SECRET:true",
+        ];
+        #[cfg(feature = "json")]
+        let expected = {
+            let mut expected = expected;
+            expected.extend([
                 "before:global:JSECRET:/api",
                 "before:jsecret:JSECRET:/api",
                 "after:global:JSECRET:true",
@@ -1671,8 +1683,10 @@ mod parity_audit {
                 "before:jsecret:JSECRET:/api",
                 "after:jsecret:JSECRET:true",
                 "after:global:JSECRET:true",
-            ]
-        );
+            ]);
+            expected
+        };
+        assert_eq!(*events.lock().unwrap(), expected);
 
         let (mut admin, chosen) = connect_offering(address, "admin").await;
         assert_eq!(chosen.as_deref(), Some("admin"));
