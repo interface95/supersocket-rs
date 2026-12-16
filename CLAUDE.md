@@ -163,23 +163,35 @@ starts a connection task, and its `ConnectionTarget::Caller` is then a plain `to
 
 - Hand-off (`handoff.rs`, selected by the hidden `WorkerHandoff`): `Enter` accepts through
   `accept_tcp_on_pool` / `accept_unix_on_pool`, which enter the next worker's `Handle` only inside
-  the synchronous `poll_fn` step around `poll_accept` (the guard never crosses an await) and
-  advance the round-robin position only when a connection was accepted. `Reregister` accepts
-  normally, takes the socket off the caller's driver with `into_std` and registers it on the
-  worker with `from_std` inside the connection task.
+  the synchronous `poll_fn` step around `poll_accept` (the guard never crosses an await).
+  `Reregister` accepts normally, takes the socket off the caller's driver with `into_std` and
+  registers it on the worker with `from_std` inside the connection task.
+- Round-robin: one mutex in the pool orders the workers. `Enter` chooses the worker and accepts
+  under it (`WorkerPool::poll_next_worker`) and gives the turn away only when a connection was
+  accepted, because the accepted socket already belongs to that worker. `Reregister` takes its
+  turn with `next_worker`. Do not read the position and advance it in two steps: listeners that
+  are polled at the same time would put two connections on one turn.
 - Lifetime (`worker_pool.rs`): workers stop when the pool is closed or its last handle is dropped
   **and** no `Lease` is left. `Server::start` takes a lease before it binds or starts anything
-  (`Error::WorkerPool` if the pool is closed or failed) and `finish_shutdown` releases it together
-  with the server's pool handle. A session on a worker (`on_worker` in `connection.rs`) clones
-  that lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A server
-  never closes a pool.
+  and checks the pool again (`check_usable`) after the startup callbacks, just before `Running`
+  (`Error::WorkerPool` if the pool is closed or failed). `finish_shutdown` releases the lease
+  together with the server's pool handle. A session on a worker (`on_worker` in `connection.rs`)
+  clones that lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A
+  server never closes a pool.
 - Failure: `supervise_worker_pool` holds only a `Weak<ServerInner>` and the pool's failed token,
-  is not tracked by the server, and calls `shutdown` when a worker dies. The tasks of that worker
-  are dropped, so only the `Cleanup` guard runs for its sessions: they leave the container, but
-  `unregister_session` and the close callbacks do not run.
+  is not tracked by the server, and calls `shutdown` when a worker dies. It runs until
+  `finish_shutdown` (its stop token belongs to `ActiveRuntime`, not to `server.shutdown`), so a
+  worker that fails during a shutdown whose callers gave up still finishes it. The tasks of the
+  dead worker are dropped, so only the `Cleanup` guard runs for its sessions: they leave the
+  container, but `unregister_session` and the close callbacks do not run.
 - Shutdown of a server with a pool spawns finalization on the runtime that started it
-  (`ActiveRuntime`), never on a worker, so `shutdown().await` works from a worker task.
-  `FinalizeGuard` runs `finish_shutdown` even if that task is dropped.
+  (`ActiveRuntime`), never on a worker. `FinalizeGuard` runs `finish_shutdown` even if that task
+  is dropped. Every `shutdown()` call holds a clone of the server's lease until it returns, taken
+  under the lifecycle lock that `finish_shutdown` also holds, so a task on a worker that awaits
+  it is resumed before the workers stop.
+- The runtime that started the server must outlive it. If it is dropped first, the supervisor's
+  `Orphaned` guard cancels the server's shutdown token, so sessions on workers close instead of
+  keeping the server and the pool alive; a later `shutdown()` still reaches `Stopped`.
 
 ### Trait pattern
 

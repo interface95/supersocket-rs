@@ -1747,6 +1747,9 @@ With `worker_pool(pool)`:
   connection taken over with `Session::detach` also keeps the pool alive until it is dropped.
   Shut down every server that uses the pool before calling `pool.shutdown().await` (or
   `pool.close()`).
+- **The starting runtime**: the runtime that calls `Server::start` runs the accept loops and
+  finishes the shutdown, so it must outlive the server. If it is dropped while the server runs,
+  the server closes its sessions, and middleware `shutdown` and `on_shutdown` may not run.
 - **Worker failure**: if a worker thread exits unexpectedly, the pool is marked failed
   (`is_failed()` / `failed().await`) and every server using it shuts down. The sessions that ran
   on that worker leave the container, but their tasks are dropped rather than finished, so
@@ -1756,6 +1759,8 @@ With `worker_pool(pool)`:
     thread takes over; move blocking work away (for example with `tokio::task::spawn_blocking`).
   - `tokio::task::block_in_place` panics on a worker: `current_thread` runtimes do not support
     it.
+  - A task started with `tokio::spawn` inside a handler runs on the same worker and is dropped
+    when the pool's threads stop.
   - Connections never move between workers, so an uneven load stays uneven.
   - Sending to a session on another worker costs a wake-up across threads.
   - The pool's threads run in addition to the threads of the caller's own runtime.

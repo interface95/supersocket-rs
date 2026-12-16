@@ -1240,10 +1240,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **回调在哪里运行**：accept 循环、中间件的 `start` 和 `shutdown`、`on_started` 与 `on_shutdown` 回调以及空闲会话扫描，都在调用方的运行时上；中间件的 `register_session` 和 `unregister_session`、`SessionState` 钩子、`on_connected`、`on_closed` 以及包和命令的处理器，在连接所在的运行时上。
 - **全服共享的状态**：会话容器、`max_connections`、会话 ID 和停机仍然是每个服务端一份，跨所有工作线程生效，所以广播以及按 ID 或业务键查找都能覆盖全部会话。
 - **线程池的存活期与共享**：线程池已经关闭或已经失败时，`Server::start` 返回 `Error::WorkerPool`。已启动的服务端在停机完全结束之前一直保持线程池存活，并且绝不替调用方关闭它；多个服务端可以克隆同一个 `WorkerPool` 共用。通过 `Session::detach` 接管的连接在被丢弃之前同样保持线程池存活。请先关闭所有使用该线程池的服务端，再调用 `pool.shutdown().await`（或 `pool.close()`）。
+- **启动服务端的运行时**：调用 `Server::start` 的运行时负责 accept 循环和停机收尾，所以必须比服务端活得久。服务端还在运行时它就被销毁的话，服务端会关闭自己的会话，中间件的 `shutdown` 和 `on_shutdown` 可能不会执行。
 - **工作线程异常退出**：任何一个工作线程意外退出，线程池就标记为失败（`is_failed()` / `failed().await`），所有使用它的服务端随之关闭。原先跑在该线程上的会话会从容器里移除，但它们的任务是被直接丢弃而不是正常结束的，所以不会为它们调用 `unregister_session`、`SessionState::on_closed` 和 `on_closed`。
 - **对处理器的影响**：
   - 阻塞操作或重 CPU 计算会卡住同一工作线程上的其他所有连接，因为没有别的线程接手；请把阻塞逻辑移出去（例如用 `tokio::task::spawn_blocking`）。
   - 在工作线程上调用 `tokio::task::block_in_place` 会 panic：`current_thread` 运行时不支持它。
+  - 在处理器里用 `tokio::spawn` 启动的任务跑在同一个工作线程上，线程池的线程停止时它会被直接丢弃。
   - 连接不会在工作线程之间迁移，负载不均时会一直不均。
   - 向另一个工作线程上的会话发消息，要付出一次跨线程唤醒。
   - 线程池的线程是在调用方自身运行时的线程之外另开的。
