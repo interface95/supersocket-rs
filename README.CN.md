@@ -1209,7 +1209,7 @@ update "first" name primary
 
 ### 独立工作线程池
 
-服务端满载、活跃连接上千时，如果想避开 Tokio 多线程运行时的全局队列，又不愿按 `reuse_port` 拆成多个互不相通的服务端，可以创建 `WorkerPool` 并通过 `ServerBuilder::worker_pool` 交给服务端。线程池里的每个工作线程独占一个操作系统线程和一个 `current_thread` 运行时（线程名默认为 `supersocket-worker-<index>`，可用 `WorkerPool::builder().thread_name(...)` 修改），整个应用仍只有一个服务端和一个会话容器。不设置 `worker_pool` 时，服务端的行为与原先完全一致。
+服务端满载、活跃连接上千时，如果想避开 Tokio 多线程运行时的全局队列，又不愿按 `reuse_port` 拆成多个互不相通的服务端，可以创建 `WorkerPool` 并通过 `ServerBuilder::worker_pool` 交给服务端。线程池里的每个工作线程独占一个操作系统线程和一个 `current_thread` 运行时（线程名默认为 `supersocket-worker-<index>`，可用 `WorkerPool::builder().thread_name(...)` 修改），整个应用仍只有一个服务端和一个会话容器。不设置 `worker_pool` 时，所有连接都跑在调用 `Server::start` 的运行时上。
 
 ```rust
 use supersocket::{WorkerPool, prelude::*};
@@ -1237,9 +1237,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **连接归属**：由 `ServerOptions` 里的监听器接受的连接（TCP 和 Unix 套接字，包括 TLS、PROXY protocol 头、流包装层和连接工厂）依次轮流分给各个工作线程。连接的任务和套接字 I/O 在整个会话期间都留在那个工作线程上。
 - **其他传输和交入的连接**：来自自定义 `Listener` 和监听器工厂的连接（UDP、KCP、QUIC 以及自定义传输），以及通过 `Server::serve_connection` / `Server::serve_connection_with_handshake` 交入的连接，仍然跑在调用 `Server::start` 的运行时上。
-- **回调在哪里运行**：accept 循环、中间件的 `start` 和 `shutdown`、`on_started` 与 `on_shutdown` 回调以及空闲会话扫描，都在调用方的运行时上；中间件的 `register_session` 和 `unregister_session`、`SessionState` 钩子、`on_connected`、`on_closed` 以及包和命令的处理器，在连接所在的运行时上。
+- **回调在哪里运行**：accept 循环、中间件的 `start` 和 `shutdown`、`on_started` 与 `on_shutdown` 回调以及空闲会话扫描，都在调用 `Server::start` 的运行时上；中间件的 `register_session` 和 `unregister_session`、`SessionState` 钩子、`on_connected`、`on_closed` 以及包和命令的处理器，在连接所在的运行时上。
 - **全服共享的状态**：会话容器、`max_connections`、会话 ID 和停机仍然是每个服务端一份，跨所有工作线程生效，所以广播以及按 ID 或业务键查找都能覆盖全部会话。
-- **线程池的存活期与共享**：线程池已经关闭或已经失败时，`Server::start` 返回 `Error::WorkerPool`。已启动的服务端在停机完全结束之前一直保持线程池存活，并且绝不替调用方关闭它；多个服务端可以克隆同一个 `WorkerPool` 共用。通过 `Session::detach` 接管的连接在被丢弃之前同样保持线程池存活。请先关闭所有使用该线程池的服务端，再调用 `pool.shutdown().await`（或 `pool.close()`）。
+- **线程池的存活期与共享**：线程池已经关闭或已经失败时，`Server::start` 返回 `Error::WorkerPool`。已启动的服务端在停机完全结束之前一直保持线程池存活，并且绝不替调用方关闭它；多个服务端可以克隆同一个 `WorkerPool` 共用。工作线程上的连接通过 `Session::detach` 被接管后，在被丢弃之前同样保持线程池存活。请先关闭所有使用该线程池的服务端，再调用 `pool.shutdown().await`（或 `pool.close()`）。
 - **启动服务端的运行时**：调用 `Server::start` 的运行时负责 accept 循环和停机收尾，所以必须比服务端活得久。服务端还在运行时它就被销毁的话，服务端会关闭自己的会话，中间件的 `shutdown` 和 `on_shutdown` 可能不会执行。
 - **工作线程异常退出**：任何一个工作线程意外退出，线程池就标记为失败（`is_failed()` / `failed().await`），所有使用它的服务端随之关闭。原先跑在该线程上的会话会从容器里移除，但它们的任务是被直接丢弃而不是正常结束的，所以不会为它们调用 `unregister_session`、`SessionState::on_closed` 和 `on_closed`。
 - **对处理器的影响**：

@@ -1699,8 +1699,8 @@ queue of Tokio's multi-thread runtime without splitting the application into sep
 `reuse_port` servers, pass a `WorkerPool` to `ServerBuilder::worker_pool`. Each worker runs a
 `current_thread` Tokio runtime of its own on a dedicated OS thread (named
 `supersocket-worker-<index>` by default; change it with `WorkerPool::builder().thread_name(...)`),
-while the application keeps one server and one session container. Without `worker_pool`, a server
-behaves exactly as before.
+while the application keeps one server and one session container. Without `worker_pool`, every
+connection runs on the runtime that called `Server::start`.
 
 ```rust
 use supersocket::{WorkerPool, prelude::*};
@@ -1735,7 +1735,8 @@ With `worker_pool(pool)`:
   `Server::serve_connection_with_handshake` keep running on the runtime that called
   `Server::start`.
 - **Where callbacks run**: accept loops, middleware `start` and `shutdown`, `on_started` and
-  `on_shutdown` callbacks, and the idle session scan run on the caller's runtime. Middleware
+  `on_shutdown` callbacks, and the idle session scan run on the runtime that called
+  `Server::start`. Middleware
   `register_session` and `unregister_session`, `SessionState` hooks, `on_connected`, `on_closed`
   and package or command handlers run where the connection runs.
 - **Shared server state**: the session container, `max_connections`, session ids and shutdown
@@ -1744,7 +1745,8 @@ With `worker_pool(pool)`:
 - **Pool lifetime and sharing**: `Server::start` fails with `Error::WorkerPool` if the pool is
   already closed or has failed. A started server keeps the pool alive until its shutdown has
   finished and never closes it; several servers may share one pool by cloning `WorkerPool`. A
-  connection taken over with `Session::detach` also keeps the pool alive until it is dropped.
+  connection on a worker that is taken over with `Session::detach` also keeps the pool alive
+  until it is dropped.
   Shut down every server that uses the pool before calling `pool.shutdown().await` (or
   `pool.close()`).
 - **The starting runtime**: the runtime that calls `Server::start` runs the accept loops and

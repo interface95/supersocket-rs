@@ -158,8 +158,8 @@ of a `WorkerPool`, one worker per connection for its whole life. Everything else
 runtime that called `Server::start`: accept loops, custom `Listener`s and `serve_connection*`,
 middleware `start`/`shutdown`, `on_started`/`on_shutdown`, the idle scan, the pool supervisor and
 shutdown finalization. The container, `max_connections`, session ids and shutdown stay one per
-server. Without a pool nothing changes: `ServerInner::spawn_connection` is the one place that
-starts a connection task, and its `ConnectionTarget::Caller` is then a plain `tokio::spawn`.
+server. `ServerInner::spawn_connection` is the one place that starts a connection task; without
+a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
 
 - Hand-off (`handoff.rs`, selected by the hidden `WorkerHandoff`): `Enter` accepts through
   `accept_tcp_on_pool` / `accept_unix_on_pool`, which enter the next worker's `Handle` only inside
@@ -186,12 +186,16 @@ starts a connection task, and its `ConnectionTarget::Caller` is then a plain `to
   container, but `unregister_session` and the close callbacks do not run.
 - Shutdown of a server with a pool spawns finalization on the runtime that started it
   (`ActiveRuntime`), never on a worker. `FinalizeGuard` runs `finish_shutdown` even if that task
-  is dropped. Every `shutdown()` call holds a clone of the server's lease until it returns, taken
-  under the lifecycle lock that `finish_shutdown` also holds, so a task on a worker that awaits
-  it is resumed before the workers stop.
+  is dropped. A `shutdown()` call made on a worker of the server's pool holds a clone of the
+  server's lease until its future completes or is dropped (`worker_caller_lease`), taken under
+  the lifecycle lock that `finish_shutdown` also holds, so the task is resumed before the workers
+  stop. A caller anywhere else holds none: a future that is kept but no longer polled must not
+  keep the pool alive.
 - The runtime that started the server must outlive it. If it is dropped first, the supervisor's
   `Orphaned` guard cancels the server's shutdown token, so sessions on workers close instead of
-  keeping the server and the pool alive; a later `shutdown()` still reaches `Stopped`.
+  keeping the server and the pool alive; a later `shutdown()` still reaches `Stopped`. The guard
+  is built before the supervisor is spawned and moved into it, so it also fires for a supervisor
+  that is dropped before its first poll.
 
 ### Trait pattern
 
