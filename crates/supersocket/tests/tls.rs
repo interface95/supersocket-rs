@@ -316,6 +316,33 @@ async fn stream_layers_run_inside_tls() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn shutdown_cancels_pending_tls_handshakes() {
+    let certificate = TestCertificate::new("shutdown");
+    for layered in [false, true] {
+        let listener = certificate.listener();
+        let (accepted, mut ready) = mpsc::unbounded_channel();
+        let mut builder = Server::builder(LineFilter::default)
+            .configure(move |options| {
+                options.listeners.push(listener);
+                options.handshake_timeout = WAIT * 2;
+            })
+            .configure_socket(move |_| accepted.send(()).unwrap());
+        if layered {
+            builder = builder.stream_layer(Greeting);
+        }
+
+        let server = builder.build().unwrap();
+        let address = server.start().unwrap()[0].tcp().unwrap();
+        let _silent = TcpStream::connect(address).await.unwrap();
+        timeout(WAIT, ready.recv()).await.unwrap().unwrap();
+
+        timeout(WAIT, server.shutdown())
+            .await
+            .expect("shutdown waited for a TLS handshake");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tls_handshakes_must_finish_within_the_handshake_timeout() {
     let certificate = TestCertificate::new("slow-handshake");

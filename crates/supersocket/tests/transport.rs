@@ -200,6 +200,32 @@ async fn a_failing_layer_drops_the_connection() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn shutdown_cancels_pending_proxy_headers() {
+    for layered in [false, true] {
+        let (accepted, mut ready) = mpsc::unbounded_channel();
+        let mut builder = echo_with_address()
+            .listen("127.0.0.1:0")
+            .configure(|options| {
+                options.listeners[0].proxy_protocol = true;
+                options.handshake_timeout = WAIT * 2;
+            })
+            .configure_socket(move |_| accepted.send(()).unwrap());
+        if layered {
+            builder = builder.stream_layer(Banner("welcome"));
+        }
+
+        let server = builder.build().unwrap();
+        let address = server.start().unwrap()[0].tcp().unwrap();
+        let _silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        timeout(WAIT, ready.recv()).await.unwrap().unwrap();
+
+        timeout(WAIT, server.shutdown())
+            .await
+            .expect("shutdown waited for a PROXY header");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn layers_see_the_data_that_arrived_with_a_proxy_header() {
     let listener = ListenOptions {
@@ -419,6 +445,50 @@ async fn pending_registration_obeys_handshake_timeout_and_rolls_back() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_registration_is_cancelled_on_shutdown_and_rolls_back() {
     check_cancelled_registration(true).await;
+}
+
+#[tokio::test]
+async fn rollback_cannot_block_sending_to_a_rejected_connection() {
+    struct ReplyOnRollback(mpsc::UnboundedSender<io::Result<()>>);
+
+    impl Middleware for ReplyOnRollback {
+        async fn unregister_session(&self, session: &Session) {
+            self.0.send(session.send(b"late").await).unwrap();
+        }
+    }
+
+    let (refused, mut refusals) = mpsc::unbounded_channel();
+    let (reply, mut replies) = mpsc::unbounded_channel();
+    let server = echo_with_address()
+        .middleware(ReplyOnRollback(reply))
+        .middleware(RefuseWithReply(refused))
+        .configure(|options| {
+            options.send_buffer_limit = 1;
+            options.close_timeout = WAIT * 2;
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (mut peer, stream) = tokio::io::duplex(1);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    timeout(WAIT, refusals.recv()).await.unwrap().unwrap();
+
+    // Keep the peer stalled until rollback has finished. The rejection is still queued.
+    let result = timeout(WAIT, replies.recv())
+        .await
+        .expect("rollback blocked on a full send queue")
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+
+    let mut bytes = Vec::new();
+    timeout(WAIT, peer.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, b"access denied\r\n");
+    timeout(WAIT, server.shutdown()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -977,6 +1047,51 @@ async fn custom_listeners_serve_connections_until_they_end() {
 
     server.shutdown().await;
     client.expect_closed().await;
+}
+
+#[tokio::test]
+async fn stop_accepting_discards_a_connection_returned_during_cancellation() {
+    struct LastAccept(mpsc::Receiver<(Server<TextPackage>, BoxStream)>);
+
+    impl Listener for LastAccept {
+        fn local_addr(&self) -> ListenAddr {
+            ListenAddr::Other("last".into())
+        }
+
+        async fn accept(&mut self) -> io::Result<Option<(BoxStream, ConnectionInfo)>> {
+            let Some((server, stream)) = self.0.recv().await else {
+                return Ok(None);
+            };
+
+            // Stop inside the winning accept poll, before it returns the new stream.
+            server.stop_accepting();
+            Ok(Some((stream, ConnectionInfo::default())))
+        }
+    }
+
+    let (sender, receiver) = mpsc::channel(1);
+    let server = Server::builder(LineFilter::default)
+        .listener(LastAccept(receiver))
+        .on_connected(async |session| session.send(b"x").await.unwrap())
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (mut peer, stream) = tokio::io::duplex(32);
+    sender
+        .send((server.clone(), Box::new(stream)))
+        .await
+        .unwrap();
+
+    let received = timeout(WAIT, peer.read(&mut [0])).await.unwrap().unwrap();
+    assert_eq!(received, 0);
+
+    // Explicit handovers remain usable after the listeners stop.
+    let (mut peer, stream) = tokio::io::duplex(32);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    assert_eq!(timeout(WAIT, peer.read_u8()).await.unwrap().unwrap(), b'x');
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

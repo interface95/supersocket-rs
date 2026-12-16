@@ -17,7 +17,7 @@ pub struct ReadOptions {
     /// count towards this limit too. A longer package is an error once this much arrives without
     /// completing it. Default: 1 MiB.
     pub max_package_length: usize,
-    /// How much to read at a time while a package is incomplete. Default: 4 KiB.
+    /// How much to read at a time while a package is incomplete. Zero selects the default of 4 KiB.
     pub receive_buffer_size: usize,
 }
 
@@ -100,9 +100,14 @@ where
     pub fn with_buffered(
         reader: R,
         filter: BoxFilter<P>,
-        options: ReadOptions,
+        mut options: ReadOptions,
         buffered: BytesMut,
     ) -> Self {
+        // A zero-length read of a partial package would look like EOF.
+        if options.receive_buffer_size == 0 {
+            options.receive_buffer_size = ReadOptions::default().receive_buffer_size;
+        }
+
         Self {
             reader,
             filter,
@@ -342,6 +347,25 @@ mod tests {
         assert_eq!(reader.next().await.unwrap().unwrap().text, "hello");
         assert_eq!(reader.next().await.unwrap().unwrap().text, "world");
         writer.await.unwrap();
+        assert!(reader.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn zero_receive_buffer_size_uses_the_default_for_partial_packages() {
+        let options = ReadOptions {
+            receive_buffer_size: 0,
+            ..ReadOptions::default()
+        };
+        let mut reader = PackageReader::with_buffered(
+            &b"lo\r\n"[..],
+            Box::new(LineFilter::default()),
+            options,
+            BytesMut::from(&b"hel"[..]),
+        );
+
+        let package = reader.next().await.unwrap();
+
+        assert_eq!(package.unwrap().text, "hello");
         assert!(reader.next().await.unwrap().is_none());
     }
 

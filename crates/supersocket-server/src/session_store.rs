@@ -187,8 +187,16 @@ impl<S> SessionContainer<S> {
         }
     }
 
-    /// A snapshot of the sessions matching `criteria`; no lock is held while you use them.
+    /// A snapshot of the sessions matching `criteria`. The predicate runs after releasing the
+    /// store's locks and can look up other sessions in this container.
     pub fn find(&self, criteria: impl Fn(&Session<S>) -> bool) -> Vec<Session<S>> {
+        let mut sessions = self.all();
+        sessions.retain(criteria);
+        sessions
+    }
+
+    /// For internal scans such as idle cleanup. Never call user code in the predicate.
+    pub(crate) fn find_locked(&self, criteria: impl Fn(&Session<S>) -> bool) -> Vec<Session<S>> {
         let mut matches = Vec::new();
         let complete = self.visit(|session| {
             if criteria(session) {
@@ -206,7 +214,7 @@ impl<S> SessionContainer<S> {
     pub fn all(&self) -> Vec<Session<S>> {
         match &self.store {
             Store::Local(sessions) => sessions.read().unwrap().values().cloned().collect(),
-            Store::Custom { .. } => self.find(|_| true),
+            Store::Custom { .. } => self.find_locked(|_| true),
         }
     }
 
