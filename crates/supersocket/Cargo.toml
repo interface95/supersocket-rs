@@ -16,7 +16,7 @@ all-features = true
 [features]
 ## TLS through rustls, for listeners and, with `client`, for the clients.
 tls = ["supersocket-server/tls", "supersocket-client?/tls", "supersocket-websocket?/tls"]
-## Loading server options or starting named servers from TOML or JSON with environment overrides.
+## Loading server options, hot reload and persistent runtime changes for JSON or TOML files.
 config = ["supersocket-server/config"]
 ## TCP and UDP clients, plus the WebSocket client with `websocket`.
 client = ["dep:supersocket-client", "supersocket-websocket?/client", "supersocket-kcp?/client"]

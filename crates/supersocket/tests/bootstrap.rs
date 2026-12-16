@@ -6,8 +6,8 @@ use std::{fs, net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
 use common::{Client, WAIT};
 use supersocket::{
-    Bootstrap, BootstrapError, CommandLineFilter, CommandPackage, Error, LineFilter, ListenOptions,
-    Server, ServerBuilder, ServerOptions, ServerStatus, TextPackage,
+    Bootstrap, BootstrapError, CommandLineFilter, CommandPackage, ConfigError, Error, LineFilter,
+    ListenOptions, Server, ServerBuilder, ServerOptions, ServerStatus, TextPackage,
 };
 use tokio::{
     sync::{Barrier, mpsc},
@@ -51,6 +51,14 @@ fn echo() -> ServerBuilder<TextPackage> {
         session.send(format!("{}\r\n", package.text)).await?;
         Ok(())
     })
+}
+
+fn line_options(name: &str) -> ServerOptions {
+    ServerOptions {
+        name: name.into(),
+        listeners: vec![ListenOptions::new("127.0.0.1:0")],
+        ..ServerOptions::default()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -270,14 +278,10 @@ async fn dropping_the_host_releases_its_port() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn runtime_changes_are_isolated_and_shutdown_is_terminal() {
+async fn runtime_changes_persist_to_toml_and_shutdown_is_terminal() {
     let file = ConfigFile::new("runtime.toml", "servers = []");
     let host = file.load().register("line", echo).start().await.unwrap();
-    let options = ServerOptions {
-        name: "added".into(),
-        listeners: vec![ListenOptions::new("127.0.0.1:0")],
-        ..ServerOptions::default()
-    };
+    let options = line_options("added");
 
     assert!(matches!(
         host.add("unknown", options.clone()).await,
@@ -293,6 +297,12 @@ async fn runtime_changes_are_isolated_and_shutdown_is_terminal() {
     ));
 
     let added = host.add("line", options.clone()).await.unwrap();
+    let saved = fs::read_to_string(&file.0).unwrap();
+
+    assert!(saved.contains("added"), "{saved}");
+    host.reload().await.unwrap();
+    assert!(Arc::ptr_eq(&added, &host.get("added").unwrap()));
+
     let mut client = Client::connect(added.addresses()[0].tcp().unwrap()).await;
     client.send("added\r\n").await;
 
@@ -301,7 +311,7 @@ async fn runtime_changes_are_isolated_and_shutdown_is_terminal() {
         host.add("line", options.clone()).await,
         Err(BootstrapError::DuplicateName(name)) if name == "added"
     ));
-    assert!(Arc::ptr_eq(&added, &host.get("added").unwrap()));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), saved);
     assert!(host.remove("added").await.unwrap());
 
     client.expect_closed().await;
@@ -309,11 +319,9 @@ async fn runtime_changes_are_isolated_and_shutdown_is_terminal() {
     assert_eq!(added.status(), ServerStatus::Stopped);
     assert!(!host.remove("added").await.unwrap());
 
-    let temporary = host.add("line", options.clone()).await.unwrap();
+    assert!(!fs::read_to_string(&file.0).unwrap().contains("added"));
     host.reload().await.unwrap();
-    assert_eq!(temporary.status(), ServerStatus::Stopped);
     assert!(host.servers().is_empty());
-    assert_eq!(fs::read_to_string(&file.0).unwrap(), "servers = []");
 
     host.shutdown().await;
     host.shutdown().await;
@@ -327,10 +335,161 @@ async fn runtime_changes_are_isolated_and_shutdown_is_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_changes_survive_restart_without_saving_environment_values() {
+    let file = ConfigFile::new(
+        "persist.json",
+        r#"{"servers":[{"name":"first","server_type":"line","max_connections":4}]}"#,
+    );
+    let vars = [("APP__SERVERS__0__MAX_CONNECTIONS".into(), "7".into())];
+    let host = Bootstrap::load_with_env(&file.0, "APP", vars)
+        .unwrap()
+        .reload_interval(Duration::ZERO)
+        .register("line", echo)
+        .start()
+        .await
+        .unwrap();
+    let options = ServerOptions {
+        idle_session_timeout: Some(Duration::from_millis(12_345)),
+        ..line_options("second")
+    };
+    let original = host.get("first").unwrap();
+    let first = original.as_server::<TextPackage, ()>().unwrap();
+    assert_eq!(first.info().options().max_connections, Some(7));
+
+    host.add("line", options.clone()).await.unwrap();
+
+    // Removing the first entry would apply its positional override to the second.
+    let before = fs::read_to_string(&file.0).unwrap();
+    assert!(matches!(
+        host.remove("first").await,
+        Err(BootstrapError::Config(ConfigError::Invalid(_)))
+    ));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), before);
+    assert!(Arc::ptr_eq(&original, &host.get("first").unwrap()));
+
+    let saved = file.load();
+    host.shutdown().await;
+    let restarted = saved.register("line", echo).start().await.unwrap();
+
+    let servers = restarted.servers();
+    assert_eq!(servers.len(), 2);
+    let first = servers[0].as_server::<TextPackage, ()>().unwrap();
+    let second = servers[1].as_server::<TextPackage, ()>().unwrap();
+    assert_eq!(first.info().options().max_connections, Some(4));
+    assert_eq!(second.info().options(), &options);
+
+    assert!(restarted.remove("first").await.unwrap());
+    let saved = file.load();
+    restarted.shutdown().await;
+    let remaining = saved.register("line", echo).start().await.unwrap();
+
+    assert_eq!(remaining.servers().len(), 1);
+    assert!(remaining.get("second").is_some());
+    remaining.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bind_and_write_failures_preserve_the_file_and_running_sessions() {
+    let file = ConfigFile::new("failure.toml", SINGLE);
+    let host = file.load().register("line", echo).start().await.unwrap();
+    let first = host.get("first").unwrap();
+    let mut client = Client::connect(first.addresses()[0].tcp().unwrap()).await;
+    client.send("before\r\n").await;
+    assert_eq!(client.line().await, "before");
+
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = ServerOptions {
+        name: "busy".into(),
+        listeners: vec![ListenOptions::new(
+            occupied.local_addr().unwrap().to_string(),
+        )],
+        ..ServerOptions::default()
+    };
+
+    assert!(matches!(
+        host.add("line", busy).await,
+        Err(BootstrapError::Start {
+            source: Error::Bind { .. },
+            ..
+        })
+    ));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), SINGLE);
+
+    let permissions = fs::metadata(&file.0).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&file.0, readonly).unwrap();
+    let add = host.add("line", line_options("new")).await;
+    let remove = host.remove("first").await;
+    fs::set_permissions(&file.0, permissions).unwrap();
+
+    assert!(matches!(
+        add,
+        Err(BootstrapError::Config(ConfigError::Write { .. }))
+    ));
+    assert!(matches!(
+        remove,
+        Err(BootstrapError::Config(ConfigError::Write { .. }))
+    ));
+    assert_eq!(fs::read_to_string(&file.0).unwrap(), SINGLE);
+    assert_eq!(host.servers().len(), 1);
+    assert!(Arc::ptr_eq(&first, &host.get("first").unwrap()));
+    client.send("still connected\r\n").await;
+    assert_eq!(client.line().await, "still connected");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_during_startup_and_rejected_reloads_are_not_overwritten() {
+    let file = ConfigFile::new("conflict.toml", SINGLE);
+    let path = file.0.clone();
+    let (entered, mut staged) = mpsc::unbounded_channel();
+    let host = file
+        .load()
+        .register("line", echo)
+        .register("editing", move || {
+            let path = path.clone();
+            let entered = entered.clone();
+            echo().on_started(move |info| {
+                entered.send(info).unwrap();
+                fs::write(&path, SINGLE.replace("line", "unknown")).unwrap();
+                std::future::ready(())
+            })
+        })
+        .start()
+        .await
+        .unwrap();
+    let first = host.get("first").unwrap();
+
+    let result = host.add("editing", line_options("new")).await;
+
+    assert!(matches!(
+        result,
+        Err(BootstrapError::Config(ConfigError::Changed(_)))
+    ));
+    assert_eq!(staged.try_recv().unwrap().status(), ServerStatus::Stopped);
+    assert!(host.get("new").is_none());
+    assert!(matches!(
+        host.reload().await,
+        Err(BootstrapError::UnknownType { .. })
+    ));
+    assert!(matches!(
+        host.remove("first").await,
+        Err(BootstrapError::Config(ConfigError::Invalid(_)))
+    ));
+    assert_eq!(
+        fs::read_to_string(&file.0).unwrap(),
+        SINGLE.replace("line", "unknown")
+    );
+    assert!(Arc::ptr_eq(&first, &host.get("first").unwrap()));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_sessions() {
     let first = r#"{"name":"first","server_type":"line","listeners":[{"address":"127.0.0.1:0"}]}"#;
     let second = first.replace("first", "second");
-    let file = ConfigFile::new("watch.json", &format!(r#"{{"servers":[{first}]}}"#));
+    let file = ConfigFile::new("watch.json", r#"{"servers":[]}"#);
     let host = file
         .load()
         .reload_interval(Duration::from_millis(10))
@@ -338,16 +497,17 @@ async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_ses
         .start()
         .await
         .unwrap();
-    let original = host.get("first").unwrap();
+    let original = host.add("line", line_options("first")).await.unwrap();
     let mut client = Client::connect(original.addresses()[0].tcp().unwrap()).await;
     client.send("before\r\n").await;
     assert_eq!(client.line().await, "before");
 
     fs::write(&file.0, r#"{"servers":["#).unwrap();
-    assert!(matches!(
-        host.reload().await,
-        Err(BootstrapError::Config(_))
-    ));
+    let invalid = host.reload().await;
+    assert!(
+        matches!(invalid, Err(BootstrapError::Config(_))),
+        "{invalid:?}"
+    );
     assert!(Arc::ptr_eq(&original, &host.get("first").unwrap()));
 
     fs::write(&file.0, format!(r#"{{"servers":[{second},{first}]}}"#)).unwrap();

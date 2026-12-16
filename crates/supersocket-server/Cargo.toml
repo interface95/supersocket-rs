@@ -15,8 +15,8 @@ all-features = true
 [features]
 ## TLS listeners through rustls.
 tls = ["dep:tokio-rustls"]
-## Loading server options or starting named servers from TOML or JSON with environment overrides.
-config = ["dep:serde_json", "dep:toml"]
+## Loading server options, hot reload and persistent runtime changes for JSON or TOML files.
+config = ["dep:serde_json", "dep:tempfile", "dep:toml", "dep:toml_edit"]
 ## `GzipLayer`, which compresses connections with gzip.
 gzip = ["supersocket-connection/gzip"]
 ## `JsonCommand`, commands whose package body is JSON.
@@ -35,8 +35,10 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 serde_json = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
+toml_edit = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }

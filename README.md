@@ -930,21 +930,26 @@ Server::builder(LineFilter::default).options(options)
 
 #### Start and manage servers from a file
 
-With the `config` feature, `Bootstrap::load_default()?` reads [servers.toml](servers.toml)
-from the working directory. Pass a path with `Bootstrap::load("servers.json")?` or
-`Bootstrap::load("conf/servers.toml")?`. The [JSON example](crates/supersocket/examples/servers.json)
-and this TOML use the same registered `echo` factory twice. Each instance has its own port and sessions.
+With the `config` feature, `Bootstrap::load_default()?` reads [servers.json](servers.json)
+from the working directory. Pass a path with `Bootstrap::load("conf/servers.json")?` or
+`Bootstrap::load("servers.toml")?`. The [TOML example](servers.toml) and this JSON use the
+same registered `echo` factory twice. Each instance has its own port and sessions.
 
-```toml
-[[servers]]
-name = "first"
-server_type = "echo"
-listeners = [{ address = "127.0.0.1:4040" }]
-
-[[servers]]
-name = "second"
-server_type = "echo"
-listeners = [{ address = "127.0.0.1:4041" }]
+```json
+{
+  "servers": [
+    {
+      "name": "first",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4040" }]
+    },
+    {
+      "name": "second",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4041" }]
+    }
+  ]
+}
 ```
 
 ```rust
@@ -972,7 +977,7 @@ signal?;
 
 Each entry needs a unique `name` and a registered `server_type`. The other fields are
 `ServerOptions`. File options replace the builder's options, including TCP and Unix listeners.
-JSON uses the same `servers` array. Set `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050`
+TOML uses the same `servers` array. Set `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050`
 to override the first address. All instances are built before any start, then started in file
 order. If startup fails, previously started instances shut down before the error returns.
 
@@ -1000,10 +1005,16 @@ to stop all instances while continuing to watch the file.
   or TCP socket buffer sizes on that address requires releasing and rebinding it first.
   Replacements using port zero receive a fresh port.
 
-You can also change instances on the original Tokio runtime. Changes are in memory until the next
-file edit or manual reload. Overlapping updates may return `BootstrapError::Busy`. Retry after
-the current update finishes. Both `host.stop_accepting()` and `host.shutdown().await` stop file
-watching and prevent further updates.
+Successful `host.add` and `host.remove` calls save the change to the original JSON or TOML file
+before returning, so it survives a restart. Atomic replacement uses a temporary file in the same
+directory and requires write access to both. Startup or save failures leave existing servers in
+place. Environment overrides stay out of the file. Saving JSON reformats the document.
+
+Run updates on the original Tokio runtime and use one writer per file. If an external edit is detected, load the valid file
+with `host.reload().await?` before retrying. Removal is rejected if shifting an indexed environment
+override would change another server. On `BootstrapError::Busy`, retry when the current update
+finishes. Both `host.stop_accepting()` and `host.shutdown().await` stop file watching and prevent
+further updates.
 
 ```rust
 let options = ServerOptions {
@@ -1020,11 +1031,12 @@ host.reload().await?;
 Run the [console example](crates/supersocket/examples/bootstrap.rs) from the repository root, connect a client to port 4040,
 then type `status`, `send "first" hello`, `drain first` and `stop first` in the server console.
 Port 4041 still accepts connections. Type `quit` to shut down all instances.
-Try `add "third" 127.0.0.1:4042` and `remove third` for temporary changes, or `reload` to reload immediately.
+Try `add "third" 127.0.0.1:4042` and `remove third` to save changes, or `reload` to reload immediately.
+`drain`, `stop` and `quit` affect running instances only and leave their file entries intact.
 
 ```sh
 cargo run --example bootstrap --features config
-cargo run --example bootstrap --features config -- crates/supersocket/examples/servers.json
+cargo run --example bootstrap --features config -- servers.toml
 ```
 
 ## Performance

@@ -828,21 +828,25 @@ Server::builder(LineFilter::default).options(options)
 
 #### 从配置启动并管理服务
 
-启用 `config` 后，用 `Bootstrap::load_default()?` 读取当前工作目录的 [servers.toml](servers.toml)。
-也可以用 `Bootstrap::load("servers.json")?` 或 `Bootstrap::load("conf/servers.toml")?` 指定路径。
-[JSON 示例](crates/supersocket/examples/servers.json) 和下面的 TOML 都让两个实例复用程序注册的
-`echo` 工厂，各自有独立的端口和会话。
+启用 `config` 后，用 `Bootstrap::load_default()?` 读取当前工作目录的 [servers.json](servers.json)。
+也可以用 `Bootstrap::load("conf/servers.json")?` 或 `Bootstrap::load("servers.toml")?` 指定路径。
+下面的 JSON 和 [TOML 示例](servers.toml) 都让两个实例复用程序注册的 `echo` 工厂，各自有独立的端口和会话。
 
-```toml
-[[servers]]
-name = "first"
-server_type = "echo"
-listeners = [{ address = "127.0.0.1:4040" }]
-
-[[servers]]
-name = "second"
-server_type = "echo"
-listeners = [{ address = "127.0.0.1:4041" }]
+```json
+{
+  "servers": [
+    {
+      "name": "first",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4040" }]
+    },
+    {
+      "name": "second",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4041" }]
+    }
+  ]
+}
 ```
 
 ```rust
@@ -869,7 +873,7 @@ signal?;
 ```
 
 每项都要有唯一的 `name` 和已注册的 `server_type`，其余字段沿用 `ServerOptions`。
-文件中的选项会替换构建器上的选项，包括 TCP 和 Unix 监听地址。JSON 使用同样的 `servers` 数组。
+文件中的选项会替换构建器上的选项，包括 TCP 和 Unix 监听地址。TOML 使用同样的 `servers` 数组。
 可以用 `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050` 覆盖第一个地址。
 所有实例先构建，再按配置顺序启动。如果启动失败，已启动的实例会在返回错误前关闭。
 
@@ -891,9 +895,13 @@ signal?;
 - 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog` 或 TCP 套接字缓冲区大小需要先释放再绑定。
   端口写为 `0` 时，替换实例会重新分配端口。
 
-也可以在原 Tokio 运行时直接增删服务。操作只在当前进程生效，文件内容改变或手动重载时重新以文件为准。
-并发修改可能返回 `BootstrapError::Busy`，请在本次更新完成后重试。`host.stop_accepting()` 和 `host.shutdown().await`
-都会停止监听文件并禁止后续更新。
+`host.add` 和 `host.remove` 成功返回时，已按原格式将变更保存到启动时读取的文件，重启后仍然生效。
+写入时在同目录准备临时文件并原子替换，需有文件和目录写权限。启动或保存失败时，保留原有服务。
+运行时的环境变量覆盖值不会写回。JSON 保存时会重新排版。
+
+请在原 Tokio 运行时操作。同一份文件应由一个进程写入。若检测到外部修改，先用 `host.reload().await?` 加载有效配置再试。
+若删除导致按索引设置的环境变量改变其他服务，操作会被拒绝。并发修改返回 `BootstrapError::Busy` 时，
+请在本次更新完成后重试。`host.stop_accepting()` 和 `host.shutdown().await` 都会停止监听文件并禁止后续更新。
 
 ```rust
 let options = ServerOptions {
@@ -909,11 +917,12 @@ host.reload().await?;
 
 在仓库根目录运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
 `status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
-用 `add "third" 127.0.0.1:4042` 和 `remove third` 临时增删服务，用 `reload` 立即重载。
+用 `add "third" 127.0.0.1:4042` 和 `remove third` 增删并保存服务，用 `reload` 立即重载。
+`drain`、`stop` 和 `quit` 只影响运行状态，不会删除文件中的配置。
 
 ```sh
 cargo run --example bootstrap --features config
-cargo run --example bootstrap --features config -- crates/supersocket/examples/servers.json
+cargo run --example bootstrap --features config -- servers.toml
 ```
 
 ## 性能

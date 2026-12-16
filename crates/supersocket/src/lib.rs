@@ -23,8 +23,8 @@
 //! # Features
 //!
 //! - `tls`: TLS through rustls, for listeners and, with `client`, for the client.
-//! - `config`: load [`ServerOptions`] or start and hot-reload named servers with `Bootstrap`
-//!   from TOML or JSON files with environment overrides.
+//! - `config`: load [`ServerOptions`] or manage named servers with `Bootstrap`, hot reload
+//!   and persistent runtime changes. The default file is `servers.json`. TOML is also supported.
 //! - `client`: the TCP and UDP clients, `EasyClient` and `UdpClient`, in the `client` module.
 //! - `proxy`: HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 //! - `websocket`: the WebSocket server in the `websocket` module, and with `client` the WebSocket

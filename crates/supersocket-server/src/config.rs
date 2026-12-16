@@ -1,3 +1,6 @@
+mod edit;
+mod write;
+
 use std::{
     cmp::Ordering,
     collections::HashSet,
@@ -10,10 +13,26 @@ use serde_json::Value;
 
 use crate::ServerOptions;
 
+pub(crate) use edit::ConfigChange;
+pub(crate) use write::PreparedWrite;
+
 /// Why server options could not be loaded.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// Saving a runtime change failed. The previous file is still in use.
+    #[error("cannot save {path}: {source}")]
+    Write {
+        /// The configuration file.
+        path: PathBuf,
+        /// The underlying I/O error.
+        source: io::Error,
+    },
+
+    /// An external edit needs to be reloaded before the next runtime change.
+    #[error("configuration {0} has changed, reload it before saving")]
+    Changed(PathBuf),
+
     /// The config file could not be read.
     #[error("cannot read {path}: {source}")]
     Read {

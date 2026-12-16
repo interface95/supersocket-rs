@@ -17,7 +17,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use super::{Bootstrap, BootstrapError, Factory, HostedServer, SharedListeners};
 use crate::{
     ConfigError, ServerOptions, ServerStatus,
-    config::{ConfigSource, ServerConfig},
+    config::{ConfigChange, ConfigSource, PreparedWrite, ServerConfig},
 };
 
 /// Owns the servers started by [`Bootstrap::start`]. Keep the host alive while serving.
@@ -41,6 +41,15 @@ struct State {
     closed: CancellationToken,
     tasks: TaskTracker,
     runtime: Handle,
+}
+
+enum Update<'a> {
+    Initial,
+    Reload,
+    Save {
+        contents: &'a mut Arc<String>,
+        write: PreparedWrite,
+    },
 }
 
 impl fmt::Debug for ServerHost {
@@ -73,7 +82,7 @@ impl ServerHost {
             tasks: TaskTracker::new(),
             runtime: Handle::current(),
         });
-        state.publish(bootstrap.servers, true).await?;
+        state.publish(bootstrap.servers, Update::Initial).await?;
         if !bootstrap.interval.is_zero() {
             state.tasks.spawn(state.clone().watch(bootstrap.interval));
         }
@@ -81,7 +90,7 @@ impl ServerHost {
         Ok(Self { state })
     }
 
-    /// A snapshot in configuration order, followed by any servers added at runtime.
+    /// A snapshot in configuration order. New instances are appended to the file.
     /// Retained handles still refer to the original instance after replacement or removal.
     pub fn servers(&self) -> Vec<Arc<HostedServer>> {
         self.state.servers.read().unwrap().clone()
@@ -98,21 +107,21 @@ impl ServerHost {
             .cloned()
     }
 
-    /// Reads the original file again, even if its contents have not changed. The file replaces
-    /// any runtime-only additions or removals. Unchanged instances keep their connections.
+    /// Reads the original file again, even if its contents have not changed.
+    /// Unchanged instances keep their connections.
     /// Changed and removed instances shut down after all replacements have started successfully.
     pub async fn reload(&self) -> Result<(), BootstrapError> {
         self.state.reload(true).await
     }
 
-    /// Starts one instance of a registered type. Its name must be new.
-    /// This does not write the file. The next file change or manual reload supersedes it.
+    /// Starts one instance of a registered type and appends it to the original configuration.
+    /// Its name must be new. If startup or saving fails the instance is rolled back.
     pub async fn add(
         &self,
         server_type: impl Into<String>,
         options: ServerOptions,
     ) -> Result<Arc<HostedServer>, BootstrapError> {
-        let _update = self.state.begin_update()?;
+        let mut contents = self.state.begin_update()?;
         if options.name.trim().is_empty() {
             return Err(ConfigError::Invalid("server name cannot be blank".into()).into());
         }
@@ -121,30 +130,33 @@ impl ServerHost {
             return Err(BootstrapError::DuplicateName(options.name));
         }
 
-        let mut desired = self.state.configs();
-        let name = options.name.clone();
-        desired.push(ServerConfig {
+        let config = ServerConfig {
             server_type: server_type.into(),
             options,
-        });
-        self.state.publish(desired, false).await?;
-        Ok(self.get(&name).expect("the new server was published"))
+        };
+        self.state
+            .save(&mut contents, ConfigChange::Add(&config))
+            .await?;
+        Ok(self
+            .get(&config.options.name)
+            .expect("the new server was published"))
     }
 
-    /// Removes an instance and waits for shutdown. Returns false if the name was absent.
-    /// Like [`add`](Self::add), this leaves the configuration file untouched.
+    /// Removes an instance from the original configuration and waits for shutdown.
+    /// Returns false if the name was absent. If saving fails the instance keeps running.
     pub async fn remove(&self, name: &str) -> Result<bool, BootstrapError> {
-        let _update = self.state.begin_update()?;
-        let mut desired = self.state.configs();
-        let Some(index) = desired
+        let mut contents = self.state.begin_update()?;
+        let Some(index) = self
+            .servers()
             .iter()
-            .position(|config| config.options.name == name)
+            .position(|server| server.name() == name)
         else {
             return Ok(false);
         };
 
-        desired.remove(index);
-        self.state.publish(desired, false).await?.shutdown().await;
+        self.state
+            .save(&mut contents, ConfigChange::Remove(index))
+            .await?;
         Ok(true)
     }
 
@@ -204,6 +216,52 @@ impl State {
             .collect()
     }
 
+    async fn save(
+        &self,
+        contents: &mut Arc<String>,
+        change: ConfigChange<'_>,
+    ) -> Result<(), BootstrapError> {
+        let mut desired = self.configs();
+
+        // The watcher also remembers rejected edits. Never save over one of those.
+        if self.source.parse(contents)? != desired {
+            return Err(
+                ConfigError::Invalid("reload a valid configuration before saving".into()).into(),
+            );
+        }
+
+        match &change {
+            ConfigChange::Add(server) => desired.push((*server).clone()),
+            ConfigChange::Remove(index) => {
+                desired.remove(*index);
+            }
+        }
+
+        let replacement = self.source.render_change(contents, change)?;
+        let source = self.source.clone();
+        let previous = contents.clone();
+        let (desired, write) = tokio::task::spawn_blocking(move || {
+            // Index-based environment overrides must not move onto a different instance.
+            // This also catches runtime-only settings, e.g. an in-memory TLS configuration.
+            if source.parse(&replacement)? != desired {
+                return Err(ConfigError::Invalid(
+                    "the file and its environment overrides cannot represent the requested servers"
+                        .into(),
+                ));
+            }
+
+            let write = source.prepare_write(previous, replacement)?;
+            Ok((desired, write))
+        })
+        .await??;
+
+        self.publish(desired, Update::Save { contents, write })
+            .await?
+            .shutdown()
+            .await;
+        Ok(())
+    }
+
     async fn watch(self: Arc<Self>, interval: Duration) {
         let mut failed = false;
         loop {
@@ -230,8 +288,11 @@ impl State {
     }
 
     async fn reload(&self, force: bool) -> Result<(), BootstrapError> {
-        // Routine polling should not prevent a manual change while the file is read.
-        let previous = self.begin_update()?.clone();
+        // Keep a manual reload exclusive through the read. A poll releases its slot so that
+        // it cannot queue behind a save and apply the old file after that save commits.
+        let guard = self.begin_update()?;
+        let previous = guard.clone();
+        let reserved = force.then_some(guard);
         let source = self.source.clone();
         let seen = previous.clone();
         let update = tokio::task::spawn_blocking(move || {
@@ -248,13 +309,20 @@ impl State {
             return Ok(());
         };
 
-        let mut contents = self.begin_update()?;
-        if !Arc::ptr_eq(&previous, &contents) {
-            return Err(BootstrapError::Busy);
-        }
+        let mut contents = match reserved {
+            Some(guard) => guard,
+            None => {
+                let guard = self.begin_update()?;
+                if !Arc::ptr_eq(&previous, &guard) {
+                    return Err(BootstrapError::Busy);
+                }
+
+                guard
+            }
+        };
 
         let result = match servers {
-            Ok(servers) => self.publish(servers, false).await,
+            Ok(servers) => self.publish(servers, Update::Reload).await,
             Err(error) => Err(error.into()),
         };
 
@@ -271,7 +339,7 @@ impl State {
     async fn publish(
         &self,
         configs: Vec<ServerConfig>,
-        initial: bool,
+        update: Update<'_>,
     ) -> Result<Batch<'_>, BootstrapError> {
         self.ensure_open()?;
         for config in &configs {
@@ -325,7 +393,7 @@ impl State {
         // Only initial startup accepts before hooks finish. During a reload the old owners
         // keep accepting until every prospective replacement is ready.
         let activate = CancellationToken::new();
-        if initial {
+        if matches!(update, Update::Initial) {
             activate.cancel();
         }
 
@@ -334,9 +402,15 @@ impl State {
             return Err(error);
         }
 
-        {
+        // Commit the prepared file, watcher snapshot and live instances together. No yield
+        // between these operations, even if the caller cancels the update.
+        let publish = || -> Result<(), BootstrapError> {
             let mut live = self.servers.write().unwrap();
             self.ensure_open()?;
+            if let Update::Save { contents, write } = update {
+                *contents = Arc::new(write.commit()?);
+            }
+
             let mut started = batch.servers.drain(..);
             *live = slots
                 .into_iter()
@@ -346,6 +420,11 @@ impl State {
                     })
                 })
                 .collect();
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            batch.shutdown().await;
+            return Err(error);
         }
 
         batch.servers.extend(retiring.into_values().cloned());
@@ -470,9 +549,8 @@ mod tests {
             .unwrap();
         let host = Arc::new(host);
         owner.set(Arc::downgrade(&host)).unwrap();
-        fs::remove_file(path).unwrap();
-
         let removed = tokio::time::timeout(Duration::from_secs(2), host.remove("first")).await;
+        fs::remove_file(path).unwrap();
 
         assert!(removed.unwrap().unwrap());
         assert!(matches!(

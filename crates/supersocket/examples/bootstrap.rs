@@ -1,9 +1,9 @@
-//! Start named servers from the working directory's `servers.toml` or an explicit file.
-//! Edit the file to reload it, or manage instances from the console.
+//! Start named servers from the working directory's `servers.json` or an explicit file.
+//! Edit the file to reload it. Console `add` and `remove` commands update that file.
 //!
 //! ```sh
 //! cargo run --example bootstrap --features config
-//! cargo run --example bootstrap --features config -- crates/supersocket/examples/servers.json
+//! cargo run --example bootstrap --features config -- servers.toml
 //! ```
 //!
 //! Connect a client to port 4040, then type `send "first" hello` in the server console.
@@ -30,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     status(&host);
+    println!("The add and remove commands save changes to the configuration file.");
     let result = console(&host).await;
     host.shutdown().await;
     result?;

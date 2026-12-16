@@ -21,8 +21,8 @@ pub enum BootstrapError {
     #[error(transparent)]
     Config(#[from] ConfigError),
 
-    /// The task reading the file did not finish successfully.
-    #[error("the configuration reader failed: {0}")]
+    /// The task reading or preparing the file did not finish successfully.
+    #[error("the configuration task failed: {0}")]
     Reader(#[from] tokio::task::JoinError),
 
     /// Host-wide draining or shutdown has begun.
@@ -85,11 +85,14 @@ type Factory = Box<dyn Fn(ServerOptions) -> Result<Box<dyn DynServer>, Error> + 
 /// Starts named servers from one TOML or JSON file. The application registers the available
 /// server types and the file selects a type and supplies [`ServerOptions`] for each instance.
 ///
-/// ```toml
-/// [[servers]]
-/// name = "public"
-/// server_type = "echo"
-/// listeners = [{ address = "127.0.0.1:4040" }]
+/// ```json
+/// {
+///   "servers": [{
+///     "name": "public",
+///     "server_type": "echo",
+///     "listeners": [{ "address": "127.0.0.1:4040" }]
+///   }]
+/// }
 /// ```
 ///
 /// ```no_run
@@ -134,9 +137,9 @@ impl fmt::Debug for Bootstrap {
 }
 
 impl Bootstrap {
-    /// Loads `servers.toml` from the current working directory.
+    /// Loads `servers.json` from the current working directory.
     pub fn load_default() -> Result<Self, ConfigError> {
-        Self::load("servers.toml")
+        Self::load("servers.json")
     }
 
     /// Loads a `servers` array. Every entry requires a unique `name` and a
@@ -324,7 +327,7 @@ mod tests {
             .collect();
 
         Bootstrap {
-            source: ConfigSource::new(Path::new("servers.toml"), "APP", []).unwrap(),
+            source: ConfigSource::new(Path::new("servers.json"), "APP", []).unwrap(),
             contents: String::new(),
             interval: Duration::ZERO,
             servers,
@@ -340,7 +343,12 @@ mod tests {
     async fn shutting_down_interrupts_an_unfinished_addition() {
         let started = std::sync::Arc::new(tokio::sync::Notify::new());
         let signal = started.clone();
-        let host = bootstrap(&["echo"])
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        let initial = r#"{"servers":[{"name":"first","server_type":"echo"}]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
             .reload_interval(std::time::Duration::ZERO)
             .register("echo", || Server::builder(LineFilter::default))
             .register("slow", move || {
@@ -364,6 +372,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(addition, Err(BootstrapError::Closed)));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), initial);
         assert_eq!(host.servers().len(), 1);
         assert_eq!(host.servers()[0].status(), ServerStatus::Stopped);
     }
