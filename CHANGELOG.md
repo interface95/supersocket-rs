@@ -266,3 +266,7 @@ The first release.
 - `pipeline` adds the `mixed` subcommand to measure local `ECHO`, cross-session `RELAY`,
   `BROADCAST` fan-out (`locked` vs `snapshot`), local latency during broadcast bursts, connection
   churn and per-connection fairness in one JSON report.
+- `tools/bench/README.md` adds measurements of the dedicated worker pool at 1,000, 5,000 and
+  10,000 connections next to the default runtime, a thread per core and .NET SuperSocket, and of
+  the mixed workload: both broadcast modes, the workers' `global_queue_interval` and both socket
+  hand-offs.

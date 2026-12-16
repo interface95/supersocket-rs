@@ -1684,7 +1684,14 @@ trade-off:
   than .NET's at every count, at 8–32% less throughput than the default.
 
 A [dedicated worker pool](#dedicated-worker-pool) also gives each thread a current-thread runtime
-of its own, with one server and one session container. It has not been measured yet.
+of its own, with one server and one session container, so nothing is split per core. Measured at
+1,000, 5,000 and 10,000 connections, it performed like a thread per core: a p99 within about 5%
+and throughput within 1.4%, which is a p99 2.1 to 2.7 times lower than .NET's at 1.7 to 2.0 times
+the throughput. Against the default runtime its p99 was 1.6 to 3.1 times lower. The price is a
+higher median, since every connection waits its turn (4.0 ms against 0.8 ms at 5,000
+connections), and 5% less throughput at 5,000 connections and 26% less at 10,000. In a mixed
+workload at 5,000 connections, the p99 of a send to another session was 3.0 times lower than on
+the default runtime and that of a broadcast 2.4 times.
 
 Do not use `global_queue_interval(1)` for this: its percentiles look better still, but it starved
 some connections for seconds.

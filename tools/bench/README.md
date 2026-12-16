@@ -258,6 +258,67 @@ How saturated the server is matters as much as the number of connections. In sin
 23.6 ms). On 12 cores the server was no longer saturated, kept 10.3 of them busy, and the default
 runtime's p99 was 4.6 ms (.NET: 9.6 ms).
 
+### A dedicated worker pool
+
+`ServerBuilder::worker_pool` also gives every thread a current-thread runtime of its own, but
+with one server and one session container: `Server::sessions()`, session keys, broadcasts and
+`max_connections` cover every connection. A later run on the same machine, with the same method
+and the server on 6 cores, measured it (`BENCH_RUNTIME=dedicated`, 6 workers) next to the default
+runtime, a thread per core and .NET: 3 alternating rounds of 10 seconds, medians.
+
+p99 latency in milliseconds:
+
+| Runtime | 1,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|
+| multi_thread (default) | 1.22 | 14.62 | 32.81 |
+| percore | 0.78 | 4.55 | 12.39 |
+| dedicated worker pool | 0.75 | 4.78 | 12.62 |
+| .NET SuperSocket | 1.94 | 12.87 | 26.05 |
+
+p99.9 latency in milliseconds:
+
+| Runtime | 1,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|
+| multi_thread (default) | 1.77 | 16.02 | 34.49 |
+| percore | 1.37 | 6.46 | 17.31 |
+| dedicated worker pool | 1.54 | 6.54 | 14.12 |
+| .NET SuperSocket | 2.97 | 16.21 | 32.15 |
+
+Median latency in milliseconds:
+
+| Runtime | 1,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|
+| multi_thread (default) | 0.68 | 0.84 | 0.88 |
+| percore | 0.66 | 3.93 | 11.23 |
+| dedicated worker pool | 0.67 | 4.02 | 11.27 |
+| .NET SuperSocket | 1.15 | 7.93 | 18.55 |
+
+Requests per second:
+
+| Runtime | 1,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|
+| multi_thread (default) | 1,477,702 | 1,297,011 | 1,201,782 |
+| percore | 1,511,012 | 1,254,988 | 884,005 |
+| dedicated worker pool | 1,493,543 | 1,237,753 | 886,601 |
+| .NET SuperSocket | 843,824 | 609,688 | 524,440 |
+
+- The pool performs like a thread per core: its p99 is within about 5% of `percore`'s and its
+  throughput within 1.4% at every count. The shared session container and the single accept loop
+  cost nothing that this workload can show.
+- Its p99 is 2.6 times lower than .NET's at 1,000 connections, 2.7 times at 5,000 and 2.1 times
+  at 10,000, and it serves 1.7 to 2.0 times as many requests. The longest sampled wait of the
+  three rounds was 7, 9 and 19 ms, against 10, 39 and 78 ms for .NET.
+- Against the default runtime its p99 is 1.6 times lower at 1,000 connections, 3.1 times at
+  5,000 and 2.6 times at 10,000. The price is the one a thread per core pays. Every connection
+  waits its turn, so the median rises toward the mean: from 0.84 ms to 4.02 ms at 5,000
+  connections and from 0.88 ms to 11.27 ms at 10,000. It serves 1% more requests than the
+  default at 1,000 connections, 5% fewer at 5,000 and 26% fewer at 10,000.
+- Each of the three Rust servers used about 9, 30 and 55 MiB of memory at the three counts,
+  .NET 148, 379 and 590 MiB.
+
+[The mixed workload](#results-with-a-dedicated-worker-pool) below measures what a thread per core
+cannot do: sends to sessions on other threads, broadcasts and new connections.
+
 ### Not a remedy: `global_queue_interval(1)`
 
 Serving the global queue first looks like a third remedy, and by its percentiles it is the best
@@ -307,8 +368,7 @@ runtime settings `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVE
 `RT_GLOBAL_QUEUE_INTERVAL` apply to the workers' runtimes; `RT_MAX_IO_EVENTS`,
 `RT_MAX_IO_EVENTS_BUSY`, `RT_DISABLE_LIFO` and `RT_METRICS` are rejected, and
 `BENCH_HANDOFF=enter|reregister` selects the socket hand-off); the comment at the top of
-`crates/supersocket/examples/bench_pipeline.rs` describes every variable. The tables above do not
-include `BENCH_RUNTIME=dedicated`, which has not been measured yet.
+`crates/supersocket/examples/bench_pipeline.rs` describes every variable.
 
 ### Scheduler metrics
 
@@ -595,6 +655,80 @@ laptop numbers):
 - **Process and window metadata**: `server_cpu_cores`, `client_cpu_cores`, `server_rss_mib`,
   `client_rss_mib`, `window_start_unix`, `window_end_unix` and `client_scheduler` match
   `pipeline run` so results line up with server `METRICS` lines and reveal client-side queueing.
+
+### Results with a dedicated worker pool
+
+On the machine of the [tail latency section](#tail-latency-with-thousands-of-connections), with
+the server on 6 cores and `pipeline` on 16 threads on other cores: 3 alternating rounds of 10
+seconds after 5 seconds of warmup, medians. 5,000 connections, 10% of them relaying to other
+sessions, one broadcast to every session per second and 20 new connections per second.
+`BENCH_RUNTIME=dedicated` ran 6 workers, the default runtime 6 worker threads. Times in
+milliseconds, with `BROADCAST locked`:
+
+| Measurement | dedicated p50 | dedicated p99 | multi_thread p50 | multi_thread p99 |
+|---|---:|---:|---:|---:|
+| `local`: echo on the same connection | 4.30 | 5.53 | 0.88 | 15.28 |
+| `remote`: relay to another session | 6.28 | 8.62 | 8.72 | 25.75 |
+| `broadcast`: delivery to every session | 8.21 | 11.75 | 10.77 | 27.73 |
+| `local_during_burst`: echo during a broadcast | 4.66 | 7.35 | 0.99 | 17.14 |
+| `churn`: new connection to its first reply | 8.86 | 11.35 | 13.60 | 40.05 |
+
+- Work that crosses threads does not wait behind a worker's own connections. With the pool the
+  p99 of a relay is 3.0 times lower than on the default runtime and that of a broadcast 2.4
+  times. The p99 of a new connection is 3.5 times lower, from 200 connections per round.
+- Local echoes show the trade of the closed loop: a p99 2.8 times lower, a median of 4.30 ms
+  against 0.88 ms, and 6% fewer echoes completed (10.43 million against 11.06 million).
+- No request failed or timed out and no delivery was refused, in any round of either server.
+
+**Broadcast under the read lock or from a snapshot** (p99 in milliseconds):
+
+| Measurement | dedicated, `locked` | dedicated, `snapshot` | multi_thread, `locked` | multi_thread, `snapshot` |
+|---|---:|---:|---:|---:|
+| `broadcast` | 11.75 | 11.52 | 27.73 | 30.47 |
+| `local` | 5.53 | 5.40 | 15.28 | 15.13 |
+| `local_during_burst` | 7.35 | 7.16 | 17.14 | 17.74 |
+| `churn` | 11.35 | 10.97 | 40.05 | 31.49 |
+
+With the pool the two are within 4% of each other, which is no more than the rounds differ. On
+the default runtime the broadcast p99 differs more between rounds (22.6 to 30.0 ms with `locked`,
+25.2 to 31.6 ms with `snapshot`) than between the two. Its `churn` p99 was lower with `snapshot`,
+but the rounds overlap (28.9 to 38.8 ms against 37.9 to 40.8 ms), and with 200 connections per
+round a p99 rests on two or three waits: too few to settle it.
+
+**`global_queue_interval` of the workers** (`RT_GLOBAL_QUEUE_INTERVAL`; a worker checks its
+injection queue, through which relays, broadcasts and new connections arrive, every that many
+tasks; 31 is Tokio's default for a current-thread runtime). p99 in milliseconds:
+
+| `global_queue_interval` | 2 | 4 | 8 | 16 | 31 |
+|---|---:|---:|---:|---:|---:|
+| closed loop, 5,000 connections: requests per second | 1,244,514 | 1,237,391 | 1,234,021 | 1,230,659 | 1,236,520 |
+| closed loop: p99 | 4.67 | 4.75 | 4.58 | 4.64 | 4.53 |
+| mixed: `local` | 5.38 | 5.27 | 5.55 | 5.41 | 5.34 |
+| mixed: `remote` | 8.70 | 8.64 | 8.68 | 8.64 | 8.68 |
+| mixed: `broadcast` | 11.45 | 11.51 | 11.48 | 11.48 | 11.58 |
+| mixed: `churn` | 10.90 | 11.35 | 11.45 | 10.97 | 11.29 |
+
+The setting changes nothing measurable between 2 and 31: the throughput stays within 1.1% and
+the percentiles within what the rounds differ. One of the three mixed rounds at 31 had a single
+stall, with a longest wait of 73 ms for a local echo and 84 ms for a relay. The six rounds of the
+broadcast comparison above also ran at 31 and had no wait above 22 ms, so the stall cannot be put
+down to the setting.
+
+**Socket hand-off** (`BENCH_HANDOFF`), with 2,000 connections and 2,000 new connections per
+second (`BENCH_CHURN_RATE=2000`), about 20,000 new connections per round:
+
+| Measurement | `enter` p50 | `enter` p99 | `reregister` p50 | `reregister` p99 |
+|---|---:|---:|---:|---:|
+| `churn`: new connection to its first reply | 2.96 | 5.83 | 4.41 | 7.12 |
+| `local` | 1.42 | 1.58 | 1.43 | 1.57 |
+| `remote` | 1.97 | 2.81 | 1.98 | 2.79 |
+| `broadcast` | 2.77 | 8.17 | 2.83 | 7.40 |
+| `local_during_burst` | 1.42 | 4.61 | 1.43 | 3.67 |
+
+`enter`, the default, serves a new connection 33% sooner at the median and 18% sooner at the p99.
+Traffic on established connections is the same. During broadcasts `reregister` had the lower
+p99. No connection failed or timed out with either. Of about 60,000 broadcast deliveries, 8 were
+refused with `enter` and 3 with `reregister` (a full send buffer, or a session that was closing).
 
 ## Isolated Rust optimization experiments
 
