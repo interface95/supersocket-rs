@@ -1233,10 +1233,11 @@ async fn run_mixed_worker(
                         handle_measured_push(push, ctx.epoch, &ctx.burst_tracker, &mut stats);
                     })
                     .await;
+                // Any line that is not a push ends the exchange, so the reply itself is checked.
                 match confirmed {
-                    Ok(_) => {}
+                    Ok(_) if line_buf == whoami_expected => {}
+                    Ok(_) | Err(ExchangeError::Io) => stats.local_errors += 1,
                     Err(ExchangeError::Timeout) => stats.local_timeouts += 1,
-                    Err(ExchangeError::Io) => stats.local_errors += 1,
                 }
             }
             Ok(Err(())) => stats.local_errors += 1,
