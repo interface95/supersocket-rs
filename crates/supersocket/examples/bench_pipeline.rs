@@ -1,19 +1,54 @@
 //! Benchmark of custom session state, middleware, command dispatch and command filters.
 //!
-//! Run with `cargo run --release --example bench_pipeline`. `BENCH_PORT` defaults to 4040,
-//! `BENCH_THREADS` to 8, and `BENCH_MAX_SESSIONS` to 20000. The listener is loopback-only.
-//! Commands use CRLF: NAME, WHOAMI, ECHO, STATS and QUIT. No per-request logging is enabled.
+//! Run with `cargo run --release --example bench_pipeline`; `tools/bench/README.md` has the
+//! load generator and how to measure. The listener is loopback-only. Commands use CRLF: NAME,
+//! WHOAMI, ECHO, STATS and QUIT. No per-request logging is enabled.
+//!
+//! Environment variables:
+//!
+//! - `BENCH_PORT`: the port, default 4040.
+//! - `BENCH_THREADS`: the number of Tokio worker threads, default 8.
+//! - `BENCH_MAX_SESSIONS`: how many sessions the connection middleware admits at a time,
+//!   default 20000.
+//! - `BENCH_RUNTIME`: `multithread`, the default, serves every connection from one server on a
+//!   multi-thread runtime. `percore` starts `BENCH_THREADS` threads, each with a current-thread
+//!   runtime and a server of its own, all listening on the port with `SO_REUSEPORT` (Unix except
+//!   Solaris, illumos, Cygwin and NuttX); Linux spreads new connections among them. A connection
+//!   stays on the thread that accepted it and each server only sees its own sessions, but the
+//!   session limit counts them all. If one server fails, all of them stop.
+//!
+//! Tokio runtime settings for experiments, unset by default (see `tokio::runtime::Builder`):
+//!
+//! - `RT_EVENT_INTERVAL`: how many tasks a worker runs between polls for I/O and timers
+//!   (`event_interval`, 61 by default).
+//! - `RT_GLOBAL_QUEUE_INTERVAL`: how many tasks a worker runs between checks of the global
+//!   queue (`global_queue_interval`).
+//! - `RT_MAX_IO_EVENTS`: the most I/O events one poll of the driver takes
+//!   (`max_io_events_per_tick`, 1024 by default).
+//! - `RT_MAX_IO_EVENTS_BUSY`: the same for a worker that still has tasks to run
+//!   (`max_io_events_per_busy_tick`, by default the value of `RT_MAX_IO_EVENTS`).
+//! - `RT_DISABLE_LIFO=1`: no LIFO slot in the multi-thread runtime (`disable_lifo_slot`).
+//! - `RT_METRICS=1`: prints the scheduler's counters every 500 ms, as described in
+//!   `tools/bench/README.md`.
+//!
+//! `RT_DISABLE_LIFO` and `RT_METRICS` need a build with `RUSTFLAGS="--cfg tokio_unstable"`.
 
 use std::{
-    env,
+    env, io,
+    str::FromStr,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    thread,
     time::Duration,
 };
 
-use supersocket::{BoxError, ListenOptions, prelude::*};
+use supersocket::{BoxError, ListenOptions, prelude::*, shutdown_signal};
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::watch,
+};
 
 #[derive(Default)]
 struct UserState {
@@ -49,9 +84,21 @@ impl SessionState for UserState {
     }
 }
 
+/// Admits at most `limit` sessions at a time. Clones share the count, so the servers of the
+/// `percore` mode admit `limit` sessions together.
+#[derive(Clone)]
 struct ConnectionLimit {
     limit: usize,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionLimit {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: Arc::default(),
+        }
+    }
 }
 
 impl Middleware<UserState> for ConnectionLimit {
@@ -194,31 +241,43 @@ impl AsyncCommand<CommandPackage, UserState> for Quit {
     }
 }
 
+/// The number in the variable `name`, from 1 to `maximum`, or `default` if it is not set.
 fn env_number(name: &str, default: usize, maximum: usize) -> Result<usize, BoxError> {
-    let value = match env::var(name) {
-        Ok(value) => value,
-        Err(env::VarError::NotPresent) => return Ok(default),
-        Err(error) => return Err(format!("{name}: {error}").into()),
-    };
-    let number = value
-        .parse::<usize>()
-        .map_err(|_| format!("{name} must be an integer in 1..={maximum}"))?;
-    if !(1..=maximum).contains(&number) {
+    let number = env_positive(name)?.unwrap_or(default);
+    if number > maximum {
         return Err(format!("{name} must be in 1..={maximum}").into());
     }
+
     Ok(number)
 }
 
-fn main() -> Result<(), BoxError> {
-    let port = env_number("BENCH_PORT", 4040, 65535)?;
-    let threads = env_number("BENCH_THREADS", 8, 1024)?;
-    let max_sessions = env_number("BENCH_MAX_SESSIONS", 20000, 1_000_000)?;
+/// The positive integer in the variable `name`, or `None` if it is not set.
+fn env_positive<T: FromStr + PartialEq + From<u8>>(name: &str) -> Result<Option<T>, BoxError> {
+    let value = match env::var(name) {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(format!("{name}: {error}").into()),
+    };
+    match value.parse::<T>() {
+        Ok(number) if number != T::from(0) => Ok(Some(number)),
+        _ => Err(format!("{name} must be a positive integer").into()),
+    }
+}
+
+/// Whether the variable `name` is set to `1`.
+fn env_flag(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| value == "1")
+}
+
+/// The benchmark server. `reuse_port` lets the servers of the `percore` mode share the port.
+fn build_server(
+    port: usize,
+    limit: ConnectionLimit,
+    reuse_port: bool,
+) -> Result<Server<CommandPackage, UserState>, BoxError> {
     let server = Server::builder(CommandLineFilter::default)
         .session::<UserState>()
-        .middleware(ConnectionLimit {
-            limit: max_sessions,
-            active: AtomicUsize::new(0),
-        })
+        .middleware(limit)
         .commands(|commands| {
             commands
                 .add(Name)
@@ -241,16 +300,213 @@ fn main() -> Result<(), BoxError> {
             options.listeners.push(ListenOptions {
                 backlog: 1024,
                 no_delay: true,
+                reuse_port,
                 socket_receive_buffer_size: Some(4096),
                 socket_send_buffer_size: Some(4096),
                 ..ListenOptions::new(format!("127.0.0.1:{port}"))
             });
         })
         .build()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .enable_all()
-        .build()?;
+    Ok(server)
+}
+
+/// Tokio runtime settings from the `RT_*` variables. Unset ones keep Tokio's defaults.
+struct Tuning {
+    event_interval: Option<u32>,
+    global_queue_interval: Option<u32>,
+    max_io_events: Option<usize>,
+    max_io_events_busy: Option<usize>,
+    disable_lifo: bool,
+    metrics: bool,
+}
+
+impl Tuning {
+    fn from_env() -> Result<Self, BoxError> {
+        let tuning = Self {
+            event_interval: env_positive("RT_EVENT_INTERVAL")?,
+            global_queue_interval: env_positive("RT_GLOBAL_QUEUE_INTERVAL")?,
+            max_io_events: env_positive("RT_MAX_IO_EVENTS")?,
+            max_io_events_busy: env_positive("RT_MAX_IO_EVENTS_BUSY")?,
+            disable_lifo: env_flag("RT_DISABLE_LIFO"),
+            metrics: env_flag("RT_METRICS"),
+        };
+        if cfg!(not(tokio_unstable)) && (tuning.disable_lifo || tuning.metrics) {
+            return Err("RT_DISABLE_LIFO and RT_METRICS need --cfg tokio_unstable".into());
+        }
+
+        Ok(tuning)
+    }
+
+    /// Builds a runtime with I/O, timers and these settings.
+    fn build(&self, builder: &mut Builder) -> io::Result<Runtime> {
+        builder.enable_all();
+        if let Some(interval) = self.event_interval {
+            builder.event_interval(interval);
+        }
+
+        if let Some(interval) = self.global_queue_interval {
+            builder.global_queue_interval(interval);
+        }
+
+        if let Some(events) = self.max_io_events {
+            builder.max_io_events_per_tick(events);
+        }
+
+        if let Some(events) = self.max_io_events_busy {
+            builder.max_io_events_per_busy_tick(events);
+        }
+
+        #[cfg(tokio_unstable)]
+        if self.disable_lifo {
+            builder.disable_lifo_slot();
+        }
+
+        builder.build()
+    }
+}
+
+/// Prints a `METRICS` line with the scheduler counters of `runtimes`, all runtimes and workers
+/// summed, every 500 ms on a thread of its own.
+#[cfg(tokio_unstable)]
+fn print_metrics(runtimes: Vec<tokio::runtime::Handle>) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let metrics: Vec<_> = runtimes.iter().map(|runtime| runtime.metrics()).collect();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            let mut global = 0;
+            let mut local = 0;
+            let mut overflow = 0;
+            let mut steal = 0;
+            let mut polls = 0;
+            let mut busy = Duration::ZERO;
+            let mut io_ready = 0;
+            let mut remote = 0;
+            for runtime in &metrics {
+                global += runtime.global_queue_depth();
+                io_ready += runtime.io_driver_ready_count();
+                remote += runtime.remote_schedule_count();
+                for worker in 0..runtime.num_workers() {
+                    local += runtime.worker_local_queue_depth(worker);
+                    overflow += runtime.worker_overflow_count(worker);
+                    steal += runtime.worker_steal_count(worker);
+                    polls += runtime.worker_poll_count(worker);
+                    busy += runtime.worker_total_busy_duration(worker);
+                }
+            }
+
+            let busy = busy.as_secs_f64();
+            println!(
+                "METRICS {{\"t\":{time:.3},\"global\":{global},\"local\":{local},\"overflow\":{overflow},\"steal\":{steal},\"polls\":{polls},\"busy\":{busy:.3},\"io_ready\":{io_ready},\"remote\":{remote}}}"
+            );
+        }
+    });
+}
+
+/// Runs one server on a multi-thread runtime until Ctrl+C or SIGTERM.
+fn run_multi_thread(
+    port: usize,
+    threads: usize,
+    limit: ConnectionLimit,
+    tuning: &Tuning,
+) -> Result<(), BoxError> {
+    let server = build_server(port, limit, false)?;
+    let runtime = tuning.build(Builder::new_multi_thread().worker_threads(threads))?;
+    #[cfg(tokio_unstable)]
+    if tuning.metrics {
+        print_metrics(vec![runtime.handle().clone()]);
+    }
+
     runtime.block_on(server.run())?;
     Ok(())
+}
+
+/// Sets the stop signal of the `percore` servers when dropped, so a server thread that ends,
+/// whether it returns or panics, stops the others.
+struct StopOnDrop(watch::Sender<bool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Runs a current-thread runtime with a server of its own on each of `threads` threads, all
+/// listening on `port` with `SO_REUSEPORT`, until Ctrl+C or SIGTERM or until a server fails.
+fn run_per_core(
+    port: usize,
+    threads: usize,
+    limit: ConnectionLimit,
+    tuning: &Tuning,
+) -> Result<(), BoxError> {
+    let mut servers = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let runtime = tuning.build(&mut Builder::new_current_thread())?;
+        servers.push((runtime, build_server(port, limit.clone(), true)?));
+    }
+
+    #[cfg(tokio_unstable)]
+    if tuning.metrics {
+        print_metrics(
+            servers
+                .iter()
+                .map(|(runtime, _)| runtime.handle().clone())
+                .collect(),
+        );
+    }
+
+    // Setting `stop` stops every server. A server thread that ends on its own, such as one that
+    // cannot bind the port or one that panics, sets it as well.
+    let stop = watch::Sender::new(false);
+    let mut workers = Vec::with_capacity(threads);
+    for (index, (runtime, server)) in servers.into_iter().enumerate() {
+        let mut stopping = stop.subscribe();
+        let guard = StopOnDrop(stop.clone());
+        let worker = thread::Builder::new()
+            .name(format!("server-{index}"))
+            .spawn(move || {
+                let _guard = guard;
+                runtime.block_on(server.run_until(async move {
+                    let _ = stopping.wait_for(|stopped| *stopped).await;
+                }))
+            })?;
+        workers.push(worker);
+    }
+
+    let mut stopping = stop.subscribe();
+    let signal = Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::select! {
+                result = shutdown_signal() => result,
+                _ = stopping.wait_for(|stopped| *stopped) => Ok(()),
+            }
+        });
+    stop.send_replace(true);
+    for worker in workers {
+        worker.join().map_err(|_| "a server thread panicked")??;
+    }
+
+    signal?;
+    Ok(())
+}
+
+fn main() -> Result<(), BoxError> {
+    let port = env_number("BENCH_PORT", 4040, 65535)?;
+    let threads = env_number("BENCH_THREADS", 8, 1024)?;
+    let limit = ConnectionLimit::new(env_number("BENCH_MAX_SESSIONS", 20000, 1_000_000)?);
+    let tuning = Tuning::from_env()?;
+    match env::var("BENCH_RUNTIME").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("multithread") => {
+            run_multi_thread(port, threads, limit, &tuning)
+        }
+        Ok("percore") => run_per_core(port, threads, limit, &tuning),
+        _ => Err("BENCH_RUNTIME must be multithread or percore".into()),
+    }
 }

@@ -77,11 +77,12 @@ impl SharedListeners {
         let new = &endpoint.options;
         if old.backlog != new.backlog
             || (matches!(&*bound, Bound::Tcp(_))
-                && (old.socket_send_buffer_size != new.socket_send_buffer_size
+                && (old.reuse_port != new.reuse_port
+                    || old.socket_send_buffer_size != new.socket_send_buffer_size
                     || old.socket_receive_buffer_size != new.socket_receive_buffer_size))
         {
             return Err(Error::InvalidOptions(format!(
-                "changing backlog or socket buffer sizes requires rebinding {address}"
+                "changing backlog, reuse_port or socket buffer sizes requires rebinding {address}"
             )));
         }
 
@@ -488,6 +489,7 @@ mod tests {
 
         for change in [
             |options: &mut crate::ListenOptions| options.backlog += 1,
+            |options: &mut crate::ListenOptions| options.reuse_port = true,
             |options: &mut crate::ListenOptions| options.socket_send_buffer_size = Some(8192),
             |options: &mut crate::ListenOptions| options.socket_receive_buffer_size = Some(8192),
         ] {

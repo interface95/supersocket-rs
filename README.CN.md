@@ -653,6 +653,10 @@ ListenOptions {
 }
 ```
 
+`reuse_port: true` 会在绑定前设置 `SO_REUSEPORT`，这样多个服务端（比如每个单线程运行时各一个）可以监听同一个地址，
+由 Linux 把新连接分给它们。这个选项在 Solaris、illumos、Cygwin 和 NuttX 以外的 Unix 系统上生效，
+在其他系统上以及对 Unix 域套接字监听器都会被忽略。由于设置了它的套接字都能绑定这个端口，误启动的第二个服务端副本
+也会绑定成功，而不是以 `AddrInUse` 失败，内核还可能把新连接分给它。
 其他 socket 选项可以用 `ServerBuilder::configure_socket(|stream| ...)`，每个新连接都会调用。
 
 ### 其他传输层和流包装层
@@ -1093,6 +1097,13 @@ cargo run --example bootstrap --features config -- servers.toml
 自定义 Session、连接中间件、命令分发和前后过滤器的完整链路也有
 [Rust / C# 对比报告](tools/bench/results/2026-11-01-macos-arm64/report.md)，附原始逐轮数据和复现脚本。
 该测试在 macOS / Apple M5 Max 上运行，与上面的 Linux 回显测试环境不同，不能直接计算两者的性能开销差。
+
+连接数上千且都很忙时，Tokio 多线程运行时会让一部分请求等上几毫秒，p99 延迟因此远高于中位数。
+忙碌的 worker 一次最多取 1024 个就绪的 I/O 事件，被唤醒的任务会挤满它只有 256 个位置的本地队列，溢出到全局队列，
+在那里排在几千个任务后面，而新唤醒的任务一直先运行。有两种办法能压低这段尾延迟，代价是饱和吞吐有所下降：用
+`max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时（需要 Tokio 1.54 或更高版本），
+或者在每个核心上各跑一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。
+原因、取舍、测量结果和复现方法见 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections)。
 
 ## 路线图
 

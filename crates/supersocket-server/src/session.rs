@@ -713,12 +713,14 @@ impl<S> Session<S> {
         &self.inner.close_token
     }
 
-    /// Records that data was received.
-    pub(crate) fn touch(&self) {
-        let elapsed = self.inner.started_at.elapsed().as_millis() as u64;
+    /// Records that data was received, and returns when.
+    pub(crate) fn touch(&self) -> Instant {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.inner.started_at).as_millis() as u64;
         self.inner
             .last_received_ms
             .store(elapsed, Ordering::Relaxed);
+        now
     }
 
     /// Publish activity under the queue lock so an idle check in the next encoder sees it.

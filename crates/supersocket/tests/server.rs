@@ -1515,6 +1515,56 @@ async fn a_failed_bind_can_be_retried() {
     server.shutdown().await;
 }
 
+// The platforms where the server sets SO_REUSEPORT.
+#[cfg(all(
+    unix,
+    not(target_os = "solaris"),
+    not(target_os = "illumos"),
+    not(target_os = "cygwin"),
+    not(target_os = "nuttx"),
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_with_reuse_port_share_an_address() {
+    let reusing = |address: String| {
+        echo_lines()
+            .configure(move |options| {
+                options.listeners.push(supersocket::ListenOptions {
+                    reuse_port: true,
+                    ..supersocket::ListenOptions::new(address)
+                });
+            })
+            .build()
+            .unwrap()
+    };
+    let first = reusing("127.0.0.1:0".into());
+    let address = first.start().unwrap()[0].tcp().unwrap();
+    let second = reusing(address.to_string());
+
+    let shared = second.start().unwrap();
+    let mut client = Client::connect(address).await;
+    client.send(b"hello\r\n").await;
+
+    assert_eq!(shared[0].tcp(), Some(address));
+
+    // Whichever server the kernel picks has the only session.
+    assert_eq!(client.line().await, "hello");
+    assert_eq!(
+        first.info().session_count() + second.info().session_count(),
+        1
+    );
+
+    // A socket without the option cannot join them.
+    match echo_lines().listen(address).build().unwrap().start() {
+        Err(supersocket::Error::Bind { source, .. }) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse, "{source}");
+        }
+        other => panic!("expected a bind error, got {other:?}"),
+    }
+
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_middleware_that_fails_to_start_stops_the_server_from_starting() {
     let server = echo_lines()

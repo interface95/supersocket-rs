@@ -208,9 +208,11 @@ pub(crate) trait DynPackageHandler<P, S>: Send + Sync {
     }
 }
 
-/// Runs the future `start` creates, with a time limit, turning panics into errors.
+/// Runs the future `start` creates, with a time limit, turning panics into errors. The limit
+/// counts from `received`, when the package's data was read, if the caller knows it.
 pub(crate) async fn handle_with_limit<Fut>(
     limit: Duration,
+    received: Option<Instant>,
     start: impl FnOnce() -> Fut,
 ) -> Result<(), PackageError>
 where
@@ -219,9 +221,10 @@ where
     // Keep one copy of the handler future in each connection task. The panic
     // boundary only needs a pinned borrow while the handler is being polled.
     let handling = std::pin::pin!(async {
-        // Most handlers finish on their first poll. Only compute a deadline when they wait,
-        // counting synchronous work from before the handler's future was constructed.
-        let started = tokio::time::Instant::now();
+        // Synchronous work counts toward the limit, from `received` or from before the
+        // handler's future is constructed. Most handlers finish on their first poll and,
+        // given `received`, never read the clock.
+        let started = received.unwrap_or_else(Instant::now);
         let mut future = std::pin::pin!(start());
         let first =
             std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await;
@@ -230,11 +233,16 @@ where
         }
 
         // timeout_at polls the handler first. An expired handler must not get another poll.
-        let deadline = checked_deadline(started, limit).ok_or(())?;
-        if tokio::time::Instant::now() >= deadline {
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             return Err(());
         }
 
+        // `received` is a std instant, but the wait uses Tokio's clock, which a paused test
+        // clock controls. Converting one into the other would mix real and paused time. Under a
+        // paused clock, synchronous work before the first yield is thus measured in real time,
+        // and only the wait after it in paused time.
+        let deadline = checked_deadline(tokio::time::Instant::now(), remaining).ok_or(())?;
         tokio::time::timeout_at(deadline, future)
             .await
             .map_err(|_| ())
@@ -1060,6 +1068,19 @@ impl Endpoint {
         // On Windows SO_REUSEADDR would let another socket bind a port that is in use.
         #[cfg(not(windows))]
         socket.set_reuseaddr(true)?;
+
+        // The platforms where Tokio offers SO_REUSEPORT.
+        #[cfg(all(
+            unix,
+            not(target_os = "solaris"),
+            not(target_os = "illumos"),
+            not(target_os = "cygwin"),
+            not(target_os = "nuttx"),
+        ))]
+        if self.options.reuse_port {
+            socket.set_reuseport(true)?;
+        }
+
         // The receive buffer must be set before listening to count for the window scaling
         // of new connections. Each accepted connection gets the sizes again in `configure`.
         if let Some(size) = self.options.socket_receive_buffer_size {
@@ -1890,6 +1911,13 @@ pub async fn shutdown_signal() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The time `duration` ago, as when a package was received.
+    fn ago(duration: Duration) -> Instant {
+        Instant::now()
+            .checked_sub(duration)
+            .expect("the clock is past its origin")
+    }
+
     #[tokio::test]
     async fn extractor_panic_records_internal_error_even_when_shutdown_cancels_callbacks() {
         use tokio::io::AsyncWriteExt;
@@ -1929,16 +1957,91 @@ mod tests {
 
     #[tokio::test]
     async fn unrepresentable_handler_deadlines_time_out_before_a_second_poll() {
-        let mut polls = 0;
-        let handler = std::future::poll_fn(|_| {
-            polls += 1;
-            assert_eq!(polls, 1, "handler polled after deadline overflow");
-            std::task::Poll::Pending
-        });
+        for received in [None, Some(Instant::now())] {
+            let mut polls = 0;
+            let handler = std::future::poll_fn(|_| {
+                polls += 1;
+                assert_eq!(polls, 1, "handler polled after deadline overflow");
+                std::task::Poll::Pending
+            });
 
-        let result = handle_with_limit(Duration::MAX, || handler).await;
+            let result = handle_with_limit(Duration::MAX, received, || handler).await;
 
-        assert_eq!(polls, 1);
-        assert!(matches!(result, Err(PackageError::Timeout(Duration::MAX))));
+            assert_eq!(polls, 1);
+            assert!(matches!(result, Err(PackageError::Timeout(Duration::MAX))));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_handler_times_out_before_a_second_poll() {
+        let limit = Duration::from_millis(20);
+
+        // The limit passed before the handler started, or during its synchronous work.
+        for received in [Some(ago(limit * 2)), None] {
+            let mut polls = 0;
+            let handler = std::future::poll_fn(|_| {
+                polls += 1;
+                assert_eq!(polls, 1, "handler polled after its deadline");
+                if received.is_none() {
+                    std::thread::sleep(limit * 2);
+                }
+
+                std::task::Poll::Pending
+            });
+
+            let result = handle_with_limit(limit, received, || handler).await;
+
+            assert_eq!(polls, 1);
+            assert!(
+                matches!(result, Err(PackageError::Timeout(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_ready_on_its_first_poll_is_never_cut_off() {
+        let limit = Duration::from_millis(20);
+        for received in [Some(ago(limit * 2)), None] {
+            let result = handle_with_limit(limit, received, || async move {
+                if received.is_none() {
+                    std::thread::sleep(limit * 2);
+                }
+
+                Ok(())
+            })
+            .await;
+
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_yields_within_the_limit_succeeds() {
+        for received in [Some(Instant::now()), None] {
+            let result = handle_with_limit(Duration::from_secs(5), received, || async {
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+            .await;
+
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_handler_gets_only_what_is_left_of_the_limit() {
+        let received = ago(Duration::from_millis(900));
+
+        let result = handle_with_limit(Duration::from_secs(1), Some(received), || async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(())
+        })
+        .await;
+
+        assert!(
+            matches!(result, Err(PackageError::Timeout(_))),
+            "{result:?}"
+        );
     }
 }

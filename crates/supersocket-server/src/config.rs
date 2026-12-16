@@ -612,6 +612,7 @@ mod tests {
         assert_eq!(options.listeners[0].address, "127.0.0.1:4040");
         assert!(!options.listeners[0].no_delay);
         assert_eq!(options.listeners[0].backlog, 1024);
+        assert!(!options.listeners[0].reuse_port);
         assert_eq!(
             options.max_package_length,
             ServerOptions::default().max_package_length
@@ -715,6 +716,7 @@ mod tests {
             keepalive = "1m"
             socket_receive_buffer_size = 262144
             socket_send_buffer_size = "131072"
+            reuse_port = "true"
 
             [listeners.tls]
             cert = "cert.pem"
@@ -729,6 +731,7 @@ mod tests {
         assert_eq!(listener.keepalive, Some(Duration::from_secs(60)));
         assert_eq!(listener.socket_receive_buffer_size, Some(262_144));
         assert_eq!(listener.socket_send_buffer_size, Some(131_072));
+        assert!(listener.reuse_port);
         let tls = listener.tls.as_ref().unwrap();
         assert_eq!(tls.client_ca.as_deref(), Some(Path::new("clients.pem")));
         assert!(tls.client_auth_optional);
@@ -748,6 +751,7 @@ mod tests {
             ("SUPERSOCKET__MAX_PACKAGE_LENGTH", "2048"),
             ("SUPERSOCKET__SEND_TIMEOUT", "3s"),
             ("SUPERSOCKET__LISTENERS__0__NO_DELAY", "true"),
+            ("SUPERSOCKET__LISTENERS__0__REUSE_PORT", "true"),
             ("SUPERSOCKET__LISTENERS__1__ADDRESS", "0.0.0.0:4041"),
             ("OTHER__NAME", "ignored"),
         ]
@@ -758,6 +762,8 @@ mod tests {
         assert_eq!(options.max_package_length, 2048);
         assert_eq!(options.send_timeout, Some(Duration::from_secs(3)));
         assert!(options.listeners[0].no_delay);
+        assert!(options.listeners[0].reuse_port);
+        assert!(!options.listeners[1].reuse_port);
         assert_eq!(options.listeners[1].address, "0.0.0.0:4041");
     }
 
@@ -765,12 +771,13 @@ mod tests {
     fn loads_json() {
         let path = write_temp(
             "options.json",
-            r#"{"name": "json", "listeners": [{"address": "[::1]:0"}]}"#,
+            r#"{"name": "json", "listeners": [{"address": "[::1]:0", "reuse_port": true}]}"#,
         );
         let options = ServerOptions::load_with_env(&path, "SUPERSOCKET", []).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(options.name, "json");
         assert_eq!(options.listeners[0].address, "[::1]:0");
+        assert!(options.listeners[0].reuse_port);
     }
 
     #[test]

@@ -808,6 +808,9 @@ where
         && (updates.is_some() || matches!(handling, PackageHandling::Concurrent { .. })))
     .then(|| close_token.child_token());
 
+    // Only the package decoded right after a read counts its handling time from that read:
+    // a package that was already buffered waited for earlier handlers.
+    let mut read_at = None;
     let reason = loop {
         // Recheck before decoding, including after an idle read and between buffered packages.
         // A handler keeps the deadline and scheduling mode it was dispatched with.
@@ -831,6 +834,9 @@ where
                 PackageHandling::Concurrent { max_in_flight } => max_in_flight,
             };
             if in_flight.len() >= capacity {
+                // Waiting on an earlier handler must not charge the buffered bytes.
+                read_at = None;
+
                 // Raising the limit must free a buffered package even if no handler finishes.
                 let changed = async {
                     if let Some(rx) = &mut updates {
@@ -885,9 +891,10 @@ where
                         read = catch_panic(filling) => read,
                     }
                 };
-                if let Err(reason) = received(session, read) {
-                    break reason;
-                }
+                read_at = match received(session, read) {
+                    Ok(time) => time,
+                    Err(reason) => break reason,
+                };
 
                 // EOF decoders can still produce a package that fills the last concurrent
                 // slot. Wake pending error replies before waiting for that slot again.
@@ -901,12 +908,14 @@ where
             }
         };
 
+        let package_read_at = read_at.take();
         match handling {
             PackageHandling::Serial => {
                 handle_package(
                     server,
                     session,
                     package,
+                    package_read_at,
                     server.scheduler.as_deref(),
                     None,
                     handler_timeout,
@@ -918,6 +927,8 @@ where
                     break cancelled_reason(server);
                 }
 
+                // A spawned handler can start long after the read, and must not be charged for
+                // that wait.
                 let (server, session) = (server.clone(), session.clone());
                 let read_done = read_done.clone();
                 in_flight.spawn(async move {
@@ -929,6 +940,7 @@ where
                         &server,
                         &session,
                         package,
+                        None,
                         server.scheduler.as_deref(),
                         read_done.as_ref(),
                         handler_timeout,
@@ -1005,7 +1017,7 @@ where
         tokio::select! {
             biased;
             () = close_token.cancelled() => return Err(cancelled_reason(server)),
-            () = handle_package(server, session, package, None, None, handler_timeout) => {}
+            () = handle_package(server, session, package, None, None, None, handler_timeout) => {}
             () = &mut timeout => return timed_out(session),
         }
     }
@@ -1021,20 +1033,18 @@ fn timed_out<S>(session: &Session<S>) -> Result<(), CloseReason> {
     Err(CloseReason::Timeout)
 }
 
-/// What a read means for the session: data arrived, or the reason to close it.
+/// What a read means for the session: when data arrived, `None` at the end of the stream, or
+/// the reason to close it.
 fn received<S>(
     session: &Session<S>,
     read: Result<Result<usize, ReadError>, String>,
-) -> Result<(), CloseReason> {
+) -> Result<Option<std::time::Instant>, CloseReason> {
     // A custom transport can panic in poll_read, including when a failed writer poisoned
     // the mutex shared by tokio::io::split. Still run the normal session cleanup.
     match read.map_err(reader_panicked)? {
         // The filter gets a chance to decode final packages before the session closes.
-        Ok(0) => Ok(()),
-        Ok(_) => {
-            session.touch();
-            Ok(())
-        }
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(session.touch())),
         Err(error) => {
             tracing::debug!(%error, "read failed");
             Err(CloseReason::SocketError)
@@ -1075,10 +1085,13 @@ fn cancelled_reason<P, S>(server: &ServerInner<P, S>) -> CloseReason {
     }
 }
 
+/// Handles `package` within the package handling timeout, which counts from `received` if
+/// given, and runs the error handler if that fails.
 async fn handle_package<P: Send + 'static, S: SessionState>(
     server: &ServerInner<P, S>,
     session: &Session<S>,
     package: P,
+    received: Option<std::time::Instant>,
     scheduler: Option<&dyn DynPackageHandlingScheduler<P, S>>,
     read_done: Option<&CancellationToken>,
     limit: Duration,
@@ -1091,10 +1104,10 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     let handled = match (scheduler, &server.on_error) {
         // Direct dispatch keeps the common path independent of context storage.
         (None, None | Some(ErrorHandler::Plain(_))) => {
-            handle_with_limit(limit, || handler.handle(session, package)).await
+            handle_with_limit(limit, received, || handler.handle(session, package)).await
         }
         (Some(scheduler), on_error) => {
-            handle_with_limit(limit, || {
+            handle_with_limit(limit, received, || {
                 if let Some(ErrorHandler::WithContext(capture)) = on_error {
                     request_error = Some(capture(&package));
                 }
@@ -1103,7 +1116,7 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
             .await
         }
         (None, Some(ErrorHandler::WithContext(capture))) => {
-            handle_with_limit(limit, || {
+            handle_with_limit(limit, received, || {
                 request_error = Some(capture(&package));
                 handler.handle(session, package)
             })
@@ -1142,6 +1155,10 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     }));
     let end = read_done.unwrap_or_else(|| session.close_token());
     let mut closed = pin!(end.cancelled());
+
+    // The reply has a limit of its own, from now: the handler's limit may already have counted
+    // from the read. With no std read time to start from, it uses Tokio's clock alone, so under a
+    // paused test clock even the reply's synchronous work takes no time.
     let started = Instant::now();
     let mut timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let action = poll_fn(|cx| {

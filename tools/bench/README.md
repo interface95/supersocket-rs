@@ -91,6 +91,16 @@ BENCH_THREADS=8 BENCH_WARMUP_SECONDS=15 target/release/pipeline \
 target/release/pipeline idle 127.0.0.1:4040 10000 <server-pid> <label>
 ```
 
+`run` prints its result as one JSON line. Besides the throughput, CPU, memory and latency fields
+that the report uses, it has the sampled latency's `mean_us`, `p10_us`, `p25_us`, `p75_us`,
+`p90_us` and `p95_us`; `latency_histogram_250us_doubling`, ten counts of the samples below
+250 µs, below 500 µs, below 1 ms and so on up to 64 ms, the last one for everything slower;
+`per_connection_requests`, the minimum, p1, p10, p50, p90, p99, maximum and coefficient of
+variation (`cv`) of the requests each connection completed, which tells whether all connections
+were served alike; `window_start_unix` and `window_end_unix`, the measurement window in Unix
+seconds; and `client_scheduler`, which is `null` unless [scheduler metrics](#scheduler-metrics)
+are on.
+
 ### Measurement and interpretation
 
 - The client establishes and names every session before warmup. After all warmup requests
@@ -116,6 +126,181 @@ target/release/pipeline idle 127.0.0.1:4040 10000 <server-pid> <label>
 The runner preserves raw JSON samples, version information, source hashes and individual server
 logs alongside `report.md`. Keep results from different hosts separate from the README's earlier
 Linux/Ryzen echo benchmark.
+
+## Tail latency with thousands of connections
+
+With thousands of busy connections, Tokio's default multi-thread runtime lets some of the requests
+wait for milliseconds. These results come from a Ryzen 9 9950X (bare metal, Ubuntu 24.04, Linux
+6.8), with the server pinned to 6 cores and `pipeline` running 16 threads on other cores, its own
+runtime set to `RT_MAX_IO_EVENTS=256` and `RT_MAX_IO_EVENTS_BUSY=61`. Every connection sends a
+32-byte ECHO and waits for the reply before it sends the next one (depth 1). Each case ran in 3
+alternating rounds; the table shows the medians. They were measured on 2026-12-16 at main commit
+`83664fd` with the changes that added these benchmark modes; the next main commit, `d58dc0f`, only
+moves an existing clock read under the send queue's lock. `multi_thread` is `bench_pipeline` on
+Tokio's multi-thread runtime, `percore` its `BENCH_RUNTIME=percore` mode, and .NET is SuperSocket
+2.1 on .NET 11.0.0. The last column compares requests per second.
+
+| Server | Connections | Requests/s | p50 µs | p99 µs | vs .NET |
+|---|---:|---:|---:|---:|---:|
+| multi_thread (default) | 100 | 1,101,355 | 89 | 155 | 1.30× |
+| percore | 100 | 1,317,223 | 74 | 132 | 1.56× |
+| .NET SuperSocket | 100 | 844,285 | 105 | 314 | 1.00× |
+| multi_thread | 1000 | 1,421,518 | 703 | 1,288 | 1.69× |
+| percore | 1000 | 1,436,069 | 702 | 823 | 1.71× |
+| .NET | 1000 | 841,354 | 1,160 | 1,900 | 1.00× |
+| multi_thread | 5000 | 1,264,842 | 850 | 15,071 | 2.06× |
+| multi_thread, `max_io_events_per_tick` 256, `max_io_events_per_busy_tick` 61 | 5000 | 1,045,578 | 4,766 | 5,554 | 1.70× |
+| percore (`SO_REUSEPORT`, one current-thread runtime per core) | 5000 | 1,108,081 | 4,490 | 5,058 | 1.80× |
+| raw Tokio, percore (`raw_server`) | 5000 | 1,443,429 | 3,440 | 4,152 | 2.35× |
+| .NET | 5000 | 614,071 | 7,831 | 13,448 | 1.00× |
+
+At 5,000 connections the default runtime's latency is bimodal: as the client's
+`latency_histogram_250us_doubling` shows, most requests take under a millisecond, but about 28%
+wait 8–16 ms, and they set the p99. The mean, 4.0 ms, is still half of SuperSocket's 8.1 ms. In
+this closed loop the mean latency is the number of connections divided by the throughput
+(5,000 / 1.26 M/s = 4.0 ms), so no setting lowers the mean without raising the throughput. The
+remedies below make the waits even instead: p50 rises toward the mean, p99 falls.
+
+The cause is how the runtime schedules a flood of ready connections. A busy worker polls the I/O
+driver after every 61 tasks (`event_interval`) and takes up to 1,024 ready events
+(`max_io_events_per_tick`). Each event wakes a connection's task into the worker's local queue,
+which holds 256 tasks. When that queue is full, Tokio moves half of it to the global queue. A busy
+worker takes a single task from the global queue only every few dozen polls, while each I/O poll
+refills its local queue with newly woken tasks, so the tasks moved there wait behind thousands of
+others. At 5,000 connections the server's `METRICS` lines showed about 2,500 overflows per second
+and about 4,000 tasks in the global queue. An earlier build of `bench_pipeline` that recorded
+Tokio's schedule latencies (Tokio's `schedule-latency` feature) put the p99 from waking a task to
+polling it at 15.2 ms, about the end-to-end p99. A server written directly on Tokio (`raw_server`)
+shows the same pattern, and a stronger client does not change it.
+
+Two remedies cut the p99 to about a third, at some cost in saturated throughput:
+
+- **Smaller I/O batches for busy workers**, with Tokio 1.54 or newer. A worker that still has
+  tasks to run takes at most 61 events, so the tasks they wake fit in its local queue; the other
+  events wait in the kernel until the next poll. The application stays as it is:
+
+  ```rust
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+      .enable_all()
+      .max_io_events_per_tick(256)
+      .max_io_events_per_busy_tick(61)
+      .build()?;
+  ```
+
+  At saturation, though, the workers kept only about 5.45 of the 6 cores busy.
+- **A thread per core**: a current-thread runtime and a server on each core, all listening on the
+  same port with `ListenOptions::reuse_port` (`SO_REUSEPORT`). The kernel spreads new connections
+  among them, and a connection stays on the thread that accepted it. There is no global queue to
+  overflow, and every core works. But each server has a session container of its own:
+  `Server::sessions()`, broadcasts, session keys and `max_connections` only cover that core's
+  sessions, and whatever all of them share, such as the session limit of `bench_pipeline`, must
+  be shared explicitly. Nor can a core with busier connections hand work to an idle one. Linux
+  spreads connections by a hash of their addresses, but macOS gives them all to one listener, so
+  measure this mode on Linux.
+
+### Reproduce
+
+```sh
+cargo build --release -p supersocket --example bench_pipeline
+cargo build --release -p supersocket-bench --bins
+ulimit -n 100000
+
+# One of the servers on CPUs 0-5: the default runtime, the smaller I/O batches or a thread per core.
+BENCH_THREADS=6 taskset -c 0-5 target/release/examples/bench_pipeline &
+# BENCH_THREADS=6 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 0-5 target/release/examples/bench_pipeline &
+# BENCH_THREADS=6 BENCH_RUNTIME=percore taskset -c 0-5 target/release/examples/bench_pipeline &
+server=$!
+
+# The client with 16 threads on 16 CPUs that share no core with the server's (here CPUs n and
+# n + 16 are the two threads of one core) and smaller I/O batches of its own; 100, 1,000 or
+# 5,000 connections.
+BENCH_THREADS=16 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 6-15,22-27 \
+  target/release/pipeline run 127.0.0.1:4040 5000 10 32 1 $server default-5000
+```
+
+Run every case three times, alternating the servers, and take the medians. For the .NET rows,
+start `dotnet tools/bench/dotnet/bin/Release/net11.0/PipelineBench.dll` the same way with
+`DOTNET_PROCESSOR_COUNT=6`. `bench_pipeline`, `raw_server` and `pipeline` all read the Tokio
+runtime settings `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
+`RT_MAX_IO_EVENTS_BUSY`; the comment at the top of `crates/supersocket/examples/bench_pipeline.rs`
+describes every variable.
+
+### Scheduler metrics
+
+Most of Tokio's scheduler counters belong to its unstable API. Build both binaries with
+`--cfg tokio_unstable`, in a target directory of their own so that the normal build stays as it
+is:
+
+```sh
+export RUSTFLAGS="--cfg tokio_unstable" CARGO_TARGET_DIR=target/unstable
+cargo build --release -p supersocket --example bench_pipeline
+cargo build --release -p supersocket-bench --bin pipeline --features schedule-latency
+```
+
+Then run them from `target/unstable/release` with `RT_METRICS=1`; this `bench_pipeline` build
+also takes `RT_DISABLE_LIFO=1`. Every 500 ms the server prints a `METRICS` line with the counters of all
+its runtimes and workers added up:
+
+| Field | Meaning |
+|---|---|
+| `t` | The time in Unix seconds; the client's result has its window as `window_start_unix` and `window_end_unix` |
+| `global` | Tasks in the global queue now |
+| `local` | Tasks in the workers' local queues now |
+| `overflow` | How often a full local queue moved half of its tasks to the global queue |
+| `steal` | Tasks that workers took from the queues of other workers |
+| `polls` | Tasks polled |
+| `busy` | Seconds that the workers spent running tasks, all of them together |
+| `io_ready` | Ready events from the I/O driver |
+| `remote` | Tasks woken from outside the runtime |
+
+Except for `t`, `global` and `local`, the fields count from the start, so the difference between
+two lines divided by the difference of their `t` is a rate; for `busy` it is the number of cores
+that the workers kept busy. A current-thread runtime never overflows or steals.
+
+The server does not record how long woken tasks wait to be polled. That needs Tokio's
+`schedule-latency` feature, and an example cannot tell whether a feature of its dependency is on.
+The end-to-end shape needs no unstable build at all: the client's
+`latency_histogram_250us_doubling` shows whether the latency is bimodal.
+
+With `RT_METRICS=1` the client adds `client_scheduler` to its result: the `overflow`, `steal` and
+`polls` of its own runtime during the window, and `schedule_latency_us`. That is `null` unless the
+client is built with the `schedule-latency` feature of `supersocket-bench`, which turns on Tokio's
+feature of that name: then its runtime records how long woken tasks wait to be polled, and
+`schedule_latency_us` has the `p50`, `p90`, `p99` and `p999` of that wait, each the upper bound of
+its bucket in microseconds (the buckets grow logarithmically from 1 µs to 200 ms; a quantile in the
+last bucket, which has no upper bound, is `null`). When these are high, the client delays the
+requests, not the server. Recording schedule latencies reads the clock whenever a task is woken and
+polled, so compare throughput only between runs with the same setting.
+
+### `raw_server`: Tokio without the framework
+
+`raw_server` serves the same protocol directly on Tokio: one task per connection reads, answers
+every complete line and writes the replies of one read with one call. It shows what the runtime
+and the kernel allow, and so what the framework costs. Sessions keep their name and ECHO count,
+so `pipeline` checks it like the other servers, but there is no middleware, session limit,
+timeout or graceful shutdown, and `run_pipeline.py` does not run it.
+
+```sh
+BENCH_THREADS=6 BENCH_RUNTIME=percore taskset -c 0-5 target/release/raw_server &
+BENCH_THREADS=16 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 6-15,22-27 \
+  target/release/pipeline run 127.0.0.1:4040 5000 10 32 1 $! raw-percore-5000
+```
+
+`BENCH_PORT`, `BENCH_THREADS` and `BENCH_RUNTIME` work as for `bench_pipeline`, and so do the
+runtime settings `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
+`RT_MAX_IO_EVENTS_BUSY`; `raw_server` ignores `RT_DISABLE_LIFO` and `RT_METRICS`. With
+`RAW_WRITER_TASK=1` the reading task queues the replies for a writer task of the connection, as
+the framework's send queue does; the difference to the default inline writes is the cost of that
+hand-over.
+
+### Why throughput is at most about twice .NET's
+
+In this loopback test, most of the work is the kernel's. `perf` puts about 80% of the Rust server's
+CPU time per request in the kernel's TCP and loopback code; user space takes about 1.0 µs per
+request, against about 4.2 µs for .NET. Both servers pay for the kernel's part (.NET somewhat
+more), and a leaner user space only shortens the rest: in the table above the framework serves 1.3
+to 2.1 times as many requests as .NET, and even `raw_server` only about 2.35 times at 5,000
+connections.
 
 ## Isolated Rust optimization experiments
 

@@ -21,7 +21,7 @@ supersocket-proto.workspace = true
 async-compression = { workspace = true, optional = true }
 bytes.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 
 [dev-dependencies]
 supersocket-proto = { workspace = true, features = ["codec"] }

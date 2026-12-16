@@ -1330,3 +1330,110 @@ async fn a_pending_error_reply_counts_synchronous_work_before_yielding() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_pending_handler_counts_synchronous_work_before_yielding() {
+    let (sender, mut errors) = mpsc::unbounded_channel();
+    let server = Server::builder(LineFilter::default)
+        .configure(|options| options.package_handling_timeout = Duration::from_millis(25))
+        .on_package(async |_, _| {
+            std::thread::sleep(Duration::from_millis(45));
+            tokio::task::yield_now().await;
+            Ok(())
+        })
+        .on_error(move |_, error| {
+            sender.send(error).unwrap();
+            std::future::ready(ErrorAction::Continue)
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (mut peer, stream) = tokio::io::duplex(128);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+
+    // The first package is decoded right after a read, the second from bytes already read.
+    peer.write_all(b"one\r\ntwo\r\n").await.unwrap();
+
+    for _ in 0..2 {
+        let error = timeout(WAIT, errors.recv()).await.unwrap().unwrap();
+        assert!(matches!(error, PackageError::Timeout(_)), "{error}");
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_buffered_package_is_not_charged_for_earlier_handlers() {
+    let server = Server::builder(LineFilter::default)
+        .configure(|options| options.package_handling_timeout = Duration::from_millis(300))
+        .on_package(async |session, package| {
+            // Each handler stays well within the limit, but not both together.
+            if package.text == "first" {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                std::thread::sleep(Duration::from_millis(120));
+                tokio::task::yield_now().await;
+            }
+
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+        .on_error(async |session, error| {
+            let _ = session.send(format!("{error}\r\n")).await;
+            ErrorAction::Continue
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (peer, stream) = tokio::io::duplex(128);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    let (reader, writer) = tokio::io::split(peer);
+    let mut client = Client::new(reader, writer);
+
+    // One write, so that the second package is decoded from bytes already read.
+    client.send(b"first\r\nsecond\r\n").await;
+
+    assert_eq!(client.line().await, "first");
+    assert_eq!(client.line().await, "second");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_serial_handler_counts_its_limit_from_the_read_that_completed_the_package() {
+    let server = Server::builder(LineFilter::default)
+        .configure(|options| {
+            options.package_handling = PackageHandling::Serial;
+            options.package_handling_timeout = Duration::from_millis(100);
+        })
+        .on_package(async |session, package| {
+            // Wait briefly, so that the handler does not finish on its first poll.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+        .on_error(async |session, error| {
+            let _ = session.send(format!("{error}\r\n")).await;
+            ErrorAction::Continue
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (peer, stream) = tokio::io::duplex(128);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    let (reader, writer) = tokio::io::split(peer);
+    let mut client = Client::new(reader, writer);
+
+    // The first read leaves the package incomplete for longer than the limit.
+    client.send(b"hal").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client.send(b"f\r\n").await;
+
+    assert_eq!(client.line().await, "half");
+    server.shutdown().await;
+}

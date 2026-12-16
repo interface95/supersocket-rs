@@ -36,7 +36,12 @@ pub struct ServerOptions {
     #[serde(deserialize_with = "lenient::usize")]
     pub receive_buffer_size: usize,
 
-    /// How long a handler may take for one package. Default: 30 seconds.
+    /// How long a handler may take for one package, including its synchronous work before it
+    /// first yields. With serial handling, the limit counts from the read that completed the
+    /// package. A package that was already buffered counts from when its handler starts, as do
+    /// concurrent handlers and packages handled before a
+    /// [required handshake](crate::ServerBuilder::require_handshake) completes. Default: 30
+    /// seconds.
     #[serde(with = "lenient::duration")]
     pub package_handling_timeout: Duration,
 
@@ -249,8 +254,8 @@ pub struct ListenOptions {
     /// `ListenOptions.Path`; Unix only. A socket file left behind by an earlier run is removed
     /// before binding; one that another process still serves is not, and binding fails with
     /// `AddrInUse`. The file is removed again when the listener closes. The TCP settings
-    /// (`no_delay`, `keepalive` and the socket buffer sizes) do not apply; TLS and the PROXY
-    /// protocol do. Default: none.
+    /// (`no_delay`, `keepalive`, the socket buffer sizes and `reuse_port`) do not apply; TLS and
+    /// the PROXY protocol do. Default: none.
     #[serde(default, deserialize_with = "lenient::option_path")]
     pub path: Option<PathBuf>,
 
@@ -278,6 +283,15 @@ pub struct ListenOptions {
     #[serde(default, deserialize_with = "lenient::option_u32")]
     pub socket_send_buffer_size: Option<u32>,
 
+    /// Whether to set `SO_REUSEPORT` before binding, so that several sockets can listen on the
+    /// same TCP address. Every socket that shares the address must set it. For a thread-per-core
+    /// server, run one server per current-thread runtime on the same address: each keeps its own
+    /// sessions, and the kernel spreads new connections among them (Linux balances them; other
+    /// systems may not). Unix only, except Solaris, illumos, Cygwin and NuttX; ignored on other
+    /// platforms and for Unix socket listeners. Default: `false`.
+    #[serde(default, deserialize_with = "lenient::bool")]
+    pub reuse_port: bool,
+
     /// Whether connections start with a PROXY protocol header, version 1 or 2, as they do behind
     /// HAProxy, nginx or an AWS Network Load Balancer configured to send one. The header tells
     /// the client's address, which [`Session::remote_addr`](crate::Session::remote_addr) then
@@ -302,6 +316,7 @@ impl ListenOptions {
             keepalive: None,
             socket_receive_buffer_size: None,
             socket_send_buffer_size: None,
+            reuse_port: false,
             proxy_protocol: false,
             tls: None,
         }

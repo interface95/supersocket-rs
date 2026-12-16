@@ -1,9 +1,9 @@
 use std::{
     fmt,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Mutex,
         atomic::{AtomicU8, Ordering},
@@ -16,7 +16,8 @@ use bytes::BytesMut;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::{Notify, watch},
-    time::Instant,
+    task::coop::{Unconstrained, unconstrained},
+    time::{Instant, Sleep},
 };
 
 /// Data waiting to be sent on a connection.
@@ -433,9 +434,10 @@ impl<T: Clone> SendQueue<T> {
     }
 
     /// Writes queued data to `writer` until the queue is closed and empty, then shuts `writer`
-    /// down, unless the queue was [detached](Self::detach). A write that does not finish within
-    /// `send_timeout` fails with [`ErrorKind::TimedOut`](io::ErrorKind::TimedOut). The queue is
-    /// closed when this returns, whether it succeeded or not.
+    /// down, unless the queue was [detached](Self::detach). A batch that cannot be written at
+    /// once must finish within `send_timeout` of that first attempt, or the writer fails with
+    /// [`ErrorKind::TimedOut`](io::ErrorKind::TimedOut). The queue is closed when this returns,
+    /// whether it succeeded or not.
     ///
     /// Each written batch is freed, so an idle connection holds no send buffer.
     pub async fn run_writer<W: AsyncWrite + Unpin>(
@@ -505,25 +507,34 @@ impl<T: Clone> SendQueue<T> {
                 Pin::new(&mut writer).poll_flush(cx)
             });
             let written = if let (Some(live), Some(options)) = (&self.live, &mut options) {
-                let started = Instant::now();
-                let mut write = std::pin::pin!(write);
-                let mut timeout = std::pin::pin!(self.wait_timeout(started, options, live.limits));
+                let mut write = pin!(write);
+                let mut options = Some(&mut *options);
+                let mut timeout = pin!(None);
                 poll_fn(|cx| {
                     if let Poll::Ready(output) = write.as_mut().poll(cx) {
                         return Poll::Ready(output);
                     }
 
+                    if timeout.is_none() {
+                        let rx = options.take().expect("armed once");
+                        timeout.set(Some(unconstrained(self.wait_timeout(
+                            Instant::now(),
+                            rx,
+                            live.limits,
+                        ))));
+                    }
+
                     timeout
                         .as_mut()
+                        .as_pin_mut()
+                        .expect("the timer is armed")
                         .poll(cx)
                         .map(|()| Err(io::ErrorKind::TimedOut.into()))
                 })
                 .await
             } else {
                 match send_timeout {
-                    Some(limit) => tokio::time::timeout(limit, write)
-                        .await
-                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                    Some(limit) => write_within(limit, write).await,
                     None => write.await,
                 }
             };
@@ -574,6 +585,35 @@ impl<T: Clone> SendQueue<T> {
             }
         }
     }
+}
+
+/// Like `tokio::time::timeout`, but the timer starts only once `write` has to wait, so a write
+/// that finishes on its first poll never reads the clock. The timer is always polled outside the
+/// coop budget, so it fires even while the write uses up the budget on every poll.
+async fn write_within(
+    limit: Duration,
+    write: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let mut write = pin!(write);
+    let mut timer = pin!(None::<Unconstrained<Sleep>>);
+    poll_fn(|cx| {
+        // Poll the write before the timer, as tokio::time::timeout does.
+        if let Poll::Ready(written) = write.as_mut().poll(cx) {
+            return Poll::Ready(written);
+        }
+
+        // A write that keeps making progress can use up the coop budget on every poll, and a
+        // timer polled without budget never fires. tokio::time::timeout polls its timer outside
+        // the budget only when the inner future used it up during that poll; this one always
+        // does, so a passed deadline wins even when the task starts without budget.
+        if timer.is_none() {
+            timer.set(Some(unconstrained(tokio::time::sleep(limit))));
+        }
+
+        let sleep = timer.as_mut().as_pin_mut().expect("the timer is armed");
+        sleep.poll(cx).map(|()| Err(io::ErrorKind::TimedOut.into()))
+    })
+    .await
 }
 
 impl<T: Clone> fmt::Debug for SendQueue<T> {
@@ -1306,5 +1346,67 @@ mod tests {
         let error = task.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(queue.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_write_that_has_to_wait_finishes_within_the_limit() {
+        let (writer, mut reader) = tokio::io::duplex(16);
+        let queue = Arc::new(SendQueue::new(1024));
+        let task = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.run_writer(writer, Some(Duration::from_secs(5))).await }
+        });
+
+        // The pipe takes 16 bytes at a time, so the write waits for the reader repeatedly.
+        queue.send(&[b'x'; 256]).await.unwrap();
+        queue.close();
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+
+        task.await.unwrap().unwrap();
+        assert_eq!(received, [b'x'; 256]);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_uses_up_the_coop_budget_still_times_out() {
+        // Never finishes, and waits only because the task ran out of budget on each poll.
+        let write = async {
+            loop {
+                tokio::task::coop::consume_budget().await;
+            }
+        };
+
+        // Real time: the timer must fire although the write never leaves it any budget.
+        let written = tokio::time::timeout(
+            Duration::from_secs(5),
+            write_within(Duration::from_millis(50), write),
+        )
+        .await
+        .expect("a write that uses up the coop budget must still time out");
+
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn writes_that_finish_at_once_start_no_timer() {
+        // Creating a timer panics on a runtime without a time driver.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (writer, mut reader) = tokio::io::duplex(1024);
+            let queue = SendQueue::new(1024);
+            queue.send(b"at once").await.unwrap();
+            queue.close();
+
+            queue
+                .run_writer(writer, Some(Duration::from_secs(5)))
+                .await
+                .unwrap();
+
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"at once");
+        });
     }
 }
