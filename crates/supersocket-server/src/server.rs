@@ -985,15 +985,17 @@ impl<P, S> ServerInner<P, S> {
     /// the workers, and a future that is kept but no longer polled must not keep them alive.
     ///
     /// The lease comes from the pool, not from the server's own lease, so it does not depend on
-    /// what the server is doing: a server that is idle or starting has no lease to share, and
-    /// may be running by the time this caller shuts it down. `finish_shutdown` takes the pool
-    /// handle and publishes `Stopped` under the lifecycle lock held here, so a caller on a
-    /// worker either asks the pool or learns that the server has stopped. A start that rolls
-    /// back releases its lease under the same lock, so the server never gives up a lease of its
-    /// own while a caller is here. The pool refuses once the workers have been told to stop,
-    /// which takes a server without a lease of its own, idle or rolled back; nothing can keep
-    /// the caller's task then. This runs before every poll, because a future can be handed from
-    /// one task to another between two polls.
+    /// what the server is doing: an idle server has no lease to share, a starting one keeps its
+    /// own inside `start`, and either may be running by the time this caller shuts it down.
+    /// `finish_shutdown` takes the pool handle and publishes `Stopped` under the lifecycle lock
+    /// held here, so a caller on a worker either asks the pool or learns that the server has
+    /// stopped. A start takes its lease under the same lock, before its startup token exists,
+    /// and one that rolls back releases it under that lock after the token. So whenever a
+    /// shutdown may have to wait, the server holds a lease of its own and a caller here gets
+    /// one. The pool refuses once the workers have been told to stop, which takes a server
+    /// without a lease: idle, or with a start that has failed. Its shutdown then has nothing to
+    /// wait for but another caller that is finishing it. This runs before every poll, because a
+    /// future can be handed from one task to another between two polls.
     fn follow_shutdown_caller(&self, held: &mut Option<Lease>) -> bool {
         let released = {
             let lifecycle = self.info.lifecycle.lock().unwrap();
@@ -1459,24 +1461,25 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         // Shutdown must wait for synchronous startup, including rollback and the registration
         // of listener tasks. Never hold the lifecycle lock while calling application code.
-        let (startup, listeners) = {
+        let (startup, listeners, pool, mut lease) = {
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
             let Lifecycle::Idle(listeners) = &mut *lifecycle else {
                 return Err(Error::AlreadyStarted);
             };
 
+            // The lease comes first, under the lock: from the moment the startup token exists
+            // a `shutdown` may wait for it, and a caller on a worker takes its own lease only
+            // while the workers have not been told to stop. Without a lease the server stays
+            // idle. A start that fails gives the lease up at the end of its rollback.
+            let pool = server.worker_pool.lock().unwrap().clone();
+            let lease = pool.as_ref().map(WorkerPool::lease).transpose()?;
             let listeners = std::mem::take(listeners);
             *lifecycle = Lifecycle::Starting;
-            (server.tracker.token(), listeners)
+            (server.tracker.token(), listeners, pool, lease)
         };
 
-        let pool = server.worker_pool.lock().unwrap().clone();
-        // Outlives `prepare`: a start that fails gives its lease up only at the end of its
-        // rollback.
-        let mut lease = None;
         let mut started = 0;
         let mut prepare = || {
-            lease = pool.as_ref().map(WorkerPool::lease).transpose()?;
             let bound = server
                 .endpoints
                 .iter()
@@ -1565,19 +1568,28 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                     server.shutdown_middleware(middleware.as_ref());
                 }
 
-                {
+                let interrupted = {
                     let mut lifecycle = server.info.lifecycle.lock().unwrap();
                     if matches!(*lifecycle, Lifecycle::Starting) {
                         *lifecycle = Lifecycle::Idle(listeners);
+                        None
+                    } else {
+                        Some(listeners)
                     }
-                }
+                };
+
+                // A shutdown that interrupted this start waits for the startup token, and with
+                // it for everything this start still holds, as it would at the end of this
+                // function.
+                drop(pool);
+                drop(interrupted);
+                drop(startup);
 
                 // A task on a worker that awaits the shutdown of this server takes a lease of
                 // its own, and until it has one this lease may be all that keeps the workers
                 // running. So it goes last: after the startup token, for which such a task
                 // waits, and under the lifecycle lock, which a caller holds while it takes its
                 // lease.
-                drop(startup);
                 let lifecycle = server.info.lifecycle.lock().unwrap();
                 drop(lease);
                 drop(lifecycle);
@@ -1796,10 +1808,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// callback of this server must not await it: it would wait for itself. Start a task for it
     /// instead, with `tokio::spawn`. Such a task may run anywhere, a worker of the server's
     /// [`WorkerPool`] included: while it waits there it keeps the pool's threads running, so it
-    /// is resumed before they stop. Two things are beyond it: threads that had already been
-    /// told to stop when the task was polled, because the pool was closed or dropped and
-    /// nothing used it any more, and the death of the thread the task is on. A future that was
-    /// last polled on a worker keeps the pool's threads alive until it completes or is dropped.
+    /// is resumed before they stop. Two things are beyond it. A pool that is closed or dropped
+    /// while nothing uses it, neither a starting or running server nor a detached connection,
+    /// stops its threads at once: the server still stops, but a task on those threads may not
+    /// get to see it. And the thread the task is on may die. A future that was last polled on a
+    /// worker keeps the pool's threads alive until it completes or is dropped.
     pub async fn shutdown(&self) {
         let server = &self.inner;
         if !server.uses_worker_pool {

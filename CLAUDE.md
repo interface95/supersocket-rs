@@ -172,15 +172,17 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
   turn with `next_worker`. Do not read the position and advance it in two steps: listeners that
   are polled at the same time would put two connections on one turn.
 - Lifetime (`worker_pool.rs`): workers stop when the pool is closed or its last handle is dropped
-  **and** no `Lease` is left. `Server::start` takes a lease before it binds or starts anything
-  and checks the pool again (`check_usable`) after the startup callbacks, just before `Running`
-  (`Error::WorkerPool` if the pool is closed or failed). A start that fails keeps its lease to
-  the end of its rollback and releases it after the startup token, under the lifecycle lock: a
-  `shutdown()` caller on a worker may be taking its own lease, or waiting for that token, and
-  this lease may be all that keeps the workers running. `finish_shutdown` releases the lease
-  together with the server's pool handle. A session on a worker (`on_worker` in `connection.rs`)
-  clones that lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A
-  server never closes a pool.
+  **and** no `Lease` is left. `Server::start` takes a lease in the critical section that
+  publishes `Starting`, before the startup token exists (`Error::WorkerPool` and still `Idle` if
+  the pool is closed or failed), and checks the pool again (`check_usable`) after the startup
+  callbacks, just before `Running`. A start that fails drops what it still owns (its pool
+  handle, the listeners of an interrupted start), then the startup token, and releases its
+  lease last, under the lifecycle lock: a `shutdown()` caller on a worker may be taking its own
+  lease, or waiting for that token, and this lease may be all that keeps the workers running.
+  So whenever a shutdown may have to wait, the server holds a lease. `finish_shutdown` releases
+  the lease together with the server's pool handle. A session on a worker (`on_worker` in
+  `connection.rs`) clones that lease into each half it hands to `Session::detach` (`LeasedIo` in
+  `session.rs`). A server never closes a pool.
 - Failure: `supervise_worker_pool` holds only a `Weak<ServerInner>` and the pool's failed token,
   is not tracked by the server, and calls `shutdown` when a worker dies. It runs until
   `finish_shutdown` (its stop token belongs to `ActiveRuntime`, not to `server.shutdown`), so a
@@ -190,15 +192,15 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
 - Shutdown of a server with a pool spawns finalization on the runtime that started it
   (`ActiveRuntime`), never on a worker. `FinalizeGuard` runs `finish_shutdown` even if that task
   is dropped. A `shutdown()` future holds a lease of its own while it is polled on a worker of
-  the server's pool, so the task is resumed before the workers stop (unless they had been told
-  to stop before that poll, or its worker dies), and holds none while it is polled anywhere
-  else: a future that is kept but no longer polled must not keep the pool alive.
-  `follow_shutdown_caller` decides this before every poll, since a future can be handed to
-  another task between polls, under the lifecycle lock in which `finish_shutdown` takes the
-  server's pool handle and publishes `Stopped`. The lease comes from the pool
-  (`WorkerPool::lease_on_worker`, which also works on a closed pool until the workers are told to
-  stop), not from the server's lease: an idle or starting server has none to share, and may be
-  running by the time the same poll shuts it down.
+  the server's pool, so the task is resumed before the workers stop (unless the pool is closed
+  or dropped while nothing uses it, in which case the server still reaches `Stopped`, or its
+  worker dies), and holds none while it is polled anywhere else: a future that is kept but no
+  longer polled must not keep the pool alive. `follow_shutdown_caller` decides this before every
+  poll, since a future can be handed to another task between polls, under the lifecycle lock in
+  which `finish_shutdown` takes the server's pool handle and publishes `Stopped`. The lease
+  comes from the pool (`WorkerPool::lease_on_worker`, which also works on a closed pool until
+  the workers are told to stop), not from the server's lease: an idle server has none to share,
+  and may be running by the time the same poll shuts it down.
 - The runtime that started the server must outlive it. If it is dropped first, the supervisor's
   `Orphaned` guard cancels the server's shutdown token, so sessions on workers close instead of
   keeping the server and the pool alive; a later `shutdown()` still reaches `Stopped`. The guard

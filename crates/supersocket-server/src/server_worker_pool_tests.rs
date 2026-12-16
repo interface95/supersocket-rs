@@ -2175,3 +2175,177 @@ async fn a_shutdown_caller_on_a_worker_has_its_lease_before_the_server_has_one()
 
     assert_eq!(status, ServerStatus::Stopped);
 }
+
+/// A listener whose destruction the test can hold.
+struct HeldDrop(Gate);
+
+impl Listener for HeldDrop {
+    fn local_addr(&self) -> ListenAddr {
+        ListenAddr::Other("held".into())
+    }
+
+    async fn accept(&mut self) -> io::Result<Option<(BoxStream, ConnectionInfo)>> {
+        std::future::pending().await
+    }
+}
+
+impl Drop for HeldDrop {
+    fn drop(&mut self) {
+        self.0.hold();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_that_interrupts_a_start_waits_for_its_listeners_to_be_dropped() {
+    let (start_gate, mut start_reached, start_pass) = Gate::new();
+    let (drop_gate, mut drop_reached, drop_pass) = Gate::new();
+    let server = Server::builder(LineFilter::default)
+        .middleware(PausedStart {
+            start: start_gate,
+            rollback: None,
+        })
+        .listener(HeldDrop(drop_gate))
+        .build()
+        .expect("server builds");
+    let starting = server.clone();
+    let start = tokio::task::spawn_blocking(move || starting.start());
+    timeout(TIMEOUT, start_reached.recv())
+        .await
+        .expect("the start never reached the middleware")
+        .expect("the start never reached the middleware");
+
+    // The shutdown finds the server starting and waits for the start to give up.
+    let waiter = server.clone();
+    let (polled_tx, polled_rx) = oneshot::channel();
+    let (done_tx, mut done_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        await_after_registered(waiter.shutdown(), polled_tx).await;
+        let _ = done_tx.send(waiter.status());
+    });
+    timeout(TIMEOUT, polled_rx)
+        .await
+        .expect("the shutdown was never polled")
+        .expect("the shutdown was dropped");
+    start_pass
+        .send(())
+        .expect("the start left the middleware early");
+    timeout(TIMEOUT, drop_reached.recv())
+        .await
+        .expect("the interrupted start never dropped its listener")
+        .expect("the interrupted start never dropped its listener");
+
+    // The listener is still being dropped, so the shutdown must still be waiting.
+    let early = timeout(Duration::from_millis(200), &mut done_rx).await;
+
+    assert!(
+        early.is_err(),
+        "shutdown returned while a listener of the start it interrupted was still being dropped"
+    );
+    drop_pass.send(()).expect("the listener was dropped early");
+    let started = timeout(TIMEOUT, start)
+        .await
+        .expect("start did not return")
+        .expect("start panicked");
+
+    assert!(
+        matches!(started, Err(Error::NotRunning)),
+        "a shutdown during startup must fail the start, got {started:?}"
+    );
+    let status = timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the shutdown never finished")
+        .expect("the shutdown was dropped");
+    assert_eq!(status, ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_closed_under_a_start_and_a_shutdown_caller_on_a_worker_leaves_the_server_stopped() {
+    let pool = WorkerPool::new(1).expect("pool builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .build()
+        .expect("server builds");
+
+    // A thread of its own holds the server's pool handle, which both a start and a shutdown
+    // caller on a worker lock on their way.
+    let holding = server.clone();
+    let (held_tx, held_rx) = oneshot::channel();
+    let (unlock_tx, unlock_rx) = std_mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        let handle = holding.inner.worker_pool.lock().unwrap();
+        let _ = held_tx.send(());
+        let _ = unlock_rx.recv();
+        drop(handle);
+    });
+    timeout(TIMEOUT, held_rx)
+        .await
+        .expect("the pool handle was never locked")
+        .expect("the pool handle was never locked");
+
+    // The start gets as far as the pool handle: it has announced itself or holds the lifecycle
+    // lock, but has no lease yet.
+    let starting = server.clone();
+    let start = tokio::task::spawn_blocking(move || starting.start());
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match server.inner.info.lifecycle.try_lock() {
+            Ok(lifecycle) if !matches!(*lifecycle, Lifecycle::Starting) => {}
+            _ => break,
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the start never reached the pool handle"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+
+    // A task on the worker asks for the shutdown and stops behind the same locks, in the
+    // middle of its first poll.
+    let waiter = server.clone();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    pool.spawn_on(0, async move {
+        let _ = entered_tx.send(());
+        waiter.shutdown().await;
+        let _ = done_tx.send(waiter.status());
+    })
+    .expect("spawn_on succeeds");
+    timeout(TIMEOUT, entered_rx)
+        .await
+        .expect("the worker never ran the task")
+        .expect("the worker dropped the task");
+    let deadline = Instant::now() + TIMEOUT;
+    while server.inner.info.lifecycle.try_lock().is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "neither the start nor the shutdown caller took the lifecycle lock"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+
+    // Nothing holds a lease, so closing the pool tells the workers to stop.
+    assert_eq!(pool.lease_count(), 0);
+    pool.close();
+    unlock_tx
+        .send(())
+        .expect("the pool handle was unlocked early");
+    holder
+        .join()
+        .expect("the thread holding the pool handle panicked");
+    let started = timeout(TIMEOUT, start)
+        .await
+        .expect("start did not return")
+        .expect("start panicked");
+
+    assert!(
+        matches!(started, Err(Error::WorkerPool(WorkerPoolError::Closed))),
+        "a closed pool must fail the start, got {started:?}"
+    );
+    let status = timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the shutdown on the worker never finished")
+        .expect("the workers stopped with the shutdown caller on one of them still waiting");
+    assert_eq!(status, ServerStatus::Stopped);
+    assert_eq!(server.status(), ServerStatus::Stopped);
+}
