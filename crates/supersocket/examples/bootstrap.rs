@@ -1,24 +1,25 @@
-//! Start named servers from a file and manage them while they serve clients.
+//! Start named servers from the working directory's `servers.toml` or an explicit file.
+//! Edit the file to reload it, or manage instances from the console.
 //!
 //! ```sh
 //! cargo run --example bootstrap --features config
-//! cargo run --example bootstrap --features config -- /path/to/servers.json
+//! cargo run --example bootstrap --features config -- crates/supersocket/examples/servers.json
 //! ```
 //!
 //! Connect a client to port 4040, then type `send "first" hello` in the server console.
 
-use std::{io, path::PathBuf};
+use std::io;
 
-use supersocket::{ServerHost, prelude::*, shutdown_signal};
+use supersocket::{BootstrapError, ListenOptions, ServerHost, prelude::*, shutdown_signal};
 use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/servers.toml"));
-    let host = Bootstrap::load(path)?
+    let bootstrap = match std::env::args_os().nth(1) {
+        Some(path) => Bootstrap::load(path)?,
+        None => Bootstrap::load_default()?,
+    };
+    let host = bootstrap
         .register("echo", || {
             Server::builder(LineFilter::default).on_package(async |session, package| {
                 session.send(format!("{}\r\n", package.text)).await?;
@@ -36,7 +37,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn status(host: &ServerHost) {
-    for server in host.servers() {
+    let servers = host.servers();
+    if servers.is_empty() {
+        println!("No servers");
+    }
+
+    for server in servers {
         let addresses = server
             .addresses()
             .iter()
@@ -64,7 +70,6 @@ async fn console(host: &ServerHost) -> io::Result<()> {
         }
     });
 
-    const HELP: &str = r#"status | send "NAME" MESSAGE | drain NAME | stop NAME | quit"#;
     println!("{HELP}");
     let signal = shutdown_signal();
     tokio::pin!(signal);
@@ -73,56 +78,99 @@ async fn console(host: &ServerHost) -> io::Result<()> {
             result = &mut signal => return result,
             Some(line) = input.recv() => line?,
         };
-        let (command, args) = line.split_once(' ').unwrap_or((&line, ""));
-        let (name, text) = match command {
-            "status" => {
-                status(host);
-                continue;
-            }
-            "quit" => return Ok(()),
-            "send" => parse_send(args).unwrap_or_default(),
-            _ => (args, ""),
-        };
-        let Some(server) = host.get(name) else {
-            eprintln!("Check the server name and command. {HELP}");
-            continue;
-        };
+        if line == "quit" {
+            return Ok(());
+        }
 
-        match command {
-            "drain" => server.stop_accepting(),
-            "stop" => server.shutdown().await,
-            "send" => {
-                let echo = server
-                    .as_server::<TextPackage, ()>()
-                    .expect("registered echo");
-                let message = format!("{text}\r\n");
-                let sessions = echo.info().sessions().all();
-                let queued = sessions
-                    .iter()
-                    .filter(|s| s.try_send(&message).is_ok())
-                    .count();
-                println!("Queued for {queued}/{} sessions", sessions.len());
-            }
-            _ => eprintln!("Check the server name and command. {HELP}"),
+        if let Err(error) = execute(host, &line).await {
+            eprintln!("Command failed. {error}");
         }
     }
 }
 
+const HELP: &str = r#"status | reload | add "NAME" ADDRESS | remove NAME | send "NAME" MESSAGE | drain NAME | stop NAME | quit"#;
+
+async fn execute(host: &ServerHost, line: &str) -> Result<(), BootstrapError> {
+    let (command, args) = line.split_once(' ').unwrap_or((line, ""));
+    match command {
+        "reload" => host.reload().await?,
+        "add" => {
+            let Some((name, address)) = parse_target(args) else {
+                eprintln!("{HELP}");
+                return Ok(());
+            };
+
+            let options = ServerOptions {
+                name: name.into(),
+                listeners: vec![ListenOptions::new(address)],
+                ..ServerOptions::default()
+            };
+            host.add("echo", options).await?;
+        }
+        "remove" => {
+            if !host.remove(args).await? {
+                eprintln!("Unknown server");
+            }
+        }
+        "send" => {
+            let (name, text) = parse_target(args).unwrap_or_default();
+            let Some(server) = host.get(name) else {
+                eprintln!("Check the server name and command. {HELP}");
+                return Ok(());
+            };
+
+            let echo = server
+                .as_server::<TextPackage, ()>()
+                .expect("registered echo");
+            let message = format!("{text}\r\n");
+            let sessions = echo.info().sessions().all();
+            let queued = sessions
+                .iter()
+                .filter(|s| s.try_send(&message).is_ok())
+                .count();
+            println!("Queued for {queued}/{} sessions", sessions.len());
+            return Ok(());
+        }
+        "drain" | "stop" => {
+            let Some(server) = host.get(args) else {
+                eprintln!("Unknown server");
+                return Ok(());
+            };
+
+            if command == "drain" {
+                server.stop_accepting();
+            } else {
+                server.shutdown().await;
+            }
+
+            return Ok(());
+        }
+        "status" => {}
+        _ => {
+            eprintln!("{HELP}");
+            return Ok(());
+        }
+    }
+
+    status(host);
+    Ok(())
+}
+
 // A quoted target separates the entire name from the message, even for "first" and "first team".
-fn parse_send(args: &str) -> Option<(&str, &str)> {
+fn parse_target(args: &str) -> Option<(&str, &str)> {
     let (name, rest) = args.strip_prefix('"')?.split_once('"')?;
     Some((name, rest.strip_prefix(' ')?))
 }
 
 #[test]
 fn console_does_not_send_to_a_prefix_of_the_instance_name() {
-    assert_eq!(parse_send("first team hello"), None);
+    assert_eq!(parse_target("first team hello"), None);
     assert_eq!(
-        parse_send(r#""first team" hello"#),
+        parse_target(r#""first team" hello"#),
         Some(("first team", "hello"))
     );
     assert_eq!(
-        parse_send(r#""first" team hello"#),
+        parse_target(r#""first" team hello"#),
         Some(("first", "team hello"))
     );
 }

@@ -79,7 +79,9 @@ impl ServerOptions {
         prefix: &str,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> Result<Self, ConfigError> {
-        let value = load_value(path.as_ref(), prefix, vars)?;
+        let path = path.as_ref();
+        let mut value = parse_value(path, &read_file(path)?)?;
+        apply_env(&mut value, &env_overrides(prefix, vars)?)?;
         let options: Self = serde_json::from_value(value)
             .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         options.validated()
@@ -99,18 +101,53 @@ impl ServerOptions {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ServerConfig {
     pub(crate) server_type: String,
     pub(crate) options: ServerOptions,
 }
 
-pub(crate) fn load_servers(
-    path: &Path,
-    prefix: &str,
-    vars: impl IntoIterator<Item = (String, String)>,
-) -> Result<Vec<ServerConfig>, ConfigError> {
-    let Value::Object(mut root) = load_value(path, prefix, vars)? else {
+/// A stable filename and the overrides captured when loading the host.
+pub(crate) struct ConfigSource {
+    path: PathBuf,
+    overrides: Vec<EnvOverride>,
+}
+
+impl ConfigSource {
+    pub(crate) fn new(
+        path: &Path,
+        prefix: &str,
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, ConfigError> {
+        // Resolve the working directory once but follow symlinks anew on each read.
+        let path = std::path::absolute(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        Ok(Self {
+            path,
+            overrides: env_overrides(prefix, vars)?,
+        })
+    }
+
+    pub(crate) fn read(&self) -> Result<String, ConfigError> {
+        read_file(&self.path)
+    }
+
+    pub(crate) fn parse(&self, text: &str) -> Result<Vec<ServerConfig>, ConfigError> {
+        let mut value = parse_value(&self.path, text)?;
+
+        // Never synthesize a missing list from overrides while the file is being written.
+        if value.get("servers").is_some_and(Value::is_array) {
+            apply_env(&mut value, &self.overrides)?;
+        }
+
+        parse_servers(value)
+    }
+}
+
+fn parse_servers(value: Value) -> Result<Vec<ServerConfig>, ConfigError> {
+    let Value::Object(mut root) = value else {
         return Err(ConfigError::Invalid(
             "expected an object containing `servers`".into(),
         ));
@@ -120,10 +157,6 @@ pub(crate) fn load_servers(
     };
     if let Some(field) = root.keys().next() {
         return Err(ConfigError::Invalid(format!("unknown field `{field}`")));
-    }
-
-    if entries.is_empty() {
-        return Err(ConfigError::Invalid("`servers` cannot be empty".into()));
     }
 
     let mut names = HashSet::new();
@@ -169,29 +202,23 @@ pub(crate) fn load_servers(
     Ok(servers)
 }
 
-fn load_value(
-    path: &Path,
-    prefix: &str,
-    vars: impl IntoIterator<Item = (String, String)>,
-) -> Result<Value, ConfigError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+fn read_file(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.to_owned(),
         source,
-    })?;
+    })
+}
+
+fn parse_value(path: &Path, text: &str) -> Result<Value, ConfigError> {
     let parse_error = |message: String| ConfigError::Parse {
         path: path.to_owned(),
         message,
     };
-    let mut value: Value = match path.extension().and_then(|extension| extension.to_str()) {
-        Some("toml") => toml::from_str(&text).map_err(|error| parse_error(error.to_string()))?,
-        Some("json") => {
-            serde_json::from_str(&text).map_err(|error| parse_error(error.to_string()))?
-        }
-        _ => return Err(ConfigError::UnsupportedFormat(path.to_owned())),
-    };
-
-    apply_env(&mut value, prefix, vars)?;
-    Ok(value)
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("toml") => toml::from_str(text).map_err(|error| parse_error(error.to_string())),
+        Some("json") => serde_json::from_str(text).map_err(|error| parse_error(error.to_string())),
+        _ => Err(ConfigError::UnsupportedFormat(path.to_owned())),
+    }
 }
 
 /// Keeps the variables whose name and value are valid UTF-8. A variable with the prefix whose
@@ -220,11 +247,16 @@ pub(crate) fn utf8_env_vars(
     Ok(utf8)
 }
 
-fn apply_env(
-    root: &mut Value,
+struct EnvOverride {
+    name: String,
+    segments: Vec<String>,
+    value: Value,
+}
+
+fn env_overrides(
     prefix: &str,
     vars: impl IntoIterator<Item = (String, String)>,
-) -> Result<(), ConfigError> {
+) -> Result<Vec<EnvOverride>, ConfigError> {
     let prefix = format!("{}__", prefix.to_ascii_uppercase());
     let mut overrides = Vec::new();
     for (name, raw) in vars {
@@ -242,16 +274,29 @@ fn apply_env(
                 message: "empty path segment".into(),
             });
         }
-        overrides.push((segments, name, raw));
+        overrides.push(EnvOverride {
+            name,
+            segments,
+            value: parse_env_value(&raw),
+        });
     }
+
     // The environment lists variables in no particular order, but array items must be created in
     // index order, so sort by path with indexes compared as numbers.
-    overrides.sort_by(|(left, ..), (right, ..)| compare_paths(left, right));
-    for (segments, name, raw) in overrides {
-        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-        set_path(root, &segments, parse_env_value(&raw))
-            .map_err(|message| ConfigError::Env { name, message })?;
+    overrides.sort_by(|left, right| compare_paths(&left.segments, &right.segments));
+    Ok(overrides)
+}
+
+fn apply_env(root: &mut Value, overrides: &[EnvOverride]) -> Result<(), ConfigError> {
+    for entry in overrides {
+        set_path(root, &entry.segments, entry.value.clone()).map_err(|message| {
+            ConfigError::Env {
+                name: entry.name.clone(),
+                message,
+            }
+        })?;
     }
+
     Ok(())
 }
 
@@ -278,8 +323,8 @@ fn parse_env_value(raw: &str) -> Value {
         .unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
-fn set_path(node: &mut Value, segments: &[&str], value: Value) -> Result<(), String> {
-    let (&first, rest) = segments.split_first().expect("the path is not empty");
+fn set_path(node: &mut Value, segments: &[String], value: Value) -> Result<(), String> {
+    let (first, rest) = segments.split_first().expect("the path is not empty");
     let child = if let Ok(index) = first.parse::<usize>() {
         let Value::Array(items) = node else {
             return Err(format!(
@@ -339,6 +384,15 @@ mod tests {
         let path = std::env::temp_dir().join(format!("supersocket-{}-{name}", std::process::id()));
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    fn load_servers(
+        path: &Path,
+        prefix: &str,
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Vec<ServerConfig>, ConfigError> {
+        let source = ConfigSource::new(path, prefix, vars)?;
+        source.parse(&source.read()?)
     }
 
     #[test]
@@ -415,11 +469,72 @@ mod tests {
     }
 
     #[test]
+    fn source_reloads_replaced_files_and_reapplies_matching_overrides() {
+        let path = write_temp(
+            "replace.json",
+            r#"{"servers":[{"name":"first","server_type":"echo"}]}"#,
+        );
+        let vars = [
+            ("aPp__Servers__0__Max_Connections".into(), "7".into()),
+            ("OTHER__SERVERS__0__NAME".into(), "ignored".into()),
+        ];
+        let source = ConfigSource::new(&path, "app", vars).unwrap();
+
+        let initial = source.parse(&source.read().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(source.read().is_err());
+        std::fs::write(
+            &path,
+            r#"{"servers":[{"name":"next","server_type":"echo","max_connections":1}]}"#,
+        )
+        .unwrap();
+        let updated = source.parse(&source.read().unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(source.overrides.len(), 1);
+        assert_eq!(initial[0].options.name, "first");
+        assert_eq!(updated[0].options.name, "next");
+        assert_eq!(initial[0].options.max_connections, Some(7));
+        assert_eq!(updated[0].options.max_connections, Some(7));
+    }
+
+    #[test]
+    fn overrides_cannot_turn_a_truncated_file_into_a_replacement() {
+        let vars = [
+            ("APP__SERVERS__0__NAME".into(), "only".into()),
+            ("APP__SERVERS__0__SERVER_TYPE".into(), "echo".into()),
+        ];
+        let source = ConfigSource::new(Path::new("servers.toml"), "APP", vars).unwrap();
+
+        assert!(source.path.is_absolute());
+        assert!(source.parse("").is_err());
+        assert!(source.parse("servers = []").is_ok());
+    }
+
+    #[test]
+    fn only_an_explicit_empty_array_clears_servers() {
+        for (file, text) in [
+            ("clear.toml", "servers = []"),
+            ("clear.json", r#"{"servers":[]}"#),
+        ] {
+            let path = write_temp(file, text);
+
+            let servers = load_servers(&path, "APP", []);
+            std::fs::write(&path, "").unwrap();
+            let truncated = load_servers(&path, "APP", []);
+            std::fs::remove_file(path).unwrap();
+
+            assert!(servers.unwrap().is_empty());
+            assert!(truncated.is_err());
+        }
+    }
+
+    #[test]
     fn rejects_invalid_server_lists_and_identifies_invalid_entries() {
         for (json, detail) in [
             (r#"[[{"name":"one","server_type":"echo"}]]"#, "servers"),
             (r#"{}"#, "servers"),
-            (r#"{"servers":[]}"#, "servers"),
+            (r#"{"servers":{}}"#, "servers"),
             (
                 r#"{"servers":[{"name":"one","server_type":"echo"}],"typo":1}"#,
                 "typo",

@@ -930,10 +930,10 @@ Server::builder(LineFilter::default).options(options)
 
 #### Start and manage servers from a file
 
-With the `config` feature, `Bootstrap` starts one or more servers. Register protocols and
-handlers in the application and choose the instances in the file. This
-[servers.toml](crates/supersocket/examples/servers.toml) uses one `echo` factory twice.
-Each instance has its own port and sessions.
+With the `config` feature, `Bootstrap::load_default()?` reads [servers.toml](servers.toml)
+from the working directory. Pass a path with `Bootstrap::load("servers.json")?` or
+`Bootstrap::load("conf/servers.toml")?`. The [JSON example](crates/supersocket/examples/servers.json)
+and this TOML use the same registered `echo` factory twice. Each instance has its own port and sessions.
 
 ```toml
 [[servers]]
@@ -950,7 +950,7 @@ listeners = [{ address = "127.0.0.1:4041" }]
 ```rust
 use supersocket::{prelude::*, shutdown_signal};
 
-let host = Bootstrap::load("servers.toml")?
+let host = Bootstrap::load_default()?
     .register("echo", || {
         Server::builder(LineFilter::default).on_package(async |session, package| {
             session.send(format!("{}\r\n", package.text)).await?;
@@ -982,13 +982,49 @@ existing sessions and `shutdown().await` to wait for shutdown. For the echo serv
 `first.as_server::<TextPackage, ()>()` gives you the typed server. Use `server.info().sessions()`
 to look up sessions, push messages or close connections. A type mismatch returns `None`.
 
-Run the [console example](crates/supersocket/examples/bootstrap.rs), connect a client to port 4040,
+#### Hot reload and runtime changes
+
+The host checks file contents once a second by default, for both TOML and JSON. It reapplies
+the environment overrides captured at startup. Set `.reload_interval(Duration::from_secs(5))`
+to change the interval or `.reload_interval(Duration::ZERO)` for manual reloads only.
+Edit the `servers` array to add or remove instances. Use `servers = []` or `{"servers":[]}`
+to stop all instances while continuing to watch the file.
+
+- Instances match by name. Reordering keeps sessions alive. Changing the type or options replaces
+  the instance and closes its old sessions. Call `host.get(name)` for the current instance.
+  Older handles still refer to their original instance.
+- New listeners accept after all replacements are ready. Startup hooks should avoid waiting
+  for a reply from a new listener. Invalid files, unknown types and bind failures leave the
+  old servers running. Edit the file or call `host.reload().await?` to retry a rejected update.
+- A replacement can take over a fixed TCP address or Unix path. Changing the listener backlog
+  or TCP socket buffer sizes on that address requires releasing and rebinding it first.
+  Replacements using port zero receive a fresh port.
+
+You can also change instances on the original Tokio runtime. Changes are in memory until the next
+file edit or manual reload. Overlapping updates may return `BootstrapError::Busy`. Retry after
+the current update finishes. Both `host.stop_accepting()` and `host.shutdown().await` stop file
+watching and prevent further updates.
+
+```rust
+let options = ServerOptions {
+    name: "third".into(),
+    listeners: vec![supersocket::ListenOptions::new("127.0.0.1:4042")],
+    ..ServerOptions::default()
+};
+let third = host.add("echo", options).await?;
+println!("{:?}", third.addresses());
+host.remove("third").await?;
+host.reload().await?;
+```
+
+Run the [console example](crates/supersocket/examples/bootstrap.rs) from the repository root, connect a client to port 4040,
 then type `status`, `send "first" hello`, `drain first` and `stop first` in the server console.
 Port 4041 still accepts connections. Type `quit` to shut down all instances.
+Try `add "third" 127.0.0.1:4042` and `remove third` for temporary changes, or `reload` to reload immediately.
 
 ```sh
 cargo run --example bootstrap --features config
-cargo run --example bootstrap --features config -- /path/to/servers.json
+cargo run --example bootstrap --features config -- crates/supersocket/examples/servers.json
 ```
 
 ## Performance

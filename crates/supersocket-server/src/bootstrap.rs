@@ -1,18 +1,42 @@
-use std::{any::Any, collections::HashMap, fmt, future::poll_fn, path::Path, task::Poll};
+mod host;
 
-use supersocket_connection::catch_panic_sync;
-use tokio::runtime::Handle;
+use std::{any::Any, fmt, path::Path, time::Duration};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     BoxFuture, ConfigError, Error, ListenAddr, Server, ServerBuilder, ServerOptions, ServerStatus,
     SessionState,
-    config::{ServerConfig, load_servers, utf8_env_vars},
+    config::{ConfigSource, ServerConfig, utf8_env_vars},
+    server::SharedListeners,
 };
+
+pub use host::ServerHost;
 
 /// Why a set of configured servers could not be built or started.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BootstrapError {
+    /// Reading or validating the updated configuration failed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    /// The task reading the file did not finish successfully.
+    #[error("the configuration reader failed: {0}")]
+    Reader(#[from] tokio::task::JoinError),
+
+    /// Host-wide draining or shutdown has begun.
+    #[error("the host no longer accepts updates")]
+    Closed,
+
+    /// Another update is in progress, or a newer file was processed during this read.
+    #[error("another host update is in progress, retry after it finishes")]
+    Busy,
+
+    /// An instance with this name is already registered.
+    #[error("server `{0}` already exists")]
+    DuplicateName(String),
+
     /// A registered server type was empty or whitespace.
     #[error("a registered server type cannot be blank")]
     EmptyType,
@@ -46,7 +70,7 @@ pub enum BootstrapError {
         source: Error,
     },
 
-    /// A server could not start. The other instances have been shut down.
+    /// A server could not start. Newly started peers are rolled back.
     #[error("cannot start server `{name}`: {source}")]
     Start {
         /// The configured instance name.
@@ -73,7 +97,7 @@ type Factory = Box<dyn Fn(ServerOptions) -> Result<Box<dyn DynServer>, Error> + 
 /// use supersocket_server::{Bootstrap, Server, shutdown_signal};
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let host = Bootstrap::load("servers.toml")?
+/// let host = Bootstrap::load_default()?
 ///     .register("echo", || {
 ///         Server::builder(LineFilter::default).on_package(async |session, package| {
 ///             session.send(format!("{}\r\n", package.text)).await?;
@@ -93,6 +117,9 @@ type Factory = Box<dyn Fn(ServerOptions) -> Result<Box<dyn DynServer>, Error> + 
 /// # }
 /// ```
 pub struct Bootstrap {
+    source: ConfigSource,
+    contents: String,
+    interval: Duration,
     servers: Vec<ServerConfig>,
     factories: Vec<(String, Factory)>,
 }
@@ -107,7 +134,12 @@ impl fmt::Debug for Bootstrap {
 }
 
 impl Bootstrap {
-    /// Loads a non-empty `servers` array. Every entry requires a unique `name` and a
+    /// Loads `servers.toml` from the current working directory.
+    pub fn load_default() -> Result<Self, ConfigError> {
+        Self::load("servers.toml")
+    }
+
+    /// Loads a `servers` array. Every entry requires a unique `name` and a
     /// `server_type`. Override individual fields with environment variables such as
     /// `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:4041`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -122,10 +154,24 @@ impl Bootstrap {
         prefix: &str,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> Result<Self, ConfigError> {
+        let source = ConfigSource::new(path.as_ref(), prefix, vars)?;
+        let contents = source.read()?;
+        let servers = source.parse(&contents)?;
         Ok(Self {
-            servers: load_servers(path.as_ref(), prefix, vars)?,
+            source,
+            contents,
+            interval: Duration::from_secs(1),
+            servers,
             factories: Vec::new(),
         })
+    }
+
+    /// Sets how often the host checks for file changes. The default is one second.
+    /// Use [`Duration::ZERO`] for manual [reloads](ServerHost::reload) only.
+    /// Environment overrides are captured at load time and reapplied on every reload.
+    pub fn reload_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
     }
 
     /// Registers a factory for a case-sensitive `server_type`. The factory supplies a fresh
@@ -152,122 +198,7 @@ impl Bootstrap {
     /// A startup error waits for cleanup. Cancelling startup requests cleanup in the
     /// background, just like dropping a running host.
     pub async fn start(self) -> Result<ServerHost, BootstrapError> {
-        let mut host = ServerHost {
-            servers: self.build()?,
-            runtime: Handle::current(),
-        };
-
-        for server in &mut host.servers {
-            match server.inner.start().await {
-                Ok(addresses) => server.addresses = addresses,
-                Err(source) => {
-                    let name = server.name().to_owned();
-                    host.shutdown().await;
-                    return Err(BootstrapError::Start { name, source });
-                }
-            }
-        }
-
-        Ok(host)
-    }
-
-    fn build(self) -> Result<Vec<HostedServer>, BootstrapError> {
-        let mut factories = HashMap::with_capacity(self.factories.len());
-        for (kind, factory) in self.factories {
-            if kind.trim().is_empty() {
-                return Err(BootstrapError::EmptyType);
-            }
-
-            if factories.insert(kind.clone(), factory).is_some() {
-                return Err(BootstrapError::DuplicateType(kind));
-            }
-        }
-
-        for config in &self.servers {
-            if !factories.contains_key(&config.server_type) {
-                return Err(BootstrapError::UnknownType {
-                    name: config.options.name.clone(),
-                    server_type: config.server_type.clone(),
-                });
-            }
-        }
-
-        let mut servers = Vec::with_capacity(self.servers.len());
-        for config in self.servers {
-            let factory = &factories[&config.server_type];
-            let name = config.options.name.clone();
-            let inner = match catch_panic_sync(|| factory(config.options)) {
-                Ok(Ok(server)) => server,
-                Ok(Err(source)) => return Err(BootstrapError::Build { name, source }),
-                Err(_) => return Err(BootstrapError::FactoryPanicked { name }),
-            };
-
-            servers.push(HostedServer {
-                server_type: config.server_type,
-                addresses: Vec::new(),
-                inner,
-            });
-        }
-
-        Ok(servers)
-    }
-}
-
-/// Owns the servers started by [`Bootstrap::start`]. Keep the host alive while serving.
-/// Dropping it requests shutdown on the original runtime. Await [`shutdown`](Self::shutdown)
-/// before leaving the runtime to ensure sessions close and shutdown hooks finish.
-#[derive(Debug)]
-#[must_use = "dropping the host requests shutdown of its servers"]
-pub struct ServerHost {
-    servers: Vec<HostedServer>,
-    runtime: Handle,
-}
-
-impl ServerHost {
-    /// The configured instances, in file order, including any already stopped.
-    pub fn servers(&self) -> &[HostedServer] {
-        &self.servers
-    }
-
-    /// Looks up an instance by its exact configured name.
-    pub fn get(&self, name: &str) -> Option<&HostedServer> {
-        self.servers.iter().find(|server| server.name() == name)
-    }
-
-    /// Asks every listener to stop accepting connections while existing sessions continue.
-    pub fn stop_accepting(&self) {
-        for server in &self.servers {
-            server.stop_accepting();
-        }
-    }
-
-    /// Shuts down all instances concurrently and waits for their sessions and shutdown hooks.
-    /// This can be called repeatedly, including after shutting down individual instances.
-    pub async fn shutdown(&self) {
-        // Poll every shutdown before waiting so a slow hook cannot keep other listeners open.
-        let mut pending: Vec<_> = self.servers.iter().map(|s| s.inner.shutdown()).collect();
-        poll_fn(|cx| {
-            pending.retain_mut(|shutdown| shutdown.as_mut().poll(cx).is_pending());
-            if pending.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await
-    }
-}
-
-impl Drop for ServerHost {
-    fn drop(&mut self) {
-        for server in self.servers.drain(..) {
-            if matches!(server.status(), ServerStatus::Idle | ServerStatus::Stopped) {
-                continue;
-            }
-
-            server.stop_accepting();
-            self.runtime.spawn(async move { server.shutdown().await });
-        }
+        ServerHost::start(self).await
     }
 }
 
@@ -276,13 +207,14 @@ impl Drop for ServerHost {
 pub struct HostedServer {
     server_type: String,
     addresses: Vec<ListenAddr>,
+    listeners: SharedListeners,
     inner: Box<dyn DynServer>,
 }
 
 impl HostedServer {
     /// The unique instance name from the file.
     pub fn name(&self) -> &str {
-        self.inner.name()
+        self.inner.options().name.as_str()
     }
 
     /// The registered type used to build this instance.
@@ -325,10 +257,14 @@ impl HostedServer {
 // Only the lifecycle is common to all servers. Session operations stay on the typed Server.
 trait DynServer: fmt::Debug + Send + Sync {
     fn as_any(&self) -> &dyn Any;
-    fn name(&self) -> &str;
+    fn options(&self) -> &ServerOptions;
     fn status(&self) -> ServerStatus;
     fn session_count(&self) -> usize;
-    fn start(&self) -> BoxFuture<'_, Result<Vec<ListenAddr>, Error>>;
+    fn start<'a>(
+        &'a self,
+        available: &'a mut SharedListeners,
+        activate: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(Vec<ListenAddr>, SharedListeners), Error>>;
     fn stop_accepting(&self);
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
@@ -338,8 +274,8 @@ impl<P: Send + 'static, S: SessionState> DynServer for Server<P, S> {
         self
     }
 
-    fn name(&self) -> &str {
-        self.info().name()
+    fn options(&self) -> &ServerOptions {
+        self.info().options()
     }
 
     fn status(&self) -> ServerStatus {
@@ -350,8 +286,12 @@ impl<P: Send + 'static, S: SessionState> DynServer for Server<P, S> {
         self.info().session_count()
     }
 
-    fn start(&self) -> BoxFuture<'_, Result<Vec<ListenAddr>, Error>> {
-        Box::pin(self.start_async())
+    fn start<'a>(
+        &'a self,
+        available: &'a mut SharedListeners,
+        activate: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(Vec<ListenAddr>, SharedListeners), Error>> {
+        Box::pin(self.start_hosted(available, activate))
     }
 
     fn stop_accepting(&self) {
@@ -384,6 +324,9 @@ mod tests {
             .collect();
 
         Bootstrap {
+            source: ConfigSource::new(Path::new("servers.toml"), "APP", []).unwrap(),
+            contents: String::new(),
+            interval: Duration::ZERO,
             servers,
             factories: Vec::new(),
         }
@@ -391,6 +334,38 @@ mod tests {
 
     fn unexpected_factory() -> ServerBuilder<TextPackage> {
         panic!("factory must not run until all types have been checked");
+    }
+
+    #[tokio::test]
+    async fn shutting_down_interrupts_an_unfinished_addition() {
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let host = bootstrap(&["echo"])
+            .reload_interval(std::time::Duration::ZERO)
+            .register("echo", || Server::builder(LineFilter::default))
+            .register("slow", move || {
+                let signal = signal.clone();
+                Server::builder(LineFilter::default).on_started(move |_| {
+                    signal.notify_one();
+                    std::future::pending()
+                })
+            })
+            .start()
+            .await
+            .unwrap();
+
+        let (addition, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(host.add("slow", ServerOptions::default()), async {
+                started.notified().await;
+                host.shutdown().await;
+            })
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(addition, Err(BootstrapError::Closed)));
+        assert_eq!(host.servers().len(), 1);
+        assert_eq!(host.servers()[0].status(), ServerStatus::Stopped);
     }
 
     #[tokio::test]

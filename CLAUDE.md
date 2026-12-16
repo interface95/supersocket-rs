@@ -199,6 +199,11 @@ With the `config` feature, `ServerOptions::load` reads TOML or JSON by extension
 deserializers that accept numbers as strings and durations as `"30s"`. `TlsOptions::config`
 (a rustls `ServerConfig`) is never read from files.
 
+`Bootstrap::load_default` reads `servers.toml` from the working directory. `Bootstrap::load`
+accepts an explicit TOML or JSON file. `bootstrap/host.rs` reconciles named servers, keeping
+unchanged instances alive. `server/hosted.rs` hands bound TCP and Unix listeners to replacements.
+Only the active generation accepts connections until replacement startup hooks finish.
+
 ### Fuzzing hooks
 
 `supersocket-server/src/fuzzing.rs` and `supersocket-websocket/src/fuzzing.rs` expose crate

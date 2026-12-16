@@ -1,5 +1,6 @@
 use std::{
     any::{Any, TypeId},
+    borrow::Borrow,
     collections::HashMap,
     fmt,
     future::Future,
@@ -28,6 +29,11 @@ use crate::{
     scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
 };
+
+#[cfg(feature = "config")]
+mod hosted;
+#[cfg(feature = "config")]
+pub(crate) use hosted::SharedListeners;
 
 /// Information about a server, available to every session through [`Session::server`].
 pub struct ServerInfo<S = ()> {
@@ -483,9 +489,11 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
         self
     }
 
-    /// Runs after a successful start, in registration order. Listeners are already
-    /// active. Use [`Server::start_async`] to wait for these callbacks. Shutdown
-    /// cancels a pending startup callback. Panics are logged and isolated.
+    /// Runs in registration order after binding. Use [`Server::start_async`] to wait for these
+    /// callbacks. During initial startup the listeners already accept connections. When a host
+    /// adds or replaces instances, their listeners wait for all startup callbacks in that
+    /// update to complete. Avoid waiting for a response from those listeners in a callback.
+    /// Shutdown cancels a pending startup callback. Panics are logged and isolated.
     pub fn on_started<F, Fut>(mut self, callback: F) -> Self
     where
         F: Fn(Arc<ServerInfo<S>>) -> Fut + Send + Sync + 'static,
@@ -1159,6 +1167,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// wait does not detach the hooks from the server's task tracker.
     pub async fn start_async(&self) -> Result<Vec<ListenAddr>, Error> {
         let addresses = self.start()?;
+        self.wait_for_startup().await?;
+        Ok(addresses)
+    }
+
+    async fn wait_for_startup(&self) -> Result<(), Error> {
         if !self.inner.on_started.is_empty() {
             tokio::select! {
                 biased;
@@ -1166,7 +1179,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 () = self.inner.shutdown.cancelled() => return Err(Error::NotRunning),
             }
         }
-        Ok(addresses)
+
+        Ok(())
     }
 
     /// Binds all listeners and starts accepting connections. Returns where they listen, in the
@@ -1175,6 +1189,14 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// If shutdown interrupts startup, started middleware is shut down in reverse order and
     /// the server cannot be restarted.
     pub fn start(&self) -> Result<Vec<ListenAddr>, Error> {
+        self.start_with(|endpoint| endpoint.bind(), None)
+    }
+
+    fn start_with<B: Borrow<Bound> + Send + 'static>(
+        &self,
+        mut bind: impl FnMut(&Arc<Endpoint>) -> Result<B, Error>,
+        activate: Option<&CancellationToken>,
+    ) -> Result<Vec<ListenAddr>, Error> {
         let server = &self.inner;
 
         // Shutdown must wait for synchronous startup, including rollback and the registration
@@ -1195,11 +1217,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             let bound = server
                 .endpoints
                 .iter()
-                .map(|endpoint| Ok((endpoint.bind()?, endpoint.clone())))
+                .map(|endpoint| Ok((bind(endpoint)?, endpoint.clone())))
                 .collect::<Result<Vec<_>, Error>>()?;
             let mut addresses = bound
                 .iter()
-                .map(|(bound, _)| bound.local_addr())
+                .map(|(bound, _)| bound.borrow().local_addr())
                 .collect::<io::Result<Vec<_>>>()?;
 
             // Keep factory results local to this attempt, so rollback only retains registrations.
@@ -1285,9 +1307,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         for ((bound, endpoint), address) in bound.into_iter().zip(&addresses) {
             tracing::info!(server = server.info.name(), %address, tls = endpoint.is_secure(), "listening");
-            server
-                .tracker
-                .spawn(accept_loop(server.clone(), bound, endpoint));
+            self.spawn_listener(activate, accept_loop(server.clone(), bound, endpoint));
         }
 
         let mut fresh = created.into_iter();
@@ -1302,9 +1322,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 }
             };
             tracing::info!(server = server.info.name(), %address, "listening");
-            server
-                .tracker
-                .spawn(custom_accept_loop(server.clone(), listener, setup));
+            self.spawn_listener(
+                activate,
+                custom_accept_loop(server.clone(), listener, setup),
+            );
         }
 
         if let Some(timeout) = server.info.options.idle_session_timeout {
@@ -1324,6 +1345,34 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             });
         }
         Ok(addresses)
+    }
+
+    fn spawn_listener(
+        &self,
+        activate: Option<&CancellationToken>,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let server = &self.inner;
+        let Some(activate) = activate.filter(|gate| !gate.is_cancelled()) else {
+            server.tracker.spawn(task);
+            return;
+        };
+
+        // A replacement must not accept until every server has started and the old owners
+        // have stopped accepting. A failed reload shuts down the staged tasks instead.
+        let activate = activate.clone();
+        let shutdown = server.shutdown.clone();
+        let accepting = server.info.accepting.clone();
+        server.tracker.spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = accepting.cancelled() => return,
+                () = activate.cancelled() => {}
+            }
+
+            task.await;
+        });
     }
 
     /// Runs a session on a connection that did not come through the server's listeners, such as
@@ -1523,7 +1572,7 @@ impl<P, S> fmt::Debug for Server<P, S> {
 /// Accepts connections on a listener of the options until the server stops accepting.
 async fn accept_loop<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
-    bound: Bound,
+    bound: impl Borrow<Bound>,
     endpoint: Arc<Endpoint>,
 ) {
     loop {
@@ -1531,7 +1580,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
             biased;
             _ = server.shutdown.cancelled() => break,
             _ = server.info.accepting.cancelled() => break,
-            accepted = bound.accept() => accepted,
+            accepted = bound.borrow().accept() => accepted,
         };
         let accepted = match accepted {
             Ok(accepted) => accepted,

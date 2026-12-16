@@ -828,9 +828,10 @@ Server::builder(LineFilter::default).options(options)
 
 #### 从配置启动并管理服务
 
-启用 `config` 后，可以用 `Bootstrap` 一次启动一个或多个服务。程序注册协议和业务处理逻辑，
-配置文件决定创建哪些实例。下面的 [servers.toml](crates/supersocket/examples/servers.toml)
-让两个实例复用同一个 `echo` 工厂，各自有独立的端口和会话。
+启用 `config` 后，用 `Bootstrap::load_default()?` 读取当前工作目录的 [servers.toml](servers.toml)。
+也可以用 `Bootstrap::load("servers.json")?` 或 `Bootstrap::load("conf/servers.toml")?` 指定路径。
+[JSON 示例](crates/supersocket/examples/servers.json) 和下面的 TOML 都让两个实例复用程序注册的
+`echo` 工厂，各自有独立的端口和会话。
 
 ```toml
 [[servers]]
@@ -847,7 +848,7 @@ listeners = [{ address = "127.0.0.1:4041" }]
 ```rust
 use supersocket::{prelude::*, shutdown_signal};
 
-let host = Bootstrap::load("servers.toml")?
+let host = Bootstrap::load_default()?
     .register("echo", || {
         Server::builder(LineFilter::default).on_package(async |session, package| {
             session.send(format!("{}\r\n", package.text)).await?;
@@ -877,12 +878,42 @@ signal?;
 对上面的回显服务，`first.as_server::<TextPackage, ()>()` 返回原类型的服务引用，
 可以通过 `server.info().sessions()` 查找会话、主动发送消息或关闭连接。类型不匹配时返回 `None`。
 
-运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
+#### 热重载与动态增删
+
+默认每秒检查一次文件内容，TOML 和 JSON 都支持热重载。启动时捕获的环境变量覆盖会在每次读取时重新应用。
+用 `.reload_interval(Duration::from_secs(5))` 调整间隔，或用 `.reload_interval(Duration::ZERO)`
+只保留手动重载。编辑 `servers` 数组即可增删实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
+
+- 按名称匹配实例。仅调整顺序会保留连接，修改类型或选项会替换该实例并关闭它的旧会话。
+  用 `host.get(name)` 取得当前句柄，旧句柄始终指向原实例。
+- 新服务全部就绪后才接收连接。启动回调应避免等待新监听端口响应。文件无效、类型未注册或端口被占用时，
+  保持原服务运行。修正文件即可恢复，也可调用 `host.reload().await?` 重试同一份配置。
+- 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog` 或 TCP 套接字缓冲区大小需要先释放再绑定。
+  端口写为 `0` 时，替换实例会重新分配端口。
+
+也可以在原 Tokio 运行时直接增删服务。操作只在当前进程生效，文件内容改变或手动重载时重新以文件为准。
+并发修改可能返回 `BootstrapError::Busy`，请在本次更新完成后重试。`host.stop_accepting()` 和 `host.shutdown().await`
+都会停止监听文件并禁止后续更新。
+
+```rust
+let options = ServerOptions {
+    name: "third".into(),
+    listeners: vec![supersocket::ListenOptions::new("127.0.0.1:4042")],
+    ..ServerOptions::default()
+};
+let third = host.add("echo", options).await?;
+println!("{:?}", third.addresses());
+host.remove("third").await?;
+host.reload().await?;
+```
+
+在仓库根目录运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
 `status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
+用 `add "third" 127.0.0.1:4042` 和 `remove third` 临时增删服务，用 `reload` 立即重载。
 
 ```sh
 cargo run --example bootstrap --features config
-cargo run --example bootstrap --features config -- /path/to/servers.json
+cargo run --example bootstrap --features config -- crates/supersocket/examples/servers.json
 ```
 
 ## 性能

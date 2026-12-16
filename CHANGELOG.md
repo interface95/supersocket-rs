@@ -44,6 +44,9 @@ The first release.
   `Bootstrap` starts named instances from one file and returns a `ServerHost` for typed
   session access, draining and shutdown of individual servers or the whole group. A failed
   startup shuts down the instances already started.
+  `Bootstrap::load_default` reads `servers.toml` from the working directory. Hosts watch TOML
+  and JSON files, preserve unchanged sessions, and support explicit `reload`, `add` and `remove`.
+  `get` and `servers` now return owned handles to keep lookups valid across updates.
 - Little work per package: the handling timeout only sets up a timer once a handler actually
   waits, serial handling does not touch the task set of concurrent handling, and a send batch
   starts with room for several small messages instead of growing a few bytes at a time.

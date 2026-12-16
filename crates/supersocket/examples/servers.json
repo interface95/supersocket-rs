@@ -1,0 +1,16 @@
+{
+  "servers": [
+    {
+      "name": "first",
+      "server_type": "echo",
+      "max_connections": 100,
+      "listeners": [{ "address": "127.0.0.1:4040" }]
+    },
+    {
+      "name": "second",
+      "server_type": "echo",
+      "idle_session_timeout": "5m",
+      "listeners": [{ "address": "127.0.0.1:4041" }]
+    }
+  ]
+}
