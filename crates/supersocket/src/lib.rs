@@ -37,6 +37,7 @@
 //!   `JsonWebSocketCommand`.
 //! - `udp`: the UDP listener in the `udp` module, which serves datagrams as sessions.
 //! - `kcp`: reliable streams over UDP in the `kcp` module, with a connector under `client`.
+//! - `quic`: multiplexed QUIC streams over UDP in the `quic` module, with a connector under `client`.
 //! - `http`: HTTP/1.1 in the `http` module: a request filter, responses, keep-alive and
 //!   Server-Sent Events.
 
@@ -58,6 +59,8 @@ pub use supersocket_proto::{
     PartReaderProtocol, PartStep, PipelineFilter, PipelineFilterExt, ProtocolError,
     SwitchAfterPackage, TerminatorFilter, TextPackage, TransparentFilter, bytes,
 };
+#[cfg(feature = "quic")]
+pub use supersocket_quic as quic;
 pub use supersocket_server as server;
 #[cfg(feature = "gzip")]
 pub use supersocket_server::GzipLayer;
@@ -102,6 +105,8 @@ pub mod prelude {
     pub use supersocket_client::{ClientSender, EasyClient};
     #[cfg(feature = "kcp")]
     pub use supersocket_kcp::KcpServerBuilderExt;
+    #[cfg(feature = "quic")]
+    pub use supersocket_quic::QuicServerBuilderExt;
     #[cfg(feature = "config")]
     pub use supersocket_server::{Bootstrap, ServerConfig};
     #[cfg(feature = "udp")]

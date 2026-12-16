@@ -44,6 +44,8 @@ Tests:
   cargo test -p supersocket --features websocket,client,tls --test websocket_client
   cargo test -p supersocket --features http --test http
   cargo test -p supersocket --features udp --test udp
+  cargo test -p supersocket --features quic --test quic
+  cargo test -p supersocket --features quic,client --test quic_transport
   cargo test -p supersocket --features json,websocket --test json
   cargo test -p supersocket --test server -- echo_handles          # server/connection/transport need none
   ```
@@ -86,13 +88,15 @@ Bottom-up dependency order. Each crate's `lib.rs` doc comment is the best short 
 | `supersocket-client` | `EasyClient` with a `Connector` chain (TCP or proxy first, then TLS, gzip, custom). |
 | `supersocket-websocket` | RFC 6455 server on `supersocket-server`, client on `supersocket-client`, permessage-deflate, fragmented sending. |
 | `supersocket-udp` | `UdpListener`: a `Listener` that serves datagrams as sessions keyed by a `SessionKey`. A receive task of its own demultiplexes datagrams, so live sessions never depend on the server accepting. |
+| `supersocket-kcp` | KCP over UDP: `KcpListener` / `KcpListenerFactory` (standard KCP and the .NET SuperSocket.Kcp hello handshake) and optional `KcpConnector` on `supersocket-client`. |
+| `supersocket-quic` | QUIC over UDP (`quinn` + `rustls`): `QuicListener` / `QuicListenerFactory` serving each bidirectional stream as a session with `QuicInfoExt`, and optional `QuicConnector` / `QuicConnection` stream multiplexing on `supersocket-client`. |
 | `supersocket-http` | HTTP/1.1: `HttpFilter`, `HttpResponse`, keep-alive, Server-Sent Events. |
 | `supersocket` | Facade: re-exports, `prelude`, feature forwarding. **All examples and integration tests live here.** |
 | `tools/bench` | Load generator, `publish = false`. |
 
 Features (`tls`, `config`, `client`, `proxy`, `websocket`, `gzip`, `codec`, `deflate`, `json`,
-`udp`, `http`) are forwarded by `crates/supersocket/Cargo.toml` with `?/` syntax. A new optional
-feature needs an entry there and in the feature list in `crates/supersocket/src/lib.rs`.
+`udp`, `kcp`, `quic`, `http`) are forwarded by `crates/supersocket/Cargo.toml` with `?/` syntax. A
+new optional feature needs an entry there and in the feature list in `crates/supersocket/src/lib.rs`.
 
 ## Architecture
 
