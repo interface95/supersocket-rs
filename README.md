@@ -1121,8 +1121,8 @@ to stop all instances while continuing to watch the file.
 - New listeners accept after all replacements are ready. Startup hooks should avoid waiting
   for a reply from a new listener. Invalid files, unknown types and bind failures leave the
   old servers running. Edit the file or call `host.reload().await?` to retry a rejected update.
-- A replacement can take over a fixed TCP address or Unix path. Changing the listener backlog
-  or TCP socket buffer sizes on that address requires releasing and rebinding it first.
+- A replacement can take over a fixed TCP address or Unix path. Changing the listener backlog,
+  `reuse_port` or TCP socket buffer sizes on that address requires releasing and rebinding it first.
   Replacements using port zero receive a fresh port.
 
 Successful `host.add`, `host.update` and `host.remove` calls save changes to the original JSON or

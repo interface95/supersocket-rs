@@ -1,6 +1,6 @@
 use std::{
     any::{Any, TypeId},
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     fmt::{self, Debug},
     future::Future,
     hash::Hash,
@@ -29,6 +29,7 @@ pub trait KeyedPackage: Send + 'static {
 impl KeyedPackage for CommandPackage {
     type Key = String;
 
+    #[inline]
     fn key(&self) -> &String {
         &self.key
     }
@@ -568,6 +569,7 @@ impl<P: KeyedPackage, S: SessionState, F: CommandContextFilter<P, S>> DynCommand
     }
 }
 
+type BoxCommand<P, S> = Box<dyn DynCommand<P, S>>;
 type UnknownHandler<P, S> =
     Arc<dyn Fn(Session<S>, P) -> BoxFuture<'static, HandlerResult> + Send + Sync>;
 
@@ -597,35 +599,62 @@ pub fn discover_commands(target: &mut dyn Any, group: Option<&str>) {
 
 /// The commands of a server, set up in [`ServerBuilder::commands`].
 pub struct Commands<P: KeyedPackage, S = ()> {
-    commands: HashMap<P::Key, Box<dyn DynCommand<P, S>>>,
+    entries: Vec<(P::Key, BoxCommand<P, S>)>,
+    index: Option<HashMap<P::Key, usize>>,
     filters: Vec<Box<dyn DynCommandFilter<P, S>>>,
     has_context_filters: bool,
     unknown: Option<UnknownHandler<P, S>>,
 }
 
 impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
+    const LINEAR_LIMIT: usize = 8;
+
     /// An empty set of commands, to dispatch packages to yourself with
     /// [`dispatch`](Self::dispatch); [`ServerBuilder::commands`] sets one up as a server's
     /// package handler.
     pub fn new() -> Self {
         Self {
-            commands: HashMap::new(),
+            entries: Vec::new(),
+            index: None,
             filters: Vec::new(),
             has_context_filters: false,
             unknown: None,
         }
     }
 
-    fn insert_command(&mut self, key: P::Key, command: impl AsyncCommand<P, S>) -> &mut Self {
-        match self.commands.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(Box::new(command));
-            }
-            Entry::Occupied(entry) => {
-                panic!("a command with key {:?} is already registered", entry.key());
-            }
+    #[inline]
+    fn get(&self, key: &P::Key) -> Option<(&P::Key, &dyn DynCommand<P, S>)> {
+        if let Some(index) = &self.index {
+            let &slot = index.get(key)?;
+            let (registered_key, command) = &self.entries[slot];
+            return Some((registered_key, command.as_ref()));
         }
 
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(k, cmd)| (k, cmd.as_ref()))
+    }
+
+    fn insert_command(&mut self, key: P::Key, command: impl AsyncCommand<P, S>) -> &mut Self {
+        if self.get(&key).is_some() {
+            panic!("a command with key {key:?} is already registered");
+        }
+
+        let slot = self.entries.len();
+        if let Some(index) = &mut self.index {
+            index.insert(key.clone(), slot);
+        } else if slot == Self::LINEAR_LIMIT {
+            let mut map = HashMap::with_capacity(Self::LINEAR_LIMIT + 1);
+            for (existing_slot, (existing_key, _)) in self.entries.iter().enumerate() {
+                map.insert(existing_key.clone(), existing_slot);
+            }
+
+            map.insert(key.clone(), slot);
+            self.index = Some(map);
+        }
+
+        self.entries.push((key, Box::new(command)));
         self
     }
 
@@ -750,7 +779,7 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
     /// Runs the command registered for the package's key, with the filters around it, or the
     /// unknown handler if there is no such command.
     pub async fn dispatch(&self, session: Session<S>, package: P) -> HandlerResult {
-        let Some((key, command)) = self.commands.get_key_value(package.key()) else {
+        let Some((key, command)) = self.get(package.key()) else {
             return match &self.unknown {
                 Some(handler) => handler(session, package).await,
                 None => {
@@ -766,11 +795,11 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
 
         if self.has_context_filters {
             return self
-                .run_filtered_with_context(&session, package, key, command.as_ref())
+                .run_filtered_with_context(&session, package, key, command)
                 .await;
         }
-        self.run_filtered(&session, package, key, command.as_ref())
-            .await
+
+        self.run_filtered(&session, package, key, command).await
     }
 
     async fn run_filtered(
@@ -835,7 +864,7 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
 
 impl<P: KeyedPackage, S: SessionState> DynPackageHandler<P, S> for Commands<P, S> {
     fn handle<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult> {
-        let Some((key, command)) = self.commands.get_key_value(package.key()) else {
+        let Some((key, command)) = self.get(package.key()) else {
             return match &self.unknown {
                 Some(handler) => handler(session.clone(), package),
                 None => {
@@ -851,14 +880,10 @@ impl<P: KeyedPackage, S: SessionState> DynPackageHandler<P, S> for Commands<P, S
 
         // Pick the future before boxing so ordinary filters never reserve context storage.
         if self.has_context_filters {
-            return Box::pin(self.run_filtered_with_context(
-                session,
-                package,
-                key,
-                command.as_ref(),
-            ));
+            return Box::pin(self.run_filtered_with_context(session, package, key, command));
         }
-        Box::pin(self.run_filtered(session, package, key, command.as_ref()))
+
+        Box::pin(self.run_filtered(session, package, key, command))
     }
 }
 
@@ -1306,11 +1331,136 @@ mod tests {
         }));
 
         assert!(duplicate.is_err());
-        let registered = &commands.commands[&CaseFoldKey("trace".into())];
+        let (_, registered) = commands.get(&CaseFoldKey("trace".into())).unwrap();
         let (instance, _, _) = registered.command_identity();
         assert_eq!(
             instance.downcast_ref::<TraceCommand>().unwrap().tag,
             "first"
         );
+    }
+
+    struct NumberedCommand(usize);
+
+    impl AsyncCommand<supersocket_proto::CommandPackage> for NumberedCommand {
+        fn key(&self) -> String {
+            format!("CMD{}", self.0)
+        }
+
+        async fn execute(
+            &self,
+            session: &Session,
+            package: supersocket_proto::CommandPackage,
+        ) -> HandlerResult {
+            session
+                .send(format!("{}:{}\r\n", self.0, package.body))
+                .await?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatches_small_linear_and_large_indexed_command_tables() {
+        for count in [5usize, 8, 12] {
+            let mut manual = super::Commands::new();
+            for index in 0..count {
+                assert_eq!(
+                    manual.index.is_some(),
+                    index > super::Commands::<supersocket_proto::CommandPackage>::LINEAR_LIMIT
+                );
+                manual.add(NumberedCommand(index));
+            }
+
+            assert_eq!(
+                manual.index.is_some(),
+                count > super::Commands::<supersocket_proto::CommandPackage>::LINEAR_LIMIT
+            );
+            manual.on_unknown(async |session, package| {
+                session.send(format!("?:{}\r\n", package.key)).await?;
+                Ok(())
+            });
+            let manual = Arc::new(manual);
+
+            let handler_server = Server::builder(supersocket_proto::CommandLineFilter::default)
+                .commands(|commands| {
+                    for index in 0..count {
+                        commands.add(NumberedCommand(index));
+                    }
+
+                    commands.on_unknown(async |session, package| {
+                        session.send(format!("?:{}\r\n", package.key)).await?;
+                        Ok(())
+                    });
+                })
+                .build()
+                .unwrap();
+            handler_server.start().unwrap();
+
+            let dispatch_table = manual.clone();
+            let dispatch_server = Server::builder(supersocket_proto::CommandLineFilter::default)
+                .on_package(move |session, package| {
+                    let table = dispatch_table.clone();
+                    async move { table.dispatch(session, package).await }
+                })
+                .build()
+                .unwrap();
+            dispatch_server.start().unwrap();
+
+            for server in [&handler_server, &dispatch_server] {
+                let (mut peer, stream) = duplex(2048);
+                server
+                    .serve_connection(stream, ConnectionInfo::default())
+                    .unwrap();
+
+                let mut input = String::new();
+                let mut expected = String::new();
+                for index in (0..count).rev() {
+                    input.push_str(&format!("CMD{index} v{index}\r\n"));
+                    expected.push_str(&format!("{index}:v{index}\r\n"));
+                }
+
+                input.push_str("MISSING x\r\n");
+                expected.push_str("?:MISSING\r\n");
+
+                peer.write_all(input.as_bytes()).await.unwrap();
+                let mut reply = vec![0u8; expected.len()];
+                timeout(Duration::from_secs(3), peer.read_exact(&mut reply))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply, expected.as_bytes());
+                drop(peer);
+            }
+
+            handler_server.shutdown().await;
+            dispatch_server.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn duplicate_command_keys_panic_in_linear_and_indexed_tables() {
+        for count in [3usize, 8, 12] {
+            let mut commands = super::Commands::<supersocket_proto::CommandPackage>::new();
+            for index in 0..count {
+                commands.add(NumberedCommand(index));
+            }
+
+            assert_eq!(
+                commands.index.is_some(),
+                count > super::Commands::<supersocket_proto::CommandPackage>::LINEAR_LIMIT
+            );
+
+            for duplicate in [0, count - 1] {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    commands.add(NumberedCommand(duplicate));
+                }));
+                let panic = result.expect_err("duplicate command key should panic");
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("");
+                assert!(message.contains("already registered"), "{message}");
+            }
+        }
     }
 }

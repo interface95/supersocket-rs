@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    cell::Cell,
     fmt,
     future::Future,
     io,
@@ -15,7 +16,7 @@ use std::{
 };
 
 use bytes::BytesMut;
-use supersocket_connection::{BoxStream, Rewind, SendQueue, catch_panic};
+use supersocket_connection::{BoxStream, Rewind, SendQueue};
 use supersocket_proto::PackageEncoder;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -28,6 +29,27 @@ use crate::{BoxError, extensions::Extensions, proxy_protocol::ProxyInfo, server:
 #[path = "session_store.rs"]
 mod session_store;
 pub use session_store::{SessionContainer, SessionStore};
+
+thread_local! {
+    static RECENT_NOW: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+}
+
+pub(crate) struct RecentNowGuard(Option<(usize, Instant)>);
+
+impl RecentNowGuard {
+    #[inline]
+    pub(crate) fn enter(session_key: usize, now: Option<Instant>) -> Self {
+        let scoped = now.filter(|_| session_key != 0).map(|t| (session_key, t));
+        Self(RECENT_NOW.replace(scoped))
+    }
+}
+
+impl Drop for RecentNowGuard {
+    #[inline]
+    fn drop(&mut self) {
+        RECENT_NOW.set(self.0);
+    }
+}
 
 /// Why a session was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -267,6 +289,7 @@ struct SessionInner<S> {
     handshake_complete: AtomicBool,
     dispatch_stopped: AtomicBool,
     connected: AtomicBool,
+    closing: AtomicBool,
     closed: AtomicBool,
     /// Set by [`Session::detach`]: where to hand the connection over once the session is done.
     detaching: Mutex<Option<oneshot::Sender<Detached>>>,
@@ -331,6 +354,7 @@ impl<S: SessionState> Session<S> {
         .with_limits(server.watch_options(), |options| {
             (options.send_buffer_limit, options.send_timeout)
         });
+        let closing = close_token.is_cancelled() || server.is_shutting_down();
         Self {
             inner: Arc::new(SessionInner {
                 id,
@@ -342,6 +366,7 @@ impl<S: SessionState> Session<S> {
                 handshake_complete: AtomicBool::new(handshake_complete),
                 dispatch_stopped: AtomicBool::new(false),
                 connected: AtomicBool::new(false),
+                closing: AtomicBool::new(closing),
                 closed: AtomicBool::new(false),
                 detaching: Mutex::new(None),
                 send_queue,
@@ -434,15 +459,16 @@ impl<S> Session<S> {
     }
 
     /// Whether the session has been closed or is closing.
+    #[inline]
     pub fn is_closed(&self) -> bool {
-        self.inner.close_token.is_cancelled()
+        self.inner.closing.load(Ordering::Acquire) || self.inner.server.is_shutting_down()
     }
 
     /// Where the session is in its life.
     pub fn status(&self) -> SessionStatus {
         if self.inner.closed.load(Ordering::Acquire) {
             SessionStatus::Closed
-        } else if self.inner.close_token.is_cancelled() {
+        } else if self.is_closed() {
             SessionStatus::Closing
         } else if self.inner.connected.load(Ordering::Acquire) {
             SessionStatus::Connected
@@ -454,6 +480,16 @@ impl<S> Session<S> {
     /// Records that the session joined the session container.
     fn mark_connected(&self) {
         self.inner.connected.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn mark_closing(&self) {
+        self.inner.closing.store(true, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(crate) fn send_queue(&self) -> &SendQueue<Arc<crate::ServerOptions>> {
+        &self.inner.send_queue
     }
 
     /// Records that the session is over: its connection is gone and its closed handlers ran.
@@ -603,6 +639,7 @@ impl<S> Session<S> {
     /// Completes once the session is closed or closing, for tasks that should stop with it.
     pub async fn closed(&self) {
         self.inner.close_token.cancelled().await;
+        self.inner.closing.store(true, Ordering::Release);
     }
 
     /// Permanently stops dispatching incoming packages while keeping the writer open, for
@@ -638,6 +675,7 @@ impl<S> Session<S> {
     /// Closes the session. Queued data is still sent. The first reason given wins.
     pub fn close(&self, reason: CloseReason) {
         let _ = self.inner.close_reason.set(reason);
+        self.inner.closing.store(true, Ordering::SeqCst);
         self.inner.close_token.cancel();
     }
 
@@ -695,6 +733,7 @@ impl<S> Session<S> {
         drop(slot);
 
         inner.send_queue.seal();
+        inner.closing.store(true, Ordering::SeqCst);
         inner.close_token.cancel();
         Ok(Detaching(receiver))
     }
@@ -711,6 +750,11 @@ impl<S> Session<S> {
 
     pub(crate) fn close_token(&self) -> &CancellationToken {
         &self.inner.close_token
+    }
+
+    #[inline]
+    pub(crate) fn recent_key(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     /// Records that data was received, and returns when.
@@ -748,12 +792,28 @@ impl<S> Session<S> {
     }
 
     /// Records that data was queued to be sent.
+    #[inline]
     fn touch_sent(&self) {
+        let key = self.recent_key();
+        if let Some((active_key, now)) = RECENT_NOW.get() {
+            if active_key == key {
+                let elapsed = now
+                    .saturating_duration_since(self.inner.started_at)
+                    .as_millis() as u64;
+                if elapsed > self.inner.last_sent_ms.load(Ordering::Relaxed) {
+                    self.inner
+                        .last_sent_ms
+                        .fetch_max(elapsed, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+
         let elapsed = self.inner.started_at.elapsed().as_millis() as u64;
         self.inner.last_sent_ms.store(elapsed, Ordering::Relaxed);
     }
 
-    /// Stops accepting data to send; the writer task sends what is queued and shuts down.
+    /// Stops accepting data to send; the writer sends what is queued and shuts down.
     pub(crate) fn close_send_queue(&self) {
         self.inner.send_queue.close();
     }
@@ -762,43 +822,6 @@ impl<S> Session<S> {
     /// open for whoever takes it over.
     pub(crate) fn detach_send_queue(&self) {
         self.inner.send_queue.detach();
-    }
-
-    /// The session's writer task. A failed or timed-out write closes the session. Returns the
-    /// writer for a connection that is taken over, or `None` when writing failed: the connection
-    /// is not worth handing over then.
-    pub(crate) async fn run_writer(
-        self,
-        mut writer: Box<dyn AsyncWrite + Send + Unpin>,
-    ) -> Option<Box<dyn AsyncWrite + Send + Unpin>> {
-        let send_timeout = self.inner.server.options().send_timeout;
-
-        // Pin here so the panic boundary only stores a reference to the writer future.
-        let written = {
-            let writing =
-                std::pin::pin!(self.inner.send_queue.run_writer(&mut writer, send_timeout));
-            catch_panic(writing).await
-        };
-        let reason = match written {
-            Ok(Ok(())) => return Some(writer),
-            Ok(Err(error)) => {
-                tracing::debug!(session = self.id(), %error, "send failed");
-                if error.kind() == io::ErrorKind::TimedOut {
-                    CloseReason::Timeout
-                } else {
-                    CloseReason::SocketError
-                }
-            }
-            Err(panic) => {
-                // A custom transport can unwind before the queue has woken blocked senders.
-                self.close_send_queue();
-                tracing::error!(session = self.id(), %panic, "session writer panicked");
-                CloseReason::InternalError
-            }
-        };
-
-        self.close(reason);
-        None
     }
 }
 
@@ -1121,5 +1144,141 @@ mod tests {
             assert_eq!(written, b"okabcabc");
         }
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recent_now_is_reused_only_during_the_first_synchronous_poll() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(LineFilter::default)
+            .on_started(move |info| {
+                tx.send(info).unwrap();
+                std::future::ready(())
+            })
+            .build()
+            .unwrap();
+        server.start_async().await.unwrap();
+        let info = rx.recv().await.unwrap();
+
+        let session = Session::new(
+            1,
+            ConnectionInfo::default(),
+            (),
+            true,
+            CancellationToken::new(),
+            info.clone(),
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let received = session.inner.started_at + Duration::from_millis(7);
+        let key = session.recent_key();
+
+        // Cross-session broadcast during Session 1's first poll must use real wall-clock time
+        // for Session 2 (even when Session 2 connected after Session 1's `received` instant).
+        let newer = Session::new(
+            2,
+            ConnectionInfo::default(),
+            (),
+            true,
+            CancellationToken::new(),
+            info,
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        crate::server::handle_with_limit(Duration::from_secs(1), Some(received), key, || async {
+            session.send(b"sync").await?;
+            newer.try_send(b"broadcast")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.inner.last_sent_ms.load(Ordering::Relaxed), 7);
+        assert!(newer.inner.last_sent_ms.load(Ordering::Relaxed) >= 5);
+        assert!(RECENT_NOW.get().is_none());
+
+        // An off-task send at a later timestamp must never be regressed by a first-poll reuse.
+        session.inner.last_sent_ms.store(30, Ordering::Relaxed);
+        crate::server::handle_with_limit(Duration::from_secs(1), Some(received), key, || async {
+            session.try_send(b"monotonic")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.inner.last_sent_ms.load(Ordering::Relaxed), 30);
+
+        crate::server::handle_with_limit(Duration::from_secs(1), Some(received), key, || async {
+            tokio::task::yield_now().await;
+            session.send(b"after_yield").await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(session.inner.last_sent_ms.load(Ordering::Relaxed) >= 35);
+        assert!(RECENT_NOW.get().is_none());
+
+        let panicked = crate::server::handle_with_limit(
+            Duration::from_secs(1),
+            Some(received),
+            key,
+            || async {
+                panic!("boom");
+            },
+        )
+        .await;
+        assert!(panicked.is_err());
+        assert!(RECENT_NOW.get().is_none());
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_free_is_closed_tracks_close_detach_and_server_shutdown() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(LineFilter::default)
+            .on_started(move |info| {
+                tx.send(info).unwrap();
+                std::future::ready(())
+            })
+            .build()
+            .unwrap();
+        server.start_async().await.unwrap();
+        let info = rx.recv().await.unwrap();
+
+        let local = Session::new(
+            1,
+            ConnectionInfo::default(),
+            (),
+            true,
+            CancellationToken::new(),
+            info.clone(),
+        );
+        assert!(!local.is_closed());
+        assert_eq!(local.status(), SessionStatus::Connecting);
+        local.close(CloseReason::LocalClosed);
+        assert!(local.is_closed());
+        assert_eq!(local.status(), SessionStatus::Closing);
+
+        let detached = Session::new(
+            2,
+            ConnectionInfo::default(),
+            (),
+            true,
+            CancellationToken::new(),
+            info.clone(),
+        );
+        let _handover = detached.detach().unwrap();
+        assert!(detached.is_closed());
+        assert_eq!(detached.status(), SessionStatus::Closing);
+
+        let server_bound = Session::new(
+            3,
+            ConnectionInfo::default(),
+            (),
+            true,
+            CancellationToken::new(),
+            info,
+        );
+        assert!(!server_bound.is_closed());
+        server.shutdown().await;
+        assert!(server_bound.is_closed());
+        assert_eq!(server_bound.status(), SessionStatus::Closing);
     }
 }

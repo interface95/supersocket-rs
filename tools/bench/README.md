@@ -134,31 +134,36 @@ wait for milliseconds. These results come from a Ryzen 9 9950X (bare metal, Ubun
 6.8), with the server pinned to 6 cores and `pipeline` running 16 threads on other cores, its own
 runtime set to `RT_MAX_IO_EVENTS=256` and `RT_MAX_IO_EVENTS_BUSY=61`. Every connection sends a
 32-byte ECHO and waits for the reply before it sends the next one (depth 1). Each case ran in 3
-alternating rounds; the table shows the medians. They were measured on 2026-12-16 at main commit
-`83664fd` with the changes that added these benchmark modes; the next main commit, `d58dc0f`, only
-moves an existing clock read under the send queue's lock. `multi_thread` is `bench_pipeline` on
-Tokio's multi-thread runtime, `percore` its `BENCH_RUNTIME=percore` mode, and .NET is SuperSocket
-2.1 on .NET 11.0.0. The last column compares requests per second.
+alternating rounds; the table shows the medians. `multi_thread` is `bench_pipeline` on Tokio's
+multi-thread runtime, `percore` its `BENCH_RUNTIME=percore` mode, `raw Tokio` is `raw_server`
+serving the same protocol directly on Tokio without framework features, and .NET is SuperSocket 2.1
+on .NET 11.0.0. The last two columns compare requests per second with .NET and with `raw_server`
+on the same runtime mode.
 
-| Server | Connections | Requests/s | p50 µs | p99 µs | vs .NET |
-|---|---:|---:|---:|---:|---:|
-| multi_thread (default) | 100 | 1,101,355 | 89 | 155 | 1.30× |
-| percore | 100 | 1,317,223 | 74 | 132 | 1.56× |
-| .NET SuperSocket | 100 | 844,285 | 105 | 314 | 1.00× |
-| multi_thread | 1000 | 1,421,518 | 703 | 1,288 | 1.69× |
-| percore | 1000 | 1,436,069 | 702 | 823 | 1.71× |
-| .NET | 1000 | 841,354 | 1,160 | 1,900 | 1.00× |
-| multi_thread | 5000 | 1,264,842 | 850 | 15,071 | 2.06× |
-| multi_thread, `max_io_events_per_tick` 256, `max_io_events_per_busy_tick` 61 | 5000 | 1,045,578 | 4,766 | 5,554 | 1.70× |
-| percore (`SO_REUSEPORT`, one current-thread runtime per core) | 5000 | 1,108,081 | 4,490 | 5,058 | 1.80× |
-| raw Tokio, percore (`raw_server`) | 5000 | 1,443,429 | 3,440 | 4,152 | 2.35× |
-| .NET | 5000 | 614,071 | 7,831 | 13,448 | 1.00× |
+| Server | Connections | Requests/s | p50 µs | p99 µs | vs .NET | vs raw Tokio |
+|---|---:|---:|---:|---:|---:|---:|
+| multi_thread (default) | 100 | 1,121,884 | 87 | 153 | 1.33× | 95.2% |
+| raw Tokio, multi_thread (`raw_server`) | 100 | 1,178,176 | 83 | 147 | 1.40× | 100.0% |
+| percore | 100 | 1,339,749 | 73 | 125 | 1.59× | 96.9% |
+| raw Tokio, percore (`raw_server`) | 100 | 1,382,896 | 70 | 124 | 1.64× | 100.0% |
+| .NET SuperSocket | 100 | 842,797 | 104 | 323 | 1.00× | — |
+| multi_thread | 1000 | 1,473,272 | 676 | 1,202 | 1.76× | 94.7% |
+| raw Tokio, multi_thread (`raw_server`) | 1000 | 1,555,320 | 637 | 1,107 | 1.85× | 100.0% |
+| percore | 1000 | 1,501,566 | 661 | 790 | 1.79× | 94.7% |
+| raw Tokio, percore (`raw_server`) | 1000 | 1,586,323 | 624 | 790 | 1.89× | 100.0% |
+| .NET | 1000 | 839,216 | 1,161 | 1,927 | 1.00× | — |
+| multi_thread | 5000 | 1,316,612 | 835 | 14,427 | 2.14× | 91.6% |
+| raw Tokio, multi_thread (`raw_server`) | 5000 | 1,436,926 | 1,198 | 8,860 | 2.33× | 100.0% |
+| multi_thread, `max_io_events_per_tick` 256, `max_io_events_per_busy_tick` 61 | 5000 | 1,045,578 | 4,766 | 5,554 | 1.70× | — |
+| percore (`SO_REUSEPORT`, one current-thread runtime per core) | 5000 | 1,262,659 | 3,881 | 4,678 | 2.05× | 87.6% |
+| raw Tokio, percore (`raw_server`) | 5000 | 1,440,986 | 3,463 | 3,797 | 2.34× | 100.0% |
+| .NET | 5000 | 616,006 | 7,824 | 13,222 | 1.00× | — |
 
 At 5,000 connections the default runtime's latency is bimodal: as the client's
-`latency_histogram_250us_doubling` shows, most requests take under a millisecond, but about 28%
-wait 8–16 ms, and they set the p99. The mean, 4.0 ms, is still half of SuperSocket's 8.1 ms. In
-this closed loop the mean latency is the number of connections divided by the throughput
-(5,000 / 1.26 M/s = 4.0 ms), so no setting lowers the mean without raising the throughput. The
+`latency_histogram_250us_doubling` shows, most requests take under a millisecond, but about 27%
+wait 8–16 ms, and they set the p99. The mean, 3.8 ms, is still under half of SuperSocket's 8.1 ms.
+In this closed loop the mean latency is the number of connections divided by the throughput
+(5,000 / 1.32 M/s = 3.8 ms), so no setting lowers the mean without raising the throughput. The
 remedies below make the waits even instead: p50 rises toward the mean, p99 falls.
 
 The cause is how the runtime schedules a flood of ready connections. A busy worker polls the I/O
@@ -289,18 +294,18 @@ BENCH_THREADS=16 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 6-15,2
 `BENCH_PORT`, `BENCH_THREADS` and `BENCH_RUNTIME` work as for `bench_pipeline`, and so do the
 runtime settings `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
 `RT_MAX_IO_EVENTS_BUSY`; `raw_server` ignores `RT_DISABLE_LIFO` and `RT_METRICS`. With
-`RAW_WRITER_TASK=1` the reading task queues the replies for a writer task of the connection, as
-the framework's send queue does; the difference to the default inline writes is the cost of that
-hand-over.
+`RAW_WRITER_TASK=1` the reading task queues the replies for a separate writer task per connection
+instead of draining them on the connection's own task as `supersocket-rs` now does; the difference
+to the default inline writes is the cost of that task hand-over.
 
 ### Why throughput is at most about twice .NET's
 
-In this loopback test, most of the work is the kernel's. `perf` puts about 80% of the Rust server's
-CPU time per request in the kernel's TCP and loopback code; user space takes about 1.0 µs per
+In this loopback test, most of the work is the kernel's. `perf` puts over 80% of the Rust server's
+CPU time per request in the kernel's TCP and loopback code; user space takes about 0.8–0.9 µs per
 request, against about 4.2 µs for .NET. Both servers pay for the kernel's part (.NET somewhat
-more), and a leaner user space only shortens the rest: in the table above the framework serves 1.3
-to 2.1 times as many requests as .NET, and even `raw_server` only about 2.35 times at 5,000
-connections.
+more), and a leaner user space only shortens the rest: in the table above the framework reaches
+88–97% of `raw_server` and serves 1.33 to 2.14 times as many requests as .NET, while `raw_server`
+itself serves at most 2.34 times at 5,000 connections.
 
 ## Isolated Rust optimization experiments
 

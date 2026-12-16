@@ -107,8 +107,14 @@ The first release.
 - `ListenOptions::reuse_port` sets `SO_REUSEPORT` on Unix (except Solaris, illumos, Cygwin and
   NuttX), so several servers, such as one per current-thread runtime, can share a TCP port.
 - Fewer clock reads per request: a serially handled package's handling deadline reuses the
-  timestamp of the read that delivered it, and the writer starts the send timeout only when a
-  write has to wait.
+  timestamp of the read that delivered it (and synchronous handler sends reuse it too), and the
+  writer starts the send timeout only when a write has to wait.
+- `SendQueue::writer` exposes `QueueWriter` and `InlineSendGuard` for draining outbound batches
+  inline on a connection's task. Server sessions now drive reads and writes on one monomorphic
+  task instead of spawning a separate writer task, recycle thread-local read and send buffers
+  while leaving idle connections at zero buffer capacity, check `Session::is_closed` and
+  `Session::status` without locking `CancellationToken`, scan lines and command keys directly with
+  `memchr`, and use flat slice lookup when at most eight commands are registered.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 

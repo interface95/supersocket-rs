@@ -6,7 +6,10 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -44,6 +47,7 @@ pub(crate) use hosted::SharedListeners;
 pub struct ServerInfo<S = ()> {
     lifecycle: Mutex<Lifecycle>,
     accepting: CancellationToken,
+    shutting_down: AtomicBool,
     options: Arc<ServerOptions>,
     #[cfg(feature = "config")]
     live: Option<watch::Sender<Arc<ServerOptions>>>,
@@ -112,6 +116,11 @@ impl<S> ServerInfo<S> {
         self.services
             .get(&TypeId::of::<T>())
             .and_then(|service| service.downcast_ref())
+    }
+
+    #[inline]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 }
 
@@ -213,6 +222,7 @@ pub(crate) trait DynPackageHandler<P, S>: Send + Sync {
 pub(crate) async fn handle_with_limit<Fut>(
     limit: Duration,
     received: Option<Instant>,
+    session_key: usize,
     start: impl FnOnce() -> Fut,
 ) -> Result<(), PackageError>
 where
@@ -225,9 +235,15 @@ where
         // handler's future is constructed. Most handlers finish on their first poll and,
         // given `received`, never read the clock.
         let started = received.unwrap_or_else(Instant::now);
-        let mut future = std::pin::pin!(start());
-        let first =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await;
+        let mut future = std::pin::pin!({
+            let _recent = crate::session::RecentNowGuard::enter(session_key, received);
+            start()
+        });
+        let first = std::future::poll_fn(|cx| {
+            let _recent = crate::session::RecentNowGuard::enter(session_key, received);
+            std::task::Poll::Ready(future.as_mut().poll(cx))
+        })
+        .await;
         if let std::task::Poll::Ready(result) = first {
             return Ok(result);
         }
@@ -751,6 +767,7 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 info: Arc::new(ServerInfo {
                     lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
                     accepting: CancellationToken::new(),
+                    shutting_down: AtomicBool::new(false),
                     options: Arc::new(self.options),
                     #[cfg(feature = "config")]
                     live: None,
@@ -876,6 +893,11 @@ pub(crate) struct ServerInner<P, S> {
 }
 
 impl<P, S> ServerInner<P, S> {
+    pub(crate) fn cancel_shutdown(&self) {
+        self.info.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown.cancel();
+    }
+
     /// The first registered global layer is closest to the underlying transport.
     pub(crate) fn layers<'a>(
         &'a self,
@@ -1558,7 +1580,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             }
         };
 
-        server.shutdown.cancel();
+        server.cancel_shutdown();
         server.tracker.close();
 
         // Drop any listeners of an idle server outside the lock, before other waiters finish.
@@ -1764,7 +1786,7 @@ async fn acquire_permit<P, S, L>(
     let permit = match &server.connection_limit {
         ConnectionLimit::Standalone(None) => {
             // The listener can finish an accept while cancellation is already in progress.
-            return (!server.info.accepting.is_cancelled() && !server.shutdown.is_cancelled())
+            return (!server.info.accepting.is_cancelled() && !server.info.is_shutting_down())
                 .then_some(None);
         }
         ConnectionLimit::Standalone(Some(limit)) => {
@@ -1922,14 +1944,21 @@ mod tests {
     async fn extractor_panic_records_internal_error_even_when_shutdown_cancels_callbacks() {
         use tokio::io::AsyncWriteExt;
 
-        let stop = Arc::new(std::sync::OnceLock::<CancellationToken>::new());
+        let stop = Arc::new(std::sync::OnceLock::<
+            std::sync::Weak<ServerInner<supersocket_proto::TextPackage, ()>>,
+        >::new());
         let request_stop = stop.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let server = Server::builder(supersocket_proto::LineFilter::default)
             .on_package(async |_, _| Ok(()))
             .on_error_with_context(
                 move |_| {
-                    request_stop.get().unwrap().cancel();
+                    request_stop
+                        .get()
+                        .unwrap()
+                        .upgrade()
+                        .unwrap()
+                        .cancel_shutdown();
                     panic!("extractor failed");
                 },
                 async |_, _, ()| ErrorAction::Continue,
@@ -1940,7 +1969,7 @@ mod tests {
             })
             .build()
             .unwrap();
-        stop.set(server.inner.shutdown.clone()).unwrap();
+        stop.set(Arc::downgrade(&server.inner)).unwrap();
         server.start().unwrap();
         let (mut peer, stream) = tokio::io::duplex(32);
         server
@@ -1965,7 +1994,7 @@ mod tests {
                 std::task::Poll::Pending
             });
 
-            let result = handle_with_limit(Duration::MAX, received, || handler).await;
+            let result = handle_with_limit(Duration::MAX, received, 0, || handler).await;
 
             assert_eq!(polls, 1);
             assert!(matches!(result, Err(PackageError::Timeout(Duration::MAX))));
@@ -1989,7 +2018,7 @@ mod tests {
                 std::task::Poll::Pending
             });
 
-            let result = handle_with_limit(limit, received, || handler).await;
+            let result = handle_with_limit(limit, received, 0, || handler).await;
 
             assert_eq!(polls, 1);
             assert!(
@@ -2003,7 +2032,7 @@ mod tests {
     async fn a_handler_ready_on_its_first_poll_is_never_cut_off() {
         let limit = Duration::from_millis(20);
         for received in [Some(ago(limit * 2)), None] {
-            let result = handle_with_limit(limit, received, || async move {
+            let result = handle_with_limit(limit, received, 0, || async move {
                 if received.is_none() {
                     std::thread::sleep(limit * 2);
                 }
@@ -2019,7 +2048,7 @@ mod tests {
     #[tokio::test]
     async fn a_handler_that_yields_within_the_limit_succeeds() {
         for received in [Some(Instant::now()), None] {
-            let result = handle_with_limit(Duration::from_secs(5), received, || async {
+            let result = handle_with_limit(Duration::from_secs(5), received, 0, || async {
                 tokio::task::yield_now().await;
                 Ok(())
             })
@@ -2033,7 +2062,7 @@ mod tests {
     async fn a_waiting_handler_gets_only_what_is_left_of_the_limit() {
         let received = ago(Duration::from_millis(900));
 
-        let result = handle_with_limit(Duration::from_secs(1), Some(received), || async {
+        let result = handle_with_limit(Duration::from_secs(1), Some(received), 0, || async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             Ok(())
         })

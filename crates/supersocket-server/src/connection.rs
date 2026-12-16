@@ -1,14 +1,19 @@
 use std::{
     future::{Future, poll_fn},
+    io,
     pin::pin,
-    sync::Arc,
-    task::Poll,
+    sync::{
+        Arc,
+        atomic::{Ordering, fence},
+    },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use bytes::BytesMut;
 use supersocket_connection::{
-    BoxStream, PackageReader, ReadError, ReadOptions, Rewind, catch_panic, catch_panic_sync,
+    BoxStream, InlineSendGuard, PackageReader, QueueWriter, ReadError, ReadOptions, Rewind,
+    catch_panic, catch_panic_sync,
 };
 use supersocket_proto::BoxFilter;
 use tokio::{
@@ -84,7 +89,7 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
                 id,
                 connection,
                 reader,
-                Box::new(writer),
+                writer,
                 InitialInput::Buffered(buffered),
                 deadline,
             )
@@ -151,7 +156,7 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
                 id,
                 connection,
                 reader,
-                Box::new(writer),
+                writer,
                 InitialInput::default(),
                 deadline,
             )
@@ -373,20 +378,12 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
         return;
     }
 
-    // Preserve the concrete reader on transports that do not need custom I/O halves.
+    // Preserve the concrete halves on transports that do not need custom I/O halves.
     let Some(stream) = setup_io(&server.shutdown, deadline, "stream layers", wrapping).await else {
         return;
     };
     let (reader, writer) = tokio::io::split(stream);
-    if let Some(session) = start(
-        server,
-        id,
-        connection,
-        reader,
-        Box::new(writer),
-        initial,
-        deadline,
-    ) {
+    if let Some(session) = start(server, id, connection, reader, writer, initial, deadline) {
         session.await;
     }
 }
@@ -496,19 +493,20 @@ fn read_options(options: &ServerOptions) -> ReadOptions {
 
 /// Creates the session and the reader of its packages, which starts with `initial`, and returns
 /// the task that runs the session; `None` when the pipeline filter cannot be created.
-fn start<P, S, R>(
+fn start<P, S, R, W>(
     server: &Arc<ServerInner<P, S>>,
     id: u64,
     connection: ConnectionInfo,
     reader: R,
-    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    writer: W,
     initial: InitialInput<P>,
     deadline: Instant,
-) -> Option<impl Future<Output = ()> + use<P, S, R>>
+) -> Option<impl Future<Output = ()> + use<P, S, R, W>>
 where
     P: Send + 'static,
     S: SessionState,
     R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
 {
     let state = match catch_panic_sync(|| (server.session_factory)(&connection)) {
         Ok(state) => state,
@@ -562,9 +560,9 @@ where
     ))
 }
 
-/// Makes sure a session never outlives its connection task, even if the task unwinds: the writer
-/// task stops and the session leaves the container. On the normal path these already happened and
-/// repeating them has no effect.
+/// Makes sure a session never outlives its connection task, even if the task unwinds: the send
+/// queue closes and the session leaves the container. On the normal path these already happened
+/// and repeating them has no effect.
 struct Cleanup<S> {
     session: Session<S>,
 }
@@ -578,44 +576,176 @@ impl<S> Drop for Cleanup<S> {
     }
 }
 
-async fn run_session<P, S, R>(
+/// Drives a session's outbound [`QueueWriter`] inline on the connection's own task.
+struct SessionWriter<'a, S, W> {
+    session: &'a Session<S>,
+    writer: Option<QueueWriter<'a, W, Arc<ServerOptions>>>,
+    registered_waker: Option<Waker>,
+}
+
+impl<'a, S, W> SessionWriter<'a, S, W>
+where
+    W: AsyncWrite + Unpin,
+{
+    fn new(session: &'a Session<S>, writer: W, send_timeout: Option<Duration>) -> Self {
+        Self {
+            session,
+            writer: Some(session.send_queue().writer(writer, send_timeout)),
+            registered_waker: None,
+        }
+    }
+
+    #[inline]
+    fn inline_guard(&mut self) -> Option<InlineSendGuard<'_>> {
+        self.writer.as_mut().map(QueueWriter::enter_inline)
+    }
+
+    #[inline]
+    fn needs_poll(&self, cx: &Context<'_>) -> bool {
+        let Some(qw) = &self.writer else {
+            return false;
+        };
+
+        qw.has_work()
+            || !self
+                .registered_waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+    }
+
+    fn poll_step(&mut self, cx: &mut Context<'_>) -> (Poll<()>, bool) {
+        let Some(qw) = &self.writer else {
+            return (Poll::Ready(()), false);
+        };
+        if qw.is_finished() {
+            return (Poll::Ready(()), false);
+        }
+
+        if !self.needs_poll(cx) {
+            return (Poll::Pending, false);
+        }
+
+        let outcome = catch_panic_sync(|| {
+            self.writer
+                .as_mut()
+                .expect("writer is present")
+                .poll_drain(cx)
+        });
+        match outcome {
+            Ok(Poll::Pending) => {
+                if self.writer.as_ref().is_some_and(|qw| !qw.has_work())
+                    && !self
+                        .registered_waker
+                        .as_ref()
+                        .is_some_and(|waker| waker.will_wake(cx.waker()))
+                {
+                    self.registered_waker = Some(cx.waker().clone());
+                }
+
+                (Poll::Pending, false)
+            }
+            Ok(Poll::Ready(Ok(()))) => (Poll::Ready(()), false),
+            Ok(Poll::Ready(Err(error))) => {
+                self.writer = None;
+                tracing::debug!(session = self.session.id(), %error, "send failed");
+                let reason = if error.kind() == io::ErrorKind::TimedOut {
+                    CloseReason::Timeout
+                } else {
+                    CloseReason::SocketError
+                };
+                self.session.close(reason);
+                (Poll::Ready(()), true)
+            }
+            Err(panic) => {
+                self.writer = None;
+                self.session.close_send_queue();
+                tracing::error!(session = self.session.id(), %panic, "session writer panicked");
+                self.session.close(CloseReason::InternalError);
+                (Poll::Ready(()), true)
+            }
+        }
+    }
+
+    async fn drive<F: Future>(&mut self, future: F) -> F::Output {
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            loop {
+                // If a previous batch is still in flight or pending on entry, give the writer
+                // fresh coop budget first so a busy reader/handler loop cannot starve writes.
+                // Falling through on failure lets `future` observe `is_closed()` at once.
+                if self.writer.as_ref().is_some_and(QueueWriter::has_work) {
+                    let _ = self.poll_step(cx);
+                }
+
+                let output = {
+                    let _inline = self.inline_guard();
+                    future.as_mut().poll(cx)
+                };
+                if let Poll::Ready(output) = output {
+                    // Best-effort non-blocking flush of anything queued right before returning.
+                    if self.writer.as_ref().is_some_and(QueueWriter::has_work) {
+                        let _ = self.poll_step(cx);
+                    }
+
+                    return Poll::Ready(output);
+                }
+
+                // `_inline` has been dropped, resetting `inline_active = false` with `SeqCst`
+                // before `poll_step` checks `has_pending`. Drain any newly queued bytes inline
+                // and keep `cx.waker()` registered for off-task senders.
+                let (_, closed) = self.poll_step(cx);
+                if closed {
+                    // Re-poll `future` immediately so `read_loop` / `register` exits in this poll.
+                    continue;
+                }
+
+                return Poll::Pending;
+            }
+        })
+        .await
+    }
+
+    async fn finish(mut self) -> Option<W> {
+        poll_fn(|cx| self.poll_step(cx).0).await;
+        self.writer.and_then(QueueWriter::into_inner)
+    }
+}
+
+async fn run_session<P, S, R, W>(
     server: Arc<ServerInner<P, S>>,
     session: Session<S>,
     mut packages: PackageReader<R, P>,
-    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    writer: W,
     initial_handshake: Option<Box<P>>,
     deadline: Instant,
 ) where
     P: Send + 'static,
     S: SessionState,
     R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
 {
-    let mut writer_task = server.tracker.spawn(session.clone().run_writer(writer));
+    let mut writer = SessionWriter::new(&session, writer, server.info.options().send_timeout);
     let _cleanup = Cleanup {
         session: session.clone(),
     };
 
-    if let Err(reason) = register(&server, &session, deadline).await {
+    if let Err(reason) = writer.drive(register(&server, &session, deadline)).await {
         tracing::debug!(%reason, "session registration failed");
-        if tokio::time::timeout_at(close_deadline(&server), &mut writer_task)
-            .await
-            .is_err()
-        {
-            writer_task.abort();
-        }
+        let _ = tokio::time::timeout_at(close_deadline(&server), writer.finish()).await;
         return;
     }
 
     let mut connected = false;
-    let reason = read_loop(
-        &server,
-        &session,
-        &mut packages,
-        &mut connected,
-        initial_handshake,
-        deadline,
-    )
-    .await;
+    let reason = writer
+        .drive(read_loop(
+            &server,
+            &session,
+            &mut packages,
+            &mut connected,
+            initial_handshake,
+            deadline,
+        ))
+        .await;
     session.close(reason);
     let reason = session.close_reason().unwrap_or(CloseReason::Unknown);
 
@@ -630,7 +760,9 @@ async fn run_session<P, S, R>(
             .as_ref()
             .and_then(|handler| handler.closing(&session, reason))
         {
-            if let Err(panic) = catch_panic(tokio::time::timeout_at(deadline, closing)).await {
+            if let Err(panic) =
+                catch_panic(tokio::time::timeout_at(deadline, writer.drive(closing))).await
+            {
                 tracing::error!(%panic, "PackageHandler::closing panicked");
             }
         }
@@ -640,19 +772,15 @@ async fn run_session<P, S, R>(
     } else {
         session.close_send_queue();
     }
-    let writer = match tokio::time::timeout_at(deadline, &mut writer_task).await {
-        Ok(Ok(writer)) => writer,
-        Ok(Err(_)) => None,
-        Err(_) => {
-            writer_task.abort();
-            None
-        }
-    };
+    let transport = tokio::time::timeout_at(deadline, writer.finish())
+        .await
+        .ok()
+        .flatten();
     if detaching {
         let (reader, buffered) = packages.into_parts();
-        session.hand_over(writer.map(|writer| crate::Detached {
+        session.hand_over(transport.map(|writer| crate::Detached {
             reader: Box::new(reader),
-            writer,
+            writer: Box::new(writer),
             buffered,
         }));
     } else {
@@ -807,6 +935,8 @@ where
     let read_done = (server.on_error.is_some()
         && (updates.is_some() || matches!(handling, PackageHandling::Concurrent { .. })))
     .then(|| close_token.child_token());
+    let mut closing = pin!(close_token.cancelled());
+    let mut closing_waker: Option<Waker> = None;
 
     // Only the package decoded right after a read counts its handling time from that read:
     // a package that was already buffered waited for earlier handlers.
@@ -860,7 +990,7 @@ where
             }
         }
 
-        if close_token.is_cancelled() {
+        if session.is_closed() {
             break cancelled_reason(server);
         }
 
@@ -884,12 +1014,41 @@ where
             Err(error) => break undecodable(error),
             Ok(None) => {
                 let read = {
-                    let filling = pin!(packages.fill());
-                    tokio::select! {
-                        biased;
-                        () = close_token.cancelled() => break cancelled_reason(server),
-                        read = catch_panic(filling) => read,
-                    }
+                    let mut filling = pin!(catch_panic(packages.fill()));
+                    let polled = poll_fn(|cx| {
+                        if session.is_closed() {
+                            return Poll::Ready(None);
+                        }
+
+                        if let Poll::Ready(read) = filling.as_mut().poll(cx) {
+                            return Poll::Ready(Some(read));
+                        }
+
+                        if !closing_waker
+                            .as_ref()
+                            .is_some_and(|waker| waker.will_wake(cx.waker()))
+                        {
+                            if closing.as_mut().poll(cx).is_ready() {
+                                session.mark_closing();
+                                return Poll::Ready(None);
+                            }
+
+                            closing_waker = Some(cx.waker().clone());
+                        }
+
+                        fence(Ordering::SeqCst);
+                        if session.is_closed() {
+                            return Poll::Ready(None);
+                        }
+
+                        Poll::Pending
+                    })
+                    .await;
+                    let Some(read) = polled else {
+                        break cancelled_reason(server);
+                    };
+
+                    read
                 };
                 read_at = match received(session, read) {
                     Ok(time) => time,
@@ -923,7 +1082,7 @@ where
                 .await
             }
             PackageHandling::Concurrent { .. } => {
-                if close_token.is_cancelled() {
+                if session.is_closed() {
                     break cancelled_reason(server);
                 }
 
@@ -977,7 +1136,7 @@ where
     let close_token = session.close_token();
     let mut timeout = pin!(tokio::time::sleep_until(deadline));
     loop {
-        if close_token.is_cancelled() {
+        if session.is_closed() {
             return Err(cancelled_reason(server));
         }
 
@@ -1078,7 +1237,7 @@ fn undecodable(error: ReadError) -> CloseReason {
 // When the session closed itself its reason is already recorded, so this only matters when the
 // whole server is shutting down.
 fn cancelled_reason<P, S>(server: &ServerInner<P, S>) -> CloseReason {
-    if server.shutdown.is_cancelled() {
+    if server.info.is_shutting_down() || server.shutdown.is_cancelled() {
         CloseReason::ServerShutdown
     } else {
         CloseReason::LocalClosed
@@ -1099,15 +1258,16 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     let Some(handler) = &server.package_handler else {
         return;
     };
+    let key = session.recent_key();
 
     let mut request_error = None;
     let handled = match (scheduler, &server.on_error) {
         // Direct dispatch keeps the common path independent of context storage.
         (None, None | Some(ErrorHandler::Plain(_))) => {
-            handle_with_limit(limit, received, || handler.handle(session, package)).await
+            handle_with_limit(limit, received, key, || handler.handle(session, package)).await
         }
         (Some(scheduler), on_error) => {
-            handle_with_limit(limit, received, || {
+            handle_with_limit(limit, received, key, || {
                 if let Some(ErrorHandler::WithContext(capture)) = on_error {
                     request_error = Some(capture(&package));
                 }
@@ -1116,7 +1276,7 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
             .await
         }
         (None, Some(ErrorHandler::WithContext(capture))) => {
-            handle_with_limit(limit, received, || {
+            handle_with_limit(limit, received, key, || {
                 request_error = Some(capture(&package));
                 handler.handle(session, package)
             })

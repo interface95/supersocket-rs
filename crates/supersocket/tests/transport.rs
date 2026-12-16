@@ -1437,3 +1437,96 @@ async fn a_serial_handler_counts_its_limit_from_the_read_that_completed_the_pack
     assert_eq!(client.line().await, "half");
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serial_handler_flushes_queued_writes_when_yielding_on_another_future() {
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let ack_rx = Arc::new(Mutex::new(Some(ack_rx)));
+    let (server, address) = start(
+        Server::builder(LineFilter::default)
+            .configure(|options| options.package_handling = PackageHandling::Serial)
+            .on_package(move |session, _| {
+                let ack = ack_rx.lock().unwrap().take().expect("handled once");
+                async move {
+                    session.send("step1\r\n").await?;
+                    ack.await.unwrap();
+                    session.send("step2\r\n").await?;
+                    Ok(())
+                }
+            }),
+    );
+    let mut client = Client::connect(address).await;
+
+    client.send(b"go\r\n").await;
+    assert_eq!(client.line().await, "step1");
+    ack_tx.send(()).unwrap();
+    assert_eq!(client.line().await, "step2");
+
+    server.shutdown().await;
+    client.expect_closed().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn off_task_sends_flush_to_an_idle_session_that_has_never_sent() {
+    let (connected, mut sessions) = mpsc::unbounded_channel();
+    let (server, address) = start(Server::builder(LineFilter::default).on_connected(
+        move |session| {
+            connected.send(session).unwrap();
+            std::future::ready(())
+        },
+    ));
+    let mut client = Client::connect(address).await;
+    let session = timeout(WAIT, sessions.recv()).await.unwrap().unwrap();
+    // Let the connection task park in its initial idle read poll before pushing from off-task.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let pushed = tokio::spawn(async move {
+        session.send("pushed\r\n").await.unwrap();
+        session
+    });
+    assert_eq!(client.line().await, "pushed");
+
+    let session = pushed.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    session.send("again\r\n").await.unwrap();
+    assert_eq!(client.line().await, "again");
+
+    server.shutdown().await;
+    client.expect_closed().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serial_handler_drains_backpressure_across_sequential_sends() {
+    let expected: Vec<u8> = (0u8..10).flat_map(|index| [b'a' + index; 128]).collect();
+    let (server, address) = start(
+        Server::builder(LineFilter::default)
+            .configure(|options| {
+                options.package_handling = PackageHandling::Serial;
+                options.send_buffer_limit = 64;
+            })
+            .on_package(async |session, _| {
+                for index in 0u8..10 {
+                    let chunk = [b'a' + index; 128];
+                    session.send(chunk).await?;
+                }
+
+                Ok(())
+            }),
+    );
+
+    // Exercise both a tight in-memory pipe and a real TCP socket under the 64-byte queue limit.
+    let (peer, stream) = tokio::io::duplex(64);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    let (reader, writer) = tokio::io::split(peer);
+    let mut duplex_client = Client::new(reader, writer);
+    duplex_client.send(b"burst\r\n").await;
+    assert_eq!(duplex_client.bytes(expected.len()).await, expected);
+
+    let mut tcp_client = Client::connect(address).await;
+    tcp_client.send(b"burst\r\n").await;
+    assert_eq!(tcp_client.bytes(expected.len()).await, expected);
+
+    server.shutdown().await;
+}

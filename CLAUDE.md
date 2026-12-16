@@ -121,7 +121,8 @@ feed `serve_stream`:
 3. `start` creates the session state first and passes it with connection metadata to the
    filter factory. Both run under `catch_panic_sync`. The initial filter and each replacement
    receive the state through `set_context`.
-4. `run_session`: spawns the writer task (`SendQueue::run_writer`); runs middleware
+4. `run_session`: drives outbound writes inline on the connection task (`SendQueue::writer` /
+   `QueueWriter`); runs middleware
    `register_session` in `order()` (a rejection, panic, timeout or closure rolls back the
    already-registered middleware in reverse); unless `require_handshake` is set, `connect` adds
    the session to the `SessionContainer` and runs `SessionState::on_connected` + `on_connected`.
