@@ -35,6 +35,7 @@ mod filter_factory;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
+mod handoff;
 #[cfg(feature = "json")]
 mod json;
 mod layer;
