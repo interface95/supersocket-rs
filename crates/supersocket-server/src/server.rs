@@ -19,7 +19,10 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{Semaphore, watch},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TrackedFuture},
+};
 
 use crate::{
     BoxError, BoxFuture, Error, HandlerResult, connection,
@@ -898,6 +901,16 @@ impl<P, S> ServerInner<P, S> {
         self.shutdown.cancel();
     }
 
+    /// Dispatches an already tracked connection task. Callers that must register with
+    /// `self.tracker` under the lifecycle lock track the future before releasing it and
+    /// hand the tracked future here afterwards.
+    pub(crate) fn spawn_connection<F>(&self, task: TrackedFuture<F>)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(task);
+    }
+
     /// The first registered global layer is closest to the underlying transport.
     pub(crate) fn layers<'a>(
         &'a self,
@@ -1536,6 +1549,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             }
         };
 
+        let Some(deadline) = connection::handshake_deadline(server) else {
+            return Ok(());
+        };
+
         // Register before shutdown can close the tracker. Spawn outside the lock.
         let task = server.tracker.track_future(connection::serve_stream(
             server.clone(),
@@ -1544,9 +1561,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             None,
             initial,
             permit,
+            deadline,
         ));
         drop(lifecycle);
-        tokio::spawn(task);
+        server.spawn_connection(task);
         Ok(())
     }
 
@@ -1692,44 +1710,54 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
         let Some(permit) = acquire_permit(&server, &mut listener).await else {
             break;
         };
+        let Some(deadline) = connection::handshake_deadline(&server) else {
+            continue;
+        };
+
         // The TLS handshake and session setup run in the connection's own task, so a slow
         // client never holds up the accept loop.
         match accepted {
             Accepted::Tcp(stream) => {
                 if !server.setup.is_empty() || !endpoint.setup.is_empty() {
-                    server.tracker.spawn(connection::serve_layered_tcp(
-                        server.clone(),
-                        stream,
-                        endpoint.clone(),
-                        permit,
+                    server.spawn_connection(server.tracker.track_future(
+                        connection::serve_layered_tcp(
+                            server.clone(),
+                            stream,
+                            endpoint.clone(),
+                            permit,
+                            deadline,
+                        ),
                     ));
                     continue;
                 }
                 #[cfg(feature = "tls")]
                 if endpoint.tls.is_some() {
-                    server.tracker.spawn(connection::serve_tls(
+                    server.spawn_connection(server.tracker.track_future(connection::serve_tls(
                         server.clone(),
                         stream,
                         endpoint.clone(),
                         permit,
-                    ));
+                        deadline,
+                    )));
                     continue;
                 }
-                server.tracker.spawn(connection::serve(
+                server.spawn_connection(server.tracker.track_future(connection::serve(
                     server.clone(),
                     stream,
                     endpoint.clone(),
                     permit,
-                ));
+                    deadline,
+                )));
             }
             #[cfg(unix)]
             Accepted::Unix(stream) => {
-                server.tracker.spawn(connection::serve_unix(
+                server.spawn_connection(server.tracker.track_future(connection::serve_unix(
                     server.clone(),
                     stream,
                     endpoint.clone(),
                     permit,
-                ));
+                    deadline,
+                )));
             }
         }
     }
@@ -1765,14 +1793,19 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
         let Some(permit) = acquire_permit(&server, &mut incoming).await else {
             return;
         };
-        server.tracker.spawn(connection::serve_stream(
+        let Some(deadline) = connection::handshake_deadline(&server) else {
+            continue;
+        };
+
+        server.spawn_connection(server.tracker.track_future(connection::serve_stream(
             server.clone(),
             stream,
             connection,
             setup.clone(),
             connection::InitialInput::default(),
             permit,
-        ));
+            deadline,
+        )));
     }
 }
 

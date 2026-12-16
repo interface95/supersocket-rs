@@ -115,6 +115,9 @@ The first release.
   while leaving idle connections at zero buffer capacity, check `Session::is_closed` and
   `Session::status` without locking `CancellationToken`, scan lines and command keys directly with
   `memchr`, and use flat slice lookup when at most eight commands are registered.
+- `handshake_timeout` now starts as soon as a connection is admitted and before its task is
+  dispatched, so queue wait before the first poll counts toward the limit; expired deadlines
+  never produce a session, with or without middleware.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 

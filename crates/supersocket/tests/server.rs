@@ -1028,13 +1028,14 @@ async fn sessions_that_do_not_complete_the_handshake_in_time_are_closed() {
     );
 
     // Data keeps arriving, but never a complete handshake: the deadline still holds.
+    // The server can accept before connect() resumes.
+    let started = Instant::now();
     let (mut reader, mut writer) = TcpStream::connect(address).await.unwrap().into_split();
     let trickle = tokio::spawn(async move {
         while writer.write_all(b"x").await.is_ok() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-    let started = Instant::now();
     let mut rest = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
         .await
@@ -2364,5 +2365,231 @@ async fn multi_stage_pipeline_filter_drives_real_sessions_and_enforces_bounds() 
     oversized.expect_closed().await;
     assert_eq!(next_reason(&mut reasons).await, CloseReason::ProtocolError);
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_handshake_deadline_before_first_poll_closes_without_middleware() {
+    let limit = Duration::from_millis(20);
+
+    for require_handshake in [false, true] {
+        let connected = Arc::new(AtomicBool::new(false));
+        let handled = Arc::new(AtomicBool::new(false));
+        let on_connected = connected.clone();
+        let on_package = handled.clone();
+        let mut builder = Server::builder(LineFilter::default)
+            .configure(move |options| options.handshake_timeout = limit)
+            .on_connected(move |_| {
+                on_connected.store(true, Ordering::SeqCst);
+                async {}
+            })
+            .on_package(move |session, _| {
+                on_package.store(true, Ordering::SeqCst);
+                session.complete_handshake();
+                async { Ok(()) }
+            });
+        if require_handshake {
+            builder = builder.require_handshake();
+        }
+
+        let server = builder.build().unwrap();
+        server.start().unwrap();
+
+        let (mut peer, stream) = tokio::io::duplex(64);
+        if require_handshake {
+            server
+                .serve_connection_with_handshake(
+                    stream,
+                    ConnectionInfo::default(),
+                    TextPackage {
+                        text: String::from("HELLO"),
+                    },
+                    LineFilter::default(),
+                    BytesMut::new(),
+                )
+                .unwrap();
+        } else {
+            server
+                .serve_connection(stream, ConnectionInfo::default())
+                .unwrap();
+        }
+
+        // Keep the single runtime thread busy past the deadline before the task is first polled.
+        let past_deadline = tokio::time::Instant::now() + limit + Duration::from_millis(20);
+        while tokio::time::Instant::now() < past_deadline {
+            std::thread::sleep(limit);
+        }
+
+        tokio::task::yield_now().await;
+
+        let mut rest = Vec::new();
+        let read = timeout(WAIT, peer.read_to_end(&mut rest))
+            .await
+            .expect("peer did not see the connection closed")
+            .unwrap();
+        assert_eq!(read, 0);
+
+        server.shutdown().await;
+        assert!(!connected.load(Ordering::SeqCst));
+        assert!(!handled.load(Ordering::SeqCst));
+        assert_eq!(server.info().session_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn expired_handshake_deadline_before_first_poll_closes_with_middleware() {
+    struct Probe(Arc<AtomicBool>);
+
+    impl Middleware for Probe {
+        async fn register_session(&self, _session: &Session) -> bool {
+            self.0.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    let limit = Duration::from_millis(20);
+    let registered = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(AtomicBool::new(false));
+    let on_connected = connected.clone();
+    let server = Server::builder(LineFilter::default)
+        .middleware(Probe(registered.clone()))
+        .configure(move |options| options.handshake_timeout = limit)
+        .on_connected(move |_| {
+            on_connected.store(true, Ordering::SeqCst);
+            async {}
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    let (mut peer, stream) = tokio::io::duplex(64);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+
+    // Keep the single runtime thread busy past the deadline before the task is first polled.
+    let past_deadline = tokio::time::Instant::now() + limit + Duration::from_millis(20);
+    while tokio::time::Instant::now() < past_deadline {
+        std::thread::sleep(limit);
+    }
+
+    tokio::task::yield_now().await;
+
+    let mut rest = Vec::new();
+    let read = timeout(WAIT, peer.read_to_end(&mut rest))
+        .await
+        .expect("peer did not see the connection closed")
+        .unwrap();
+    assert_eq!(read, 0);
+
+    server.shutdown().await;
+    assert!(!registered.load(Ordering::SeqCst));
+    assert!(!connected.load(Ordering::SeqCst));
+    assert_eq!(server.info().session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_handshake_deadline_on_plain_tcp_closes_without_middleware() {
+    let limit = Duration::from_millis(20);
+    let connected = Arc::new(AtomicBool::new(false));
+    let on_connected = connected.clone();
+    let (server, address) = start(
+        echo_lines()
+            .configure(move |options| options.handshake_timeout = limit)
+            .on_accept(move |_| {
+                let past_deadline = tokio::time::Instant::now() + limit + Duration::from_millis(20);
+                while tokio::time::Instant::now() < past_deadline {
+                    std::thread::sleep(limit);
+                }
+
+                true
+            })
+            .on_connected(move |_| {
+                on_connected.store(true, Ordering::SeqCst);
+                async {}
+            }),
+    );
+
+    let mut client = Client::connect(address).await;
+    client.expect_closed().await;
+
+    server.shutdown().await;
+    assert!(!connected.load(Ordering::SeqCst));
+    assert_eq!(server.info().session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_connection_slot_does_not_count_toward_handshake_timeout() {
+    struct Incoming(tokio::sync::mpsc::Receiver<supersocket::BoxStream>);
+
+    impl supersocket::Listener for Incoming {
+        fn local_addr(&self) -> supersocket::ListenAddr {
+            supersocket::ListenAddr::Other("memory".into())
+        }
+
+        async fn accept(
+            &mut self,
+        ) -> std::io::Result<Option<(supersocket::BoxStream, ConnectionInfo)>> {
+            Ok(self
+                .0
+                .recv()
+                .await
+                .map(|stream| (stream, ConnectionInfo::default())))
+        }
+    }
+
+    let limit = Duration::from_millis(200);
+    let wait = limit + Duration::from_millis(100);
+
+    // TCP listener (`accept_loop`).
+    let (server, address) = start(echo_lines().configure(move |options| {
+        options.max_connections = Some(1);
+        options.handshake_timeout = limit;
+    }));
+    let mut first = Client::connect(address).await;
+    first.send(b"one\r\n").await;
+    assert_eq!(first.line().await, "one");
+
+    let mut second = Client::connect(address).await;
+    second.send(b"two\r\n").await;
+    tokio::time::sleep(wait).await;
+    assert_eq!(server.info().session_count(), 1);
+
+    drop(first);
+    assert_eq!(second.line().await, "two");
+    server.shutdown().await;
+
+    // Custom listener (`custom_accept_loop`).
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let server = echo_lines()
+        .listener(Incoming(rx))
+        .configure(move |options| {
+            options.max_connections = Some(1);
+            options.handshake_timeout = limit;
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    let (peer1, stream1) = tokio::io::duplex(64);
+    tx.send(Box::new(stream1)).await.unwrap();
+    let (r1, w1) = tokio::io::split(peer1);
+    let mut first = Client::new(r1, w1);
+    first.send(b"one\r\n").await;
+    assert_eq!(first.line().await, "one");
+
+    let (peer2, stream2) = tokio::io::duplex(64);
+    tx.send(Box::new(stream2)).await.unwrap();
+
+    // The one-slot channel has room again only after the listener accepted the stream.
+    drop(timeout(WAIT, tx.reserve()).await.unwrap().unwrap());
+    tokio::time::sleep(wait).await;
+    assert_eq!(server.info().session_count(), 1);
+
+    drop(first);
+    let (r2, w2) = tokio::io::split(peer2);
+    let mut second = Client::new(r2, w2);
+    second.send(b"two\r\n").await;
+    assert_eq!(second.line().await, "two");
     server.shutdown().await;
 }
