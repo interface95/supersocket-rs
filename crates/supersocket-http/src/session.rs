@@ -1,9 +1,33 @@
-use std::{fmt, future::Future, io, time::Duration};
+use std::{
+    borrow::Borrow,
+    fmt,
+    future::{Future, poll_fn},
+    io,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
 
 use bytes::BytesMut;
 use supersocket_server::{CloseReason, Session, SessionState};
+use tokio::sync::Notify;
 
 use crate::{HttpRequest, HttpResponse};
+
+const STREAM_UNSTARTED: u8 = 0;
+const STREAM_OPEN: u8 = 1;
+const STREAM_CLOSED: u8 = 2;
+
+const SSE_UNSTARTED: u8 = 0;
+const SSE_STARTING: u8 = 1;
+const SSE_CLOSING: u8 = 2;
+const SSE_ABORTED: u8 = 3;
+const SSE_OPEN: u8 = 4;
+const SSE_CLOSED: u8 = 5;
 
 /// Sending HTTP responses on a [`Session`].
 pub trait HttpSessionExt {
@@ -22,6 +46,54 @@ pub trait HttpSessionExt {
         request: &HttpRequest,
         response: HttpResponse,
     ) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Starts a close-delimited streaming HTTP response with `response` as the initial head (and
+    /// any initial body on `response`), returning an [`HttpStreamWriter`] that stays open across
+    /// tasks until explicitly ended with [`HttpStreamWriter::end`] or all clones are dropped.
+    /// Requires a completed handshake and permanently stops further HTTP request dispatch on this
+    /// connection.
+    fn start_stream(
+        &self,
+        response: HttpResponse,
+    ) -> impl Future<Output = io::Result<HttpStreamWriter<Self::State>>> + Send
+    where
+        Self: Borrow<Session<Self::State>>,
+        Self::State: SessionState,
+    {
+        start_http_stream(self.borrow(), response)
+    }
+
+    /// Like [`start_stream`](Self::start_stream), adapting `response` to `request` (such as
+    /// omitting body writes for `HEAD`).
+    fn respond_stream(
+        &self,
+        request: &HttpRequest,
+        response: HttpResponse,
+    ) -> impl Future<Output = io::Result<HttpStreamWriter<Self::State>>> + Send
+    where
+        Self: Borrow<Session<Self::State>>,
+        Self::State: SessionState,
+    {
+        start_http_stream(self.borrow(), response.for_request(request))
+    }
+
+    /// Creates an unstarted [`SseWriter`] without performing I/O or stopping HTTP dispatch yet,
+    /// like SuperSocket's `CreateSSEWriter`. Call [`SseWriter::start`] or
+    /// [`SseWriter::start_with`] to send the initial response head before sending events.
+    fn sse_writer(&self, options: SseOptions) -> SseWriter<Self::State>
+    where
+        Self: Borrow<Session<Self::State>>,
+        Self::State: SessionState,
+    {
+        SseWriter {
+            session: self.borrow().clone(),
+            inner: Arc::new(SseInner {
+                state: AtomicU8::new(SSE_UNSTARTED),
+                aborted: Notify::new(),
+                options,
+            }),
+        }
+    }
 
     /// Starts a Server-Sent Events stream: sends a `200` response head with
     /// `Content-Type: text/event-stream` and the header fields of `options`, and returns the
@@ -51,6 +123,24 @@ pub trait HttpSessionExt {
         &self,
         options: SseOptions,
     ) -> impl Future<Output = io::Result<SseWriter<Self::State>>> + Send;
+
+    /// Starts a Server-Sent Events stream using a custom initial `response` head merged with
+    /// `options`.
+    fn start_sse_with(
+        &self,
+        response: HttpResponse,
+        options: SseOptions,
+    ) -> impl Future<Output = io::Result<SseWriter<Self::State>>> + Send
+    where
+        Self: Borrow<Session<Self::State>>,
+        Self::State: SessionState,
+    {
+        let writer = self.sse_writer(options);
+        async move {
+            writer.start_with(response).await?;
+            Ok(writer)
+        }
+    }
 }
 
 impl<S: SessionState> HttpSessionExt for Session<S> {
@@ -58,19 +148,22 @@ impl<S: SessionState> HttpSessionExt for Session<S> {
 
     async fn send_response(&self, response: HttpResponse) -> io::Result<()> {
         let keep_alive = response.is_keep_alive();
-        self.send_with(|buf| {
+        send_on_open_session(self, |buf| {
             if self.dispatch_stopped() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
+
             response.write_to(buf);
+            if !keep_alive {
+                let _ = self.stop_dispatching();
+
+                // What is queued, the response included, is still sent.
+                self.close(CloseReason::LocalClosed);
+            }
+
             Ok::<_, io::Error>(())
         })
-        .await?;
-        if !keep_alive {
-            // What is queued, the response included, is still sent.
-            self.close(CloseReason::LocalClosed);
-        }
-        Ok(())
+        .await
     }
 
     async fn respond(&self, request: &HttpRequest, response: HttpResponse) -> io::Result<()> {
@@ -78,55 +171,253 @@ impl<S: SessionState> HttpSessionExt for Session<S> {
     }
 
     async fn start_sse(&self, options: SseOptions) -> io::Result<SseWriter<S>> {
-        if !self.is_handshake_complete() {
-            return Err(io::ErrorKind::NotConnected.into());
+        let writer = self.sse_writer(options);
+        writer.start().await?;
+        Ok(writer)
+    }
+}
+
+async fn send_on_open_session<S, E>(
+    session: &Session<S>,
+    write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<io::Error>,
+{
+    if session.is_closed() {
+        return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+    }
+
+    let sending = session.send_with(|buf| {
+        if session.is_closed() {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
         }
 
-        let mut response = HttpResponse::ok()
-            .content_type("text/event-stream")
-            .header("Cache-Control", "no-cache")
-            .streaming();
-        for (name, value) in options.headers {
-            if !name.eq_ignore_ascii_case("Content-Type") {
-                response = response.header(name, value);
-            }
+        write(buf)
+    });
+    let mut sending = pin!(sending);
+    let mut closed = pin!(None);
+    poll_fn(|cx| {
+        if session.is_closed() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe).into()));
         }
-        self.send_with(|buf| {
-            // Claim the stream under the same queue lock as ordinary responses, only
-            // once there is room. Cancelling a pending start leaves HTTP usable.
-            if !self.stop_dispatching() {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            response.write_to(buf);
-            if let Some(retry) = options.retry {
-                SseEvent::write_retry(retry, buf);
-            }
-            Ok::<_, io::Error>(())
+
+        if let Poll::Ready(result) = sending.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+
+        if closed.is_none() {
+            closed.set(Some(session.closed()));
+        }
+
+        if closed.as_mut().as_pin_mut().unwrap().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe).into()));
+        }
+
+        Poll::Pending
+    })
+    .await
+}
+
+fn validate_streaming_status(status: u16) -> io::Result<()> {
+    if matches!(status, 100..=199 | 204 | 304) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "status code cannot carry a streaming body",
+        ));
+    }
+
+    Ok(())
+}
+
+async fn start_http_stream<S: SessionState>(
+    session: &Session<S>,
+    response: HttpResponse,
+) -> io::Result<HttpStreamWriter<S>> {
+    if !session.is_handshake_complete() {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+
+    validate_streaming_status(response.status())?;
+    let inner = Arc::new(HttpStreamInner {
+        session: session.clone(),
+        state: AtomicU8::new(STREAM_UNSTARTED),
+        head_only: response.is_head_only(),
+    });
+    let response = response.streaming();
+    send_on_open_session(session, |buf| {
+        // Claim the stream under the same queue lock as ordinary responses, only once there
+        // is room. Cancelling a pending start leaves HTTP usable.
+        if !session.stop_dispatching() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+
+        response.write_to(buf);
+        inner.state.store(STREAM_OPEN, Ordering::Release);
+        Ok::<_, io::Error>(())
+    })
+    .await?;
+
+    Ok(HttpStreamWriter { inner })
+}
+
+struct HttpStreamInner<S> {
+    session: Session<S>,
+    state: AtomicU8,
+    head_only: bool,
+}
+
+impl<S> HttpStreamInner<S> {
+    fn ensure_open(&self) -> io::Result<()> {
+        if self.state.load(Ordering::Acquire) != STREAM_OPEN || self.session.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+
+        Ok(())
+    }
+
+    fn close_if_open(&self) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                STREAM_OPEN,
+                STREAM_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.session.close(CloseReason::LocalClosed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<S> Drop for HttpStreamInner<S> {
+    fn drop(&mut self) {
+        let _ = self.close_if_open();
+    }
+}
+
+/// Writes chunks of a non-SSE streaming HTTP response started by [`HttpSessionExt::start_stream`]
+/// or [`HttpSessionExt::respond_stream`].
+///
+/// Cheap to clone for writing from background tasks. The connection remains open until
+/// [`end`](Self::end) (or [`close`](Self::close)) is called, all clones are dropped, or the
+/// session disconnects.
+pub struct HttpStreamWriter<S = ()> {
+    inner: Arc<HttpStreamInner<S>>,
+}
+
+impl<S: SessionState> HttpStreamWriter<S> {
+    /// Queues `data` onto the response body stream. Fails with
+    /// [`ErrorKind::BrokenPipe`](io::ErrorKind::BrokenPipe) once the stream has been ended or the
+    /// session is closed.
+    pub async fn write(&self, data: impl AsRef<[u8]>) -> io::Result<()> {
+        let bytes = data.as_ref();
+        self.write_with(|buf| {
+            buf.extend_from_slice(bytes);
+            Ok(())
         })
-        .await?;
-        let writer = SseWriter {
-            session: self.clone(),
-        };
-        if let Some(interval) = options.keep_alive.filter(|interval| !interval.is_zero()) {
-            let writer = writer.clone();
-            tokio::spawn(async move {
-                loop {
-                    // A comment is due once nothing was sent for a whole interval.
-                    let due = writer.session.last_sent_time() + interval;
-                    tokio::select! {
-                        () = writer.session.closed() => return,
-                        () = tokio::time::sleep_until(due.into()) => {}
-                    }
-                    if writer.session.last_sent_time() + interval > std::time::Instant::now() {
-                        continue;
-                    }
-                    if writer.comment("keep-alive").await.is_err() {
-                        return;
-                    }
-                }
-            });
+        .await
+    }
+
+    /// Non-waiting counterpart to [`write`](Self::write); fails with
+    /// [`ErrorKind::WouldBlock`](io::ErrorKind::WouldBlock) while the send buffer limit is
+    /// reached.
+    pub fn try_write(&self, data: impl AsRef<[u8]>) -> io::Result<()> {
+        let bytes = data.as_ref();
+        self.try_write_with(|buf| {
+            buf.extend_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// Encodes body bytes directly into the session's send buffer while verifying that the stream
+    /// has not ended yet.
+    pub async fn write_with<E: From<io::Error>>(
+        &self,
+        write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.inner.ensure_open()?;
+        let head_only = self.inner.head_only;
+        send_on_open_session(&self.inner.session, |buf| {
+            self.inner.ensure_open()?;
+
+            let before = buf.len();
+            write(buf)?;
+            if head_only {
+                buf.truncate(before);
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Non-waiting counterpart to [`write_with`](Self::write_with).
+    pub fn try_write_with<E: From<io::Error>>(
+        &self,
+        write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.inner.ensure_open()?;
+        let head_only = self.inner.head_only;
+        self.inner.session.try_send_with(|buf| {
+            self.inner.ensure_open()?;
+
+            let before = buf.len();
+            write(buf)?;
+            if head_only {
+                buf.truncate(before);
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Explicitly ends the streaming response: immediately rejects further writes on all clones of
+    /// this writer and closes the session once already-queued data is flushed. Returns `true` on
+    /// the first call.
+    pub fn end(&self) -> bool {
+        self.inner.close_if_open()
+    }
+
+    /// Ends the streaming response; equivalent to `let _ = writer.end();`.
+    pub fn close(&self) {
+        let _ = self.end();
+    }
+
+    /// Whether [`end`](Self::end) has been called or the underlying session is closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.state.load(Ordering::Acquire) == STREAM_CLOSED || self.inner.session.is_closed()
+    }
+
+    /// The session receiving the stream.
+    pub fn session(&self) -> &Session<S> {
+        &self.inner.session
+    }
+}
+
+impl<S> Clone for HttpStreamWriter<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
         }
-        Ok(writer)
+    }
+}
+
+impl<S> fmt::Debug for HttpStreamWriter<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpStreamWriter")
+            .field("session", &self.inner.session.id())
+            .field(
+                "closed",
+                &(self.inner.state.load(Ordering::Acquire) == STREAM_CLOSED
+                    || self.inner.session.is_closed()),
+            )
+            .finish()
     }
 }
 
@@ -247,48 +538,333 @@ impl SseEvent {
     }
 }
 
-/// Sends Server-Sent Events on a session; created by [`HttpSessionExt::start_sse`]. Cheap to
-/// clone, for sending from other tasks. Sending fails once the session is closed, which is how
-/// a client that went away is noticed.
+struct SseInner {
+    state: AtomicU8,
+    aborted: Notify,
+    options: SseOptions,
+}
+
+/// Sends Server-Sent Events on a session; created by [`HttpSessionExt::start_sse`] or
+/// [`HttpSessionExt::sse_writer`]. Cheap to clone, for sending from other tasks. Sending fails
+/// before the initial response head is sent and once the writer or session is closed.
 pub struct SseWriter<S = ()> {
     session: Session<S>,
+    inner: Arc<SseInner>,
 }
 
 impl<S: SessionState> SseWriter<S> {
+    /// Sends the default `200 OK` Server-Sent Events initial response head (`Content-Type:
+    /// text/event-stream`, `Cache-Control: no-cache`, and configured option headers) and claims
+    /// the connection for SSE streaming.
+    pub async fn start(&self) -> io::Result<()> {
+        let mut response = HttpResponse::ok()
+            .content_type("text/event-stream")
+            .header("Cache-Control", "no-cache");
+        for (name, value) in &self.inner.options.headers {
+            if !name.eq_ignore_ascii_case("Content-Type") {
+                response = response.header(name.clone(), value.clone());
+            }
+        }
+
+        self.start_inner(response.streaming()).await
+    }
+
+    /// Sends a custom initial `response` head (preserving its custom header order, appending any
+    /// non-`Content-Type` headers from [`SseOptions`], and ensuring `Content-Type:
+    /// text/event-stream` and close-delimited streaming) and claims the connection for SSE.
+    pub async fn start_with(&self, mut response: HttpResponse) -> io::Result<()> {
+        validate_streaming_status(response.status())?;
+        if response.has_body() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "initial SSE response head cannot carry a raw body",
+            ));
+        }
+
+        for (name, value) in &self.inner.options.headers {
+            if !name.eq_ignore_ascii_case("Content-Type") {
+                response = response.header(name.clone(), value.clone());
+            }
+        }
+
+        if !response.has_event_stream_content_type() {
+            response = response.content_type("text/event-stream");
+        }
+
+        self.start_inner(response.streaming()).await
+    }
+
+    async fn start_inner(&self, response: HttpResponse) -> io::Result<()> {
+        if !self.session.is_handshake_complete() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+
+        if self.session.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+
+        match self.inner.state.load(Ordering::Acquire) {
+            SSE_UNSTARTED => {}
+            SSE_STARTING | SSE_OPEN => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "SSE stream already started",
+                ));
+            }
+            SSE_CLOSING | SSE_ABORTED | SSE_CLOSED => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            _ => unreachable!(),
+        }
+
+        let retry = self.inner.options.retry;
+        let mut spawn_keep_alive = false;
+        {
+            let sending = self.session.send_with(|buf| {
+                if self.session.is_closed() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+
+                match self.inner.state.compare_exchange(
+                    SSE_UNSTARTED,
+                    SSE_STARTING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {}
+                    Err(SSE_STARTING | SSE_OPEN) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "SSE stream already started",
+                        ));
+                    }
+                    Err(SSE_CLOSING | SSE_ABORTED | SSE_CLOSED) => {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    Err(_) => unreachable!(),
+                }
+
+                if self.inner.state.load(Ordering::Acquire) == SSE_CLOSING {
+                    self.inner.state.store(SSE_ABORTED, Ordering::Release);
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+
+                // Claim the stream under the same queue lock as ordinary responses, only once
+                // there is room. Cancelling a pending start leaves HTTP usable.
+                if !self.session.stop_dispatching() {
+                    if self
+                        .inner
+                        .state
+                        .compare_exchange(
+                            SSE_STARTING,
+                            SSE_UNSTARTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        self.inner.state.store(SSE_ABORTED, Ordering::Release);
+                    }
+
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+
+                response.write_to(buf);
+                if let Some(retry) = retry {
+                    SseEvent::write_retry(retry, buf);
+                }
+
+                match self.inner.state.compare_exchange(
+                    SSE_STARTING,
+                    SSE_OPEN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        spawn_keep_alive = true;
+                    }
+                    Err(SSE_CLOSING) => {
+                        self.inner.state.store(SSE_CLOSED, Ordering::Release);
+                        self.session.close(CloseReason::LocalClosed);
+                    }
+                    Err(_) => unreachable!(),
+                }
+
+                Ok::<_, io::Error>(())
+            });
+            let mut sending = pin!(sending);
+            let mut closed = pin!(None);
+            let mut aborted = pin!(None);
+            poll_fn(|cx| {
+                if self.session.is_closed()
+                    || matches!(
+                        self.inner.state.load(Ordering::Acquire),
+                        SSE_CLOSING | SSE_ABORTED | SSE_CLOSED
+                    )
+                {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+
+                if let Poll::Ready(result) = sending.as_mut().poll(cx) {
+                    return Poll::Ready(result);
+                }
+
+                if closed.is_none() {
+                    closed.set(Some(self.session.closed()));
+                }
+
+                if closed.as_mut().as_pin_mut().unwrap().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+
+                if aborted.is_none() {
+                    aborted.set(Some(self.inner.aborted.notified()));
+                }
+
+                if aborted.as_mut().as_pin_mut().unwrap().poll(cx).is_ready()
+                    || matches!(
+                        self.inner.state.load(Ordering::Acquire),
+                        SSE_CLOSING | SSE_ABORTED | SSE_CLOSED
+                    )
+                {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+
+                Poll::Pending
+            })
+            .await?;
+        }
+
+        if spawn_keep_alive {
+            if let Some(interval) = self
+                .inner
+                .options
+                .keep_alive
+                .filter(|interval| !interval.is_zero())
+            {
+                let writer = self.clone();
+                tokio::spawn(async move {
+                    loop {
+                        // A comment is due once nothing was sent for a whole interval.
+                        let due = writer.session.last_sent_time() + interval;
+                        tokio::select! {
+                            () = writer.session.closed() => return,
+                            () = tokio::time::sleep_until(due.into()) => {}
+                        }
+                        if writer.is_closed() {
+                            return;
+                        }
+                        if writer.session.last_sent_time() + interval > std::time::Instant::now() {
+                            continue;
+                        }
+                        if writer.comment("keep-alive").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn ensure_open(&self) -> io::Result<()> {
+        if self.session.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+
+        match self.inner.state.load(Ordering::Acquire) {
+            SSE_OPEN => Ok(()),
+            SSE_UNSTARTED | SSE_STARTING => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "SSE stream has not been started",
+            )),
+            SSE_CLOSING | SSE_ABORTED | SSE_CLOSED => Err(io::ErrorKind::BrokenPipe.into()),
+            _ => unreachable!(),
+        }
+    }
+
     /// Sends `event`.
     pub async fn send(&self, event: &SseEvent) -> io::Result<()> {
-        self.session
-            .send_with(|buf| {
-                event.write_to(buf);
-                Ok(())
-            })
-            .await
+        self.ensure_open()?;
+        send_on_open_session(&self.session, |buf| {
+            self.ensure_open()?;
+            event.write_to(buf);
+            Ok::<_, io::Error>(())
+        })
+        .await
     }
 
     /// Sends an event of the default type carrying `data`.
     pub async fn data(&self, data: &str) -> io::Result<()> {
-        self.session
-            .send_with(|buf| {
-                SseEvent::write_data(data, buf);
-                Ok(())
-            })
-            .await
+        self.ensure_open()?;
+        send_on_open_session(&self.session, |buf| {
+            self.ensure_open()?;
+            SseEvent::write_data(data, buf);
+            Ok::<_, io::Error>(())
+        })
+        .await
     }
 
     /// Sends a comment line, which clients ignore: a heartbeat.
     pub async fn comment(&self, text: &str) -> io::Result<()> {
-        self.session
-            .send_with(|buf| {
-                SseEvent::write_field("", text, buf);
-                buf.extend_from_slice(b"\n");
-                Ok(())
-            })
-            .await
+        self.ensure_open()?;
+        send_on_open_session(&self.session, |buf| {
+            self.ensure_open()?;
+            SseEvent::write_field("", text, buf);
+            buf.extend_from_slice(b"\n");
+            Ok::<_, io::Error>(())
+        })
+        .await
+    }
+}
+
+impl<S> SseWriter<S> {
+    /// Whether the initial SSE response head has been queued.
+    pub fn is_started(&self) -> bool {
+        matches!(
+            self.inner.state.load(Ordering::Acquire),
+            SSE_OPEN | SSE_CLOSED
+        )
     }
 
-    /// Ends the stream by closing the session.
+    /// Whether this writer has been closed or its underlying session has closed.
+    pub fn is_closed(&self) -> bool {
+        matches!(
+            self.inner.state.load(Ordering::Acquire),
+            SSE_CLOSING | SSE_ABORTED | SSE_CLOSED
+        ) || self.session.is_closed()
+    }
+
+    /// Ends the stream. If the writer was started, closes the session after flushing queued
+    /// events; if not started yet, disables this writer without closing the HTTP session.
     pub fn close(&self) {
-        self.session.close(CloseReason::LocalClosed);
+        let mut current = self.inner.state.load(Ordering::Acquire);
+        loop {
+            let next = match current {
+                SSE_UNSTARTED => SSE_ABORTED,
+                SSE_STARTING => SSE_CLOSING,
+                SSE_OPEN => SSE_CLOSED,
+                SSE_CLOSING | SSE_ABORTED | SSE_CLOSED => return,
+                _ => unreachable!(),
+            };
+            match self.inner.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if current == SSE_OPEN {
+                        self.session.close(CloseReason::LocalClosed);
+                    } else {
+                        self.inner.aborted.notify_waiters();
+                    }
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// The session the events go to.
@@ -301,6 +877,7 @@ impl<S> Clone for SseWriter<S> {
     fn clone(&self) -> Self {
         Self {
             session: self.session.clone(),
+            inner: self.inner.clone(),
         }
     }
 }
@@ -309,6 +886,7 @@ impl<S> fmt::Debug for SseWriter<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SseWriter")
             .field("session", &self.session.id())
+            .field("started", &self.is_started())
             .finish()
     }
 }
@@ -347,5 +925,62 @@ mod tests {
         let mut buf = BytesMut::new();
         SseEvent::new("").id("a\nb").write_to(&mut buf);
         assert_eq!(&buf[..], &b"id: a b\ndata: \n\n"[..]);
+    }
+
+    #[tokio::test]
+    async fn stream_and_decoupled_sse_reject_invalid_initial_responses() {
+        use supersocket_server::{ConnectionInfo, Server};
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(crate::HttpFilter::default)
+            .on_package(move |session, _| {
+                let tx = tx.clone();
+                async move {
+                    let bad_stream = session
+                        .start_stream(HttpResponse::new(204))
+                        .await
+                        .err()
+                        .map(|e| e.kind());
+                    let sse = session.sse_writer(SseOptions::default());
+                    let early_send = sse.data("early").await.err().map(|e| e.kind());
+                    let bad_sse_status = sse
+                        .start_with(HttpResponse::new(304))
+                        .await
+                        .err()
+                        .map(|e| e.kind());
+                    let bad_sse_body = sse
+                        .start_with(HttpResponse::ok().text("not sse"))
+                        .await
+                        .err()
+                        .map(|e| e.kind());
+                    let _: Option<crate::HttpStreamWriter> = None;
+                    tx.send((
+                        bad_stream,
+                        early_send,
+                        bad_sse_status,
+                        bad_sse_body,
+                        sse.is_started(),
+                    ))
+                    .unwrap();
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+        let (mut peer, stream) = duplex(512);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let got = rx.recv().await.unwrap();
+        assert_eq!(got.0, Some(io::ErrorKind::InvalidInput));
+        assert_eq!(got.1, Some(io::ErrorKind::NotConnected));
+        assert_eq!(got.2, Some(io::ErrorKind::InvalidInput));
+        assert_eq!(got.3, Some(io::ErrorKind::InvalidInput));
+        assert!(!got.4);
+        drop(peer);
+        server.shutdown().await;
     }
 }

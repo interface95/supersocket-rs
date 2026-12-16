@@ -1,7 +1,10 @@
 use super::*;
 use std::{
     pin::Pin,
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 use supersocket_client::{Connection, Endpoint, Stream};

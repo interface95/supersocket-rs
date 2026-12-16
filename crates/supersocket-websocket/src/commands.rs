@@ -5,7 +5,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use supersocket_proto::{CommandPackage, ProtocolError};
 use supersocket_server::{
-    AsyncCommand, CommandFilter, Commands, HandlerResult, KeyedPackage, Session,
+    AsyncCommand, AsyncCommandExt, CommandFilter, Commands, HandlerResult, KeyedPackage, Session,
 };
 
 use crate::{Message, WebSocketSession, WebSocketState};
@@ -101,6 +101,22 @@ impl<P: KeyedPackage, S: Send + Sync + 'static> WebSocketCommands<P, S> {
     /// Panics if a command with the same key was already added.
     pub fn add(&mut self, command: impl WebSocketCommand<P, S>) -> &mut Self {
         self.commands.add(Adapted(command));
+        self
+    }
+
+    /// Adds a command with a filter that runs around this command only; see
+    /// [`AsyncCommandExt::with_filter`]. A filter sees the underlying session;
+    /// `WebSocketSession::from(session.clone())` gives the WebSocket one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a command with the same key was already added.
+    pub fn add_filtered(
+        &mut self,
+        command: impl WebSocketCommand<P, S>,
+        filter: impl CommandFilter<P, WebSocketState<S>>,
+    ) -> &mut Self {
+        self.commands.add(Adapted(command).with_filter(filter));
         self
     }
 

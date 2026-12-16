@@ -128,8 +128,8 @@ impl HttpResponse {
     }
 
     /// Makes the body go on until the connection closes, as a stream such as Server-Sent Events
-    /// does: no `Content-Length` is sent, and the connection is not kept alive for another
-    /// request.
+    /// does: no `Content-Length` or `Transfer-Encoding` is sent, and the connection is not kept
+    /// alive for another request.
     pub fn streaming(mut self) -> Self {
         self.unbounded = true;
         self.keep_alive = false;
@@ -143,6 +143,26 @@ impl HttpResponse {
         // An HTTP/1.0 client only reuses the connection when told so.
         self.explicit_connection |= request.version() == HttpVersion::Http10;
         self
+    }
+
+    pub(crate) fn is_head_only(&self) -> bool {
+        self.head_only
+    }
+
+    pub(crate) fn has_body(&self) -> bool {
+        !self.body.is_empty()
+    }
+
+    pub(crate) fn has_event_stream_content_type(&self) -> bool {
+        self.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("Content-Type")
+                && value
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+        })
     }
 
     /// Writes the response in its wire form. Informational and `204 No Content` responses omit
@@ -166,7 +186,7 @@ impl HttpResponse {
             }
 
             if name.eq_ignore_ascii_case("Transfer-Encoding") {
-                if no_framing {
+                if no_framing || self.unbounded {
                     continue;
                 }
 
@@ -546,5 +566,38 @@ mod tests {
             &buf[..],
             b"HTTP/1.1 304 Not Modified\r\nContent-Length: 27\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn close_delimited_streams_strip_conflicting_transfer_encoding_and_content_length() {
+        use supersocket_proto::PipelineFilter as _;
+
+        let head = crate::HttpFilter::default()
+            .filter(&mut BytesMut::from("HEAD / HTTP/1.1\r\n\r\n"))
+            .unwrap()
+            .unwrap();
+
+        for response in [
+            HttpResponse::ok()
+                .header("Transfer-Encoding", "chunked")
+                .header("transfer-encoding", "gzip")
+                .header("Content-Length", "99")
+                .streaming(),
+            HttpResponse::ok()
+                .streaming()
+                .header("TRANSFER-ENCODING", "chunked")
+                .header("content-length", "0")
+                .keep_alive(true),
+            HttpResponse::ok()
+                .header("Transfer-Encoding", "chunked")
+                .header("Content-Length", "42")
+                .body("ignored")
+                .for_request(&head)
+                .streaming(),
+        ] {
+            let mut buf = BytesMut::new();
+            response.write_to(&mut buf);
+            assert_eq!(&buf[..], b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        }
     }
 }

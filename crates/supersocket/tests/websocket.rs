@@ -844,8 +844,9 @@ async fn requests_that_are_not_handshakes_get_an_http_error() {
 async fn connections_that_never_upgrade_time_out() {
     let limit = Duration::from_millis(200);
     let (server, address) = start(echo().configure(|options| options.handshake_timeout = limit));
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    // The server can accept before the client task resumes from connect().
     let started = tokio::time::Instant::now();
+    let mut stream = TcpStream::connect(address).await.unwrap();
     let mut rest = Vec::new();
     timeout(WAIT, stream.read_to_end(&mut rest))
         .await
@@ -1318,4 +1319,973 @@ async fn messages_can_be_sent_in_fragments() {
     assert_eq!(&next(&mut ws).await.into_data()[..], b"half");
     assert_eq!(next(&mut ws).await.to_text().unwrap(), "still usable");
     server.shutdown().await;
+}
+
+mod parity_audit {
+    use std::{
+        io,
+        net::UdpSocket,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    use supersocket::{
+        CommandFilter, Error, ListenAddr, Listener, ListenerFactory, ServerStatus,
+        bytes::{Buf, Bytes, BytesMut},
+        websocket::{
+            ExtensionError, ExtensionOffer, HandshakeRequest, NegotiatedExtension, RsvBits,
+            WebSocketExtension, WebSocketExtensionFactory, WebSocketRole, WebSocketUpgrade,
+        },
+    };
+    #[cfg(feature = "json")]
+    use supersocket::{Json, websocket::JsonWebSocketCommand};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    struct DummyUdpListener(UdpSocket);
+
+    impl Listener for DummyUdpListener {
+        fn local_addr(&self) -> ListenAddr {
+            ListenAddr::Other(format!("udp://{}", self.0.local_addr().unwrap()))
+        }
+
+        async fn accept(&mut self) -> io::Result<Option<(BoxStream, ConnectionInfo)>> {
+            std::future::pending().await
+        }
+    }
+
+    struct AddressFactory(SocketAddr);
+
+    impl ListenerFactory for AddressFactory {
+        type Listener = DummyUdpListener;
+
+        fn bind(&self) -> io::Result<Self::Listener> {
+            UdpSocket::bind(self.0).map(DummyUdpListener)
+        }
+    }
+
+    struct DuplexChannelListener(mpsc::Receiver<(BoxStream, ConnectionInfo)>);
+
+    impl Listener for DuplexChannelListener {
+        fn local_addr(&self) -> ListenAddr {
+            ListenAddr::Other("memory://ws-factory".into())
+        }
+
+        async fn accept(&mut self) -> io::Result<Option<(BoxStream, ConnectionInfo)>> {
+            Ok(self.0.recv().await)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn listener_factory_rolls_back_failed_starts_retries_and_serves_upgrades() {
+        let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let reserved_addr = reserved.local_addr().unwrap();
+        let prebound = DummyUdpListener(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let prebound_addr = prebound.0.local_addr().unwrap();
+        let fail_once = AtomicBool::new(true);
+        let (tx, rx) = mpsc::channel(4);
+        let rx_slot = Mutex::new(Some(rx));
+
+        let server = echo()
+            .listener_factory(AddressFactory(reserved_addr))
+            .listener(prebound)
+            .listener_factory(move || {
+                if fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+
+                let rx = rx_slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("factory bound once on successful retry");
+                Ok(DuplexChannelListener(rx))
+            })
+            .listen("127.0.0.1:0")
+            .build()
+            .unwrap();
+
+        assert_eq!(server.status(), ServerStatus::Idle);
+
+        let first_err = server.start().unwrap_err();
+        assert!(matches!(first_err, Error::Io(e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert_eq!(server.status(), ServerStatus::Idle);
+
+        drop(reserved);
+        let second_err = server.start().unwrap_err();
+        assert!(matches!(second_err, Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(server.status(), ServerStatus::Idle);
+        // The first factory's socket was dropped on rollback, while the prebound listener stayed.
+        assert!(UdpSocket::bind(reserved_addr).is_ok());
+        assert!(UdpSocket::bind(prebound_addr).is_err());
+
+        let addresses = server.start().unwrap();
+        assert_eq!(server.status(), ServerStatus::Running);
+        assert_eq!(addresses.len(), 4);
+        assert!(addresses[0].tcp().is_some());
+        assert_eq!(addresses[1].to_string(), format!("udp://{reserved_addr}"));
+        assert_eq!(addresses[2].to_string(), format!("udp://{prebound_addr}"));
+        assert_eq!(addresses[3].to_string(), "memory://ws-factory");
+
+        // Serve a real WebSocket upgrade over the custom factory-created listener.
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        tx.send((Box::new(server_io), ConnectionInfo::default()))
+            .await
+            .unwrap();
+        client_io
+            .write_all(RawClient::request("").as_bytes())
+            .await
+            .unwrap();
+        let response = read_head(&mut client_io).await;
+        assert!(response.starts_with("HTTP/1.1 101 "), "{response}");
+        client_io
+            .write_all(&RawClient::frame(0x81, b"via-factory", true))
+            .await
+            .unwrap();
+        let mut reply = [0u8; 13];
+        timeout(WAIT, client_io.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..2], &[0x81, 11]);
+        assert_eq!(&reply[2..], b"via-factory");
+
+        server.stop_accepting();
+        assert_eq!(server.status(), ServerStatus::Draining);
+
+        // Existing session keeps working while draining.
+        client_io
+            .write_all(&RawClient::frame(0x81, b"still-open", true))
+            .await
+            .unwrap();
+        let mut second_reply = [0u8; 12];
+        timeout(WAIT, client_io.read_exact(&mut second_reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&second_reply[2..], b"still-open");
+
+        drop(client_io);
+        drop(tx);
+        server.shutdown().await;
+        assert_eq!(server.status(), ServerStatus::Stopped);
+        assert!(UdpSocket::bind(reserved_addr).is_ok());
+        assert!(UdpSocket::bind(prebound_addr).is_ok());
+    }
+
+    struct SecretCommand;
+
+    impl WebSocketCommand<CommandPackage> for SecretCommand {
+        fn key(&self) -> String {
+            "SECRET".into()
+        }
+
+        async fn execute(
+            &self,
+            session: &WebSocketSession,
+            package: CommandPackage,
+        ) -> HandlerResult {
+            session
+                .send_text(&format!("secret:{}", package.body))
+                .await?;
+            Ok(())
+        }
+    }
+
+    struct PublicCommand;
+
+    impl WebSocketCommand<CommandPackage> for PublicCommand {
+        fn key(&self) -> String {
+            "PUBLIC".into()
+        }
+
+        async fn execute(
+            &self,
+            session: &WebSocketSession,
+            package: CommandPackage,
+        ) -> HandlerResult {
+            session
+                .send_text(&format!("public:{}", package.body))
+                .await?;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[derive(serde::Deserialize)]
+    struct EchoPayload {
+        msg: String,
+    }
+
+    #[cfg(feature = "json")]
+    struct JsonSecret;
+
+    #[cfg(feature = "json")]
+    impl JsonWebSocketCommand for JsonSecret {
+        type Value = EchoPayload;
+
+        fn key(&self) -> String {
+            "JSECRET".into()
+        }
+
+        async fn execute(&self, session: &WebSocketSession, value: EchoPayload) -> HandlerResult {
+            session.send_text(&format!("json:{}", value.msg)).await?;
+            Ok(())
+        }
+    }
+
+    struct TraceFilter {
+        label: &'static str,
+        allow_prefix: Option<&'static str>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CommandFilter<CommandPackage, WebSocketState> for TraceFilter {
+        async fn on_executing(
+            &self,
+            session: &Session<WebSocketState>,
+            package: &CommandPackage,
+        ) -> bool {
+            let ws = WebSocketSession::from(session.clone());
+            self.events.lock().unwrap().push(format!(
+                "before:{}:{}:{}",
+                self.label,
+                package.key,
+                ws.request().path()
+            ));
+            match self.allow_prefix {
+                Some(prefix) => package.body.starts_with(prefix),
+                None => true,
+            }
+        }
+
+        async fn on_executed(
+            &self,
+            _session: &Session<WebSocketState>,
+            key: &String,
+            result: &HandlerResult,
+        ) {
+            self.events.lock().unwrap().push(format!(
+                "after:{}:{}:{}",
+                self.label,
+                key,
+                result.is_ok()
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_command_filters_wrap_individual_commands_on_default_and_subprotocol_dispatchers() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sub_events = Arc::new(Mutex::new(Vec::new()));
+        let trace_default = events.clone();
+        let trace_sub = sub_events.clone();
+
+        let (server, address) = start(
+            WebSocketServer::builder()
+                .commands(move |commands| {
+                    commands
+                        .filter(TraceFilter {
+                            label: "global",
+                            allow_prefix: None,
+                            events: trace_default.clone(),
+                        })
+                        .add_filtered(
+                            SecretCommand,
+                            TraceFilter {
+                                label: "secret",
+                                allow_prefix: Some("ok:"),
+                                events: trace_default.clone(),
+                            },
+                        )
+                        .add(PublicCommand);
+                    #[cfg(feature = "json")]
+                    commands.add_filtered(
+                        Json(JsonSecret),
+                        TraceFilter {
+                            label: "jsecret",
+                            allow_prefix: Some("{\"msg\":\"allow"),
+                            events: trace_default,
+                        },
+                    );
+                })
+                .subprotocol("admin", move |sub| {
+                    sub.commands(move |commands| {
+                        commands
+                            .filter(TraceFilter {
+                                label: "sub-global",
+                                allow_prefix: None,
+                                events: trace_sub.clone(),
+                            })
+                            .add_filtered(
+                                SecretCommand,
+                                TraceFilter {
+                                    label: "sub-secret",
+                                    allow_prefix: Some("admin:"),
+                                    events: trace_sub,
+                                },
+                            )
+                            .add(PublicCommand);
+                    })
+                }),
+        );
+
+        let (mut ws, _) = connect_async(format!("ws://{address}/api")).await.unwrap();
+        // Rejected by per-command filter: command does not run, global filter still wraps it.
+        ws.send(tungstenite::Message::text("SECRET denied"))
+            .await
+            .unwrap();
+        // Public command skips SecretCommand's per-command filter completely.
+        ws.send(tungstenite::Message::text("PUBLIC hello"))
+            .await
+            .unwrap();
+        assert_eq!(next(&mut ws).await.to_text().unwrap(), "public:hello");
+
+        ws.send(tungstenite::Message::text("SECRET ok:42"))
+            .await
+            .unwrap();
+        assert_eq!(next(&mut ws).await.to_text().unwrap(), "secret:ok:42");
+
+        #[cfg(feature = "json")]
+        {
+            ws.send(tungstenite::Message::text("JSECRET {\"msg\":\"deny\"}"))
+                .await
+                .unwrap();
+            ws.send(tungstenite::Message::text("JSECRET {\"msg\":\"allowed\"}"))
+                .await
+                .unwrap();
+            assert_eq!(next(&mut ws).await.to_text().unwrap(), "json:allowed");
+        }
+        ws.close(None).await.unwrap();
+
+        let expected = vec![
+            "before:global:SECRET:/api",
+            "before:secret:SECRET:/api",
+            "after:global:SECRET:true",
+            "before:global:PUBLIC:/api",
+            "after:global:PUBLIC:true",
+            "before:global:SECRET:/api",
+            "before:secret:SECRET:/api",
+            "after:secret:SECRET:true",
+            "after:global:SECRET:true",
+        ];
+        #[cfg(feature = "json")]
+        let expected = {
+            let mut expected = expected;
+            expected.extend([
+                "before:global:JSECRET:/api",
+                "before:jsecret:JSECRET:/api",
+                "after:global:JSECRET:true",
+                "before:global:JSECRET:/api",
+                "before:jsecret:JSECRET:/api",
+                "after:jsecret:JSECRET:true",
+                "after:global:JSECRET:true",
+            ]);
+            expected
+        };
+        assert_eq!(*events.lock().unwrap(), expected);
+
+        let (mut admin, chosen) = connect_offering(address, "admin").await;
+        assert_eq!(chosen.as_deref(), Some("admin"));
+        admin
+            .send(tungstenite::Message::text("SECRET nope"))
+            .await
+            .unwrap();
+        admin
+            .send(tungstenite::Message::text("SECRET admin:yes"))
+            .await
+            .unwrap();
+        assert_eq!(
+            next(&mut admin).await.to_text().unwrap(),
+            "secret:admin:yes"
+        );
+        admin.close(None).await.unwrap();
+
+        assert_eq!(
+            *sub_events.lock().unwrap(),
+            vec![
+                "before:sub-global:SECRET:/",
+                "before:sub-secret:SECRET:/",
+                "after:sub-global:SECRET:true",
+                "before:sub-global:SECRET:/",
+                "before:sub-secret:SECRET:/",
+                "after:sub-secret:SECRET:true",
+                "after:sub-global:SECRET:true",
+            ]
+        );
+
+        server.shutdown().await;
+    }
+
+    /// An external extension owning `RSV2` that XORs non-empty payloads with a negotiated byte key
+    /// and optionally inflates a `0x00 <count>` marker to test decoded size enforcement.
+    struct XorExtension {
+        key: u8,
+        rsv: RsvBits,
+        bad_outbound_rsv: bool,
+    }
+
+    impl WebSocketExtension for XorExtension {
+        fn rsv(&self) -> RsvBits {
+            self.rsv
+        }
+
+        fn decode(
+            &mut self,
+            _kind: MessageKind,
+            rsv: RsvBits,
+            payload: &mut BytesMut,
+            max_size: usize,
+        ) -> Result<(), ExtensionError> {
+            if rsv.is_empty() {
+                return Ok(());
+            }
+            for byte in payload.iter_mut() {
+                *byte ^= self.key;
+            }
+            if payload.first() == Some(&0xFF) {
+                return Err(ExtensionError::invalid_payload("corrupt x-xor payload"));
+            }
+            if let [0xFE, high, low] = payload[..] {
+                let len = usize::from(u16::from_be_bytes([high, low]));
+                if len > max_size {
+                    return Err(ExtensionError::too_big());
+                }
+                payload.clear();
+                payload.resize(len, b'x');
+            }
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            _kind: MessageKind,
+            payload: &mut BytesMut,
+        ) -> Result<RsvBits, ExtensionError> {
+            if self.bad_outbound_rsv {
+                return Ok(RsvBits::RSV3);
+            }
+            if payload.is_empty() {
+                return Ok(RsvBits::NONE);
+            }
+            for byte in payload.iter_mut() {
+                *byte ^= self.key;
+            }
+            Ok(self.rsv)
+        }
+    }
+
+    struct XorFactory {
+        name: &'static str,
+        rsv: RsvBits,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl WebSocketExtensionFactory for XorFactory {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn negotiate(&self, offer: &ExtensionOffer<'_>) -> Option<NegotiatedExtension> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let bad_outbound_rsv = offer.param("bug") == Some(None);
+            let key = match offer.param("key") {
+                Some(Some(value)) => value.parse::<u8>().ok().filter(|&k| k != 0)?,
+                None => 0x5A,
+                _ => return None,
+            };
+            Some(
+                NegotiatedExtension::new(XorExtension {
+                    key,
+                    rsv: self.rsv,
+                    bad_outbound_rsv,
+                })
+                .param("key", key.to_string())
+                .flag("active"),
+            )
+        }
+    }
+
+    struct PrefixExtension {
+        decoded: Arc<AtomicUsize>,
+        encoded: Arc<AtomicUsize>,
+    }
+
+    impl WebSocketExtension for PrefixExtension {
+        fn decode(
+            &mut self,
+            _kind: MessageKind,
+            _rsv: RsvBits,
+            payload: &mut BytesMut,
+            _max_size: usize,
+        ) -> Result<(), ExtensionError> {
+            self.decoded.fetch_add(1, Ordering::SeqCst);
+            if payload.starts_with(b"in:") {
+                payload.advance(3);
+            }
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            _kind: MessageKind,
+            payload: &mut BytesMut,
+        ) -> Result<RsvBits, ExtensionError> {
+            self.encoded.fetch_add(1, Ordering::SeqCst);
+            let mut framed = BytesMut::with_capacity(4 + payload.len());
+            framed.extend_from_slice(b"out:");
+            framed.extend_from_slice(payload);
+            *payload = framed;
+            Ok(RsvBits::NONE)
+        }
+    }
+
+    struct PrefixFactory {
+        decoded: Arc<AtomicUsize>,
+        encoded: Arc<AtomicUsize>,
+    }
+
+    impl WebSocketExtensionFactory for PrefixFactory {
+        fn name(&self) -> &str {
+            "x-prefix"
+        }
+
+        fn negotiate(&self, _offer: &ExtensionOffer<'_>) -> Option<NegotiatedExtension> {
+            Some(NegotiatedExtension::new(PrefixExtension {
+                decoded: self.decoded.clone(),
+                encoded: self.encoded.clone(),
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn negotiated_custom_extension_transforms_messages_fragments_and_enforces_rsv_rules() {
+        let xor_calls = Arc::new(AtomicUsize::new(0));
+        let prefix_decoded = Arc::new(AtomicUsize::new(0));
+        let prefix_encoded = Arc::new(AtomicUsize::new(0));
+
+        let (server, address) = start(
+            WebSocketServer::builder()
+                .configure(|options| options.max_package_length = 256)
+                .extension(XorFactory {
+                    name: "x-xor",
+                    rsv: RsvBits::RSV2,
+                    calls: xor_calls.clone(),
+                })
+                .extension(PrefixFactory {
+                    decoded: prefix_decoded.clone(),
+                    encoded: prefix_encoded.clone(),
+                })
+                .on_message(async |session, message| {
+                    if message.as_text() == Some("fragment-stream") {
+                        let err = session
+                            .send_fragmented(MessageKind::Text)
+                            .await
+                            .unwrap_err();
+                        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+                        session.send_text("unsupported-ok").await?;
+                        return Ok(());
+                    }
+                    if message.as_text() == Some("ext-header") {
+                        session
+                            .send_text(session.negotiated_extensions().unwrap_or("none"))
+                            .await?;
+                        return Ok(());
+                    }
+                    if message.as_text() == Some("trigger") {
+                        let err = session.send(&message).await.unwrap_err();
+                        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                        session.close(CloseCode::INTERNAL_ERROR, "bad rsv")?;
+                        return Ok(());
+                    }
+                    session.send(&message).await?;
+                    Ok(())
+                }),
+        );
+
+        // 1. Unsolicited check: client offers no extensions or an unknown extension.
+        let (mut plain, plain_resp) =
+            RawClient::connect_with(address, "Sec-WebSocket-Extensions: x-unknown\r\n").await;
+        assert!(
+            !plain_resp.contains("Sec-WebSocket-Extensions"),
+            "{plain_resp}"
+        );
+        assert_eq!(xor_calls.load(Ordering::SeqCst), 0);
+        plain.send(0x81, b"plain", true).await;
+        assert_eq!(plain.receive().await, (0x81, b"plain".to_vec()));
+        // Sending RSV2 when x-xor was not negotiated is a protocol violation (1002).
+        plain.send(0xA1, b"illegal", true).await;
+        plain.expect_close(CloseCode::PROTOCOL_ERROR).await;
+
+        // 2. Fallback negotiation + fragmented UTF-8 payload whose wire bytes are non-UTF-8 + ping.
+        let (mut client, resp) = RawClient::connect_with(
+            address,
+            "Sec-WebSocket-Extensions: x-xor; key=0, x-xor; key=255\r\n",
+        )
+        .await;
+        assert_eq!(xor_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            resp.contains("Sec-WebSocket-Extensions: x-xor; key=255; active\r\n"),
+            "{resp}"
+        );
+
+        let xor_255 = |bytes: &[u8]| bytes.iter().map(|b| b ^ 0xFF).collect::<Vec<u8>>();
+
+        // Multi-byte UTF-8 "héllo🌍" XORed with 0xFF (invalid UTF-8 on the wire!) across 2 fragments.
+        let wire = xor_255("héllo🌍".as_bytes());
+        client.send(0x21, &wire[..4], true).await; // FIN=0, RSV2=1, OP_TEXT
+        client.send(0x89, b"hb", true).await; // Interleaved Ping (RSV=0)
+        client.send(0x80, &wire[4..], true).await; // FIN=1, RSV=0, OP_CONTINUATION
+
+        assert_eq!(client.receive().await, (0x8A, b"hb".to_vec()));
+        let (first, echoed) = client.receive().await;
+        assert_eq!(first, 0xA1); // FIN | RSV2 | OP_TEXT
+        assert_eq!(xor_255(&echoed), "héllo🌍".as_bytes());
+
+        // Inspect negotiated_extensions() on WebSocketSession.
+        client.send(0xA1, &xor_255(b"ext-header"), true).await;
+        let (first, header_echo) = client.receive().await;
+        assert_eq!(first, 0xA1);
+        assert_eq!(xor_255(&header_echo), b"x-xor; key=255; active");
+
+        // Streaming FragmentWriter fails explicitly with Unsupported when custom extension is active.
+        client.send(0xA1, &xor_255(b"fragment-stream"), true).await;
+        let (first, fallback_echo) = client.receive().await;
+        assert_eq!(first, 0xA1);
+        assert_eq!(xor_255(&fallback_echo), b"unsupported-ok");
+
+        // 3. Zero-RSV extension transforms messages even with RSV=0.
+        let (mut traced, traced_resp) =
+            RawClient::connect_with(address, "Sec-WebSocket-Extensions: x-prefix\r\n").await;
+        assert!(
+            traced_resp.contains("Sec-WebSocket-Extensions: x-prefix\r\n"),
+            "{traced_resp}"
+        );
+        traced.send(0x81, b"in:world", true).await;
+        assert_eq!(traced.receive().await, (0x81, b"out:world".to_vec()));
+        assert_eq!(prefix_decoded.load(Ordering::SeqCst), 1);
+        assert_eq!(prefix_encoded.load(Ordering::SeqCst), 1);
+
+        // 4. RSV violations: unowned RSV3, RSV2 on Ping, RSV2 on Continuation.
+        for bad_frames in [
+            vec![(0x91u8, b"rsv3".to_vec())],
+            vec![(0xA9u8, b"ping-rsv2".to_vec())],
+            vec![(0x21u8, xor_255(b"ab")), (0xA0u8, xor_255(b"cd"))],
+        ] {
+            let (mut bad, _) =
+                RawClient::connect_with(address, "Sec-WebSocket-Extensions: x-xor; key=255\r\n")
+                    .await;
+            for (first, data) in bad_frames {
+                bad.send(first, &data, true).await;
+            }
+            bad.expect_close(CloseCode::PROTOCOL_ERROR).await;
+        }
+
+        // 5. Extension decode errors map to their CloseCode (1007 and 1009).
+        let (mut corrupt, _) =
+            RawClient::connect_with(address, "Sec-WebSocket-Extensions: x-xor; key=255\r\n").await;
+        corrupt.send(0xA2, &xor_255(&[0xFF, 1, 2]), true).await;
+        corrupt.expect_close(CloseCode::INVALID_PAYLOAD).await;
+
+        let (mut bomb, _) =
+            RawClient::connect_with(address, "Sec-WebSocket-Extensions: x-xor; key=255\r\n").await;
+        bomb.send(0xA2, &xor_255(&[0xFE, 0x02, 0x00]), true).await; // expands to 512 > 256
+        bomb.expect_close(CloseCode::MESSAGE_TOO_BIG).await;
+
+        // 6. Outbound extension attempting to set unowned RSV3 fails explicitly.
+        let (mut buggy, _) =
+            RawClient::connect_with(address, "Sec-WebSocket-Extensions: x-xor; key=1; bug\r\n")
+                .await;
+        buggy.send(0x81, b"trigger", true).await;
+        let (first, close_payload) = buggy.receive().await;
+        assert_eq!(first, 0x88);
+        assert_eq!(
+            u16::from_be_bytes([close_payload[0], close_payload[1]]),
+            CloseCode::INTERNAL_ERROR.code()
+        );
+        assert_eq!(&close_payload[2..], b"bad rsv");
+        buggy.send(0x88, &close_payload[..2], true).await;
+
+        server.shutdown().await;
+    }
+
+    #[cfg(feature = "deflate")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn custom_extension_composes_with_compression_and_rejects_rsv_conflicts() {
+        use supersocket::websocket::CompressionOptions;
+
+        let calls_rsv2 = Arc::new(AtomicUsize::new(0));
+        let calls_rsv1 = Arc::new(AtomicUsize::new(0));
+        let calls_rsv2_dup = Arc::new(AtomicUsize::new(0));
+
+        let (server, address) = start(
+            WebSocketServer::builder()
+                .compression(CompressionOptions {
+                    threshold: 0,
+                    ..CompressionOptions::default()
+                })
+                .extension(XorFactory {
+                    name: "x-xor",
+                    rsv: RsvBits::RSV2,
+                    calls: calls_rsv2,
+                })
+                .extension(XorFactory {
+                    name: "x-rsv1-conflict",
+                    rsv: RsvBits::RSV1,
+                    calls: calls_rsv1,
+                })
+                .extension(XorFactory {
+                    name: "x-rsv2-conflict",
+                    rsv: RsvBits::RSV2,
+                    calls: calls_rsv2_dup,
+                })
+                .on_message(async |session, message| {
+                    if message
+                        .as_text()
+                        .is_some_and(|t| t.starts_with("broadcast:"))
+                    {
+                        session.try_send(&message)?;
+                        return Ok(());
+                    }
+                    session.send(&message).await?;
+                    Ok(())
+                }),
+        );
+
+        // 1. RSV conflicts during negotiation:
+        //    - permessage-deflate claims RSV1, so x-rsv1-conflict is declined.
+        //    - x-xor claims RSV2, so x-rsv2-conflict is declined.
+        let (mut client, resp) = RawClient::connect_with(
+            address,
+            "Sec-WebSocket-Extensions: permessage-deflate, x-rsv1-conflict; key=7, x-xor; key=9, x-rsv2-conflict; key=3\r\n",
+        )
+        .await;
+        assert!(
+            resp.contains(
+                "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; \
+                 client_no_context_takeover, x-xor; key=9; active\r\n"
+            ),
+            "{resp}"
+        );
+
+        // RFC 7692 compressed "Hello" = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00], then XORed with 9.
+        let compressed_hello = [0xf2u8, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+        let xored_hello: Vec<u8> = compressed_hello.iter().map(|b| b ^ 9).collect();
+        // Send fragmented with RSV1 | RSV2 (0x61 = RSV1 | RSV2 | OP_TEXT).
+        client.send(0x61, &xored_hello[..3], true).await;
+        client.send(0x80, &xored_hello[3..], true).await;
+
+        // Short 5-byte "Hello" does not shrink under DEFLATE, so outbound skips RSV1 and sets RSV2.
+        let (first, short_reply) = client.receive().await;
+        assert_eq!(first, 0xA1); // FIN | RSV2 | OP_TEXT
+        let unxored_short: Vec<u8> = short_reply.iter().map(|b| b ^ 9).collect();
+        assert_eq!(unxored_short, b"Hello");
+
+        // A compressible message shrinks under DEFLATE, so outbound sets RSV1 | RSV2 (0xE1).
+        let repeated = "Hello ".repeat(32);
+        let raw_repeated_xored: Vec<u8> = repeated.bytes().map(|b| b ^ 9).collect();
+        client.send(0xA1, &raw_repeated_xored, true).await;
+        let (first, reply) = client.receive().await;
+        assert_eq!(first, 0xE1); // FIN | RSV1 | RSV2 | OP_TEXT
+        let unxored: Vec<u8> = reply.iter().map(|b| b ^ 9).collect();
+        let mut verify_codec = WebSocketUpgrade::client()
+            .compression(CompressionOptions::default())
+            .build_codec()
+            .unwrap();
+        let mut frame_buf = BytesMut::new();
+        frame_buf.extend_from_slice(&[0xC1, unxored.len() as u8]);
+        frame_buf.extend_from_slice(&unxored);
+        let decoded = verify_codec.decode(&mut frame_buf).unwrap().unwrap();
+        assert_eq!(
+            decoded,
+            supersocket::websocket::WebSocketEvent::Message(Message::from(repeated.as_str()))
+        );
+
+        // try_send also applies both compression and custom extension!
+        let long = format!("broadcast:{}", "z".repeat(200));
+        let raw_xored: Vec<u8> = long.bytes().map(|b| b ^ 9).collect();
+        client.send(0xA1, &raw_xored, true).await; // RSV2 only (uncompressed inbound, XORed)
+        let (first, bcast_reply) = client.receive().await;
+        assert_eq!(first, 0xE1); // FIN | RSV1 | RSV2 | OP_TEXT
+        assert!(bcast_reply.len() < long.len());
+
+        // 2. Reverse negotiation order: x-rsv1-conflict offered BEFORE permessage-deflate claims RSV1,
+        //    so permessage-deflate is declined!
+        let (_, rev_conflict_resp) = RawClient::connect_with(
+            address,
+            "Sec-WebSocket-Extensions: x-rsv1-conflict; key=5, permessage-deflate\r\n",
+        )
+        .await;
+        assert!(
+            rev_conflict_resp
+                .contains("Sec-WebSocket-Extensions: x-rsv1-conflict; key=5; active\r\n"),
+            "{rev_conflict_resp}"
+        );
+        assert!(!rev_conflict_resp.contains("permessage-deflate"));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn serve_upgraded_attaches_post_handshake_stream_with_buffered_tail_and_extensions() {
+        let server = WebSocketServer::builder()
+            .subprotocol("chat", |chat| {
+                chat.on_message(async |session, message| {
+                    let reply = format!(
+                        "{}:{}:{}",
+                        session.request().path(),
+                        session.protocol().unwrap_or(""),
+                        message.as_text().unwrap_or("")
+                    );
+                    session.send_text(&reply).await?;
+                    Ok(())
+                })
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+
+        // Client role upgrade cannot be passed to serve_upgraded.
+        let (a, _b) = tokio::io::duplex(64);
+        assert!(matches!(
+            server.serve_upgraded(a, ConnectionInfo::default(), WebSocketUpgrade::client()),
+            Err(Error::InvalidOptions(_))
+        ));
+
+        // Conflicting RSV extensions on serve_upgraded are rejected explicitly.
+        let (a, _b) = tokio::io::duplex(64);
+        let conflicting = WebSocketUpgrade::server()
+            .extension(XorExtension {
+                key: 1,
+                rsv: RsvBits::RSV2,
+                bad_outbound_rsv: false,
+            })
+            .extension(XorExtension {
+                key: 2,
+                rsv: RsvBits::RSV2,
+                bad_outbound_rsv: false,
+            });
+        assert!(matches!(
+            server.serve_upgraded(a, ConnectionInfo::default(), conflicting),
+            Err(Error::InvalidOptions(_))
+        ));
+
+        // Simulate an external HTTP server upgrading a TCP connection where the client already
+        // pipelined a fragmented XORed message and a Ping right after `\r\n\r\n`.
+        let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ext_addr = ext_listener.local_addr().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            let mut tcp = TcpStream::connect(ext_addr).await.unwrap();
+            let mut initial = RawClient::request("Sec-WebSocket-Protocol: chat\r\n").into_bytes();
+            let xored: Vec<u8> = b"pipelined".iter().map(|b| b ^ 0x33).collect();
+            initial.extend(RawClient::frame(0x21, &xored[..4], true));
+            initial.extend(RawClient::frame(0x89, b"tail-ping", true));
+            initial.extend(RawClient::frame(0x80, &xored[4..], true));
+            tcp.write_all(&initial).await.unwrap();
+
+            let resp = read_head(&mut tcp).await;
+            assert!(resp.starts_with("HTTP/1.1 101 "), "{resp}");
+
+            let mut ws = WebSocketUpgrade::client()
+                .extension(XorExtension {
+                    key: 0x33,
+                    rsv: RsvBits::RSV2,
+                    bad_outbound_rsv: false,
+                })
+                .into_stream(tcp)
+                .unwrap();
+
+            let first_event = timeout(WAIT, ws.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let second_event = timeout(WAIT, ws.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut events = vec![first_event, second_event];
+
+            ws.send_text("live").await.unwrap();
+            let third_event = timeout(WAIT, ws.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            events.push(third_event);
+
+            ws.close(CloseCode::NORMAL, "done").await.unwrap();
+            events
+        });
+
+        let (mut accepted, remote_addr) = ext_listener.accept().await.unwrap();
+        let local_addr = accepted.local_addr().unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut filled = 0;
+        let head_end = loop {
+            let n = accepted.read(&mut buf[filled..]).await.unwrap();
+            filled += n;
+            if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        // Wait briefly if the pipelined tail has not arrived in the same read yet.
+        while filled == head_end {
+            let n = accepted.read(&mut buf[filled..]).await.unwrap();
+            filled += n;
+        }
+        let tail = Bytes::copy_from_slice(&buf[head_end..filled]);
+        accepted
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                  Connection: Upgrade\r\nSec-WebSocket-Protocol: chat\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let upgrade = WebSocketUpgrade::server()
+            .buffered(tail)
+            .request(HandshakeRequest::new("/upgraded?room=7").with_header("Host", "localhost"))
+            .protocol("chat")
+            .extension(XorExtension {
+                key: 0x33,
+                rsv: RsvBits::RSV2,
+                bad_outbound_rsv: false,
+            });
+        server
+            .serve_upgraded(
+                accepted,
+                ConnectionInfo::new(remote_addr, local_addr),
+                upgrade,
+            )
+            .unwrap();
+
+        let events = client_task.await.unwrap();
+        assert!(
+            events.contains(&supersocket::websocket::WebSocketEvent::Pong(
+                Bytes::from_static(b"tail-ping")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&supersocket::websocket::WebSocketEvent::Message(
+                Message::from("/upgraded:chat:pipelined")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&supersocket::websocket::WebSocketEvent::Message(
+                Message::from("/upgraded:chat:live")
+            )),
+            "{events:?}"
+        );
+        assert_eq!(WebSocketUpgrade::server().role(), WebSocketRole::Server);
+
+        server.shutdown().await;
+    }
 }

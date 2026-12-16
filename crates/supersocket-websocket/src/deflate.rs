@@ -45,11 +45,6 @@ pub(crate) enum Accepted {}
 
 #[cfg(not(feature = "deflate"))]
 impl Accepted {
-    /// The `Sec-WebSocket-Extensions` value a server answers with.
-    pub(crate) fn response(&self) -> &str {
-        match *self {}
-    }
-
     /// The decompressor for the connection's frame filter.
     pub(crate) fn decoder(&self) -> Decoder {
         match *self {}
@@ -90,11 +85,18 @@ impl Encoder {
     }
 }
 
+/// Pre-negotiated compression state for an already-upgraded connection.
+#[cfg(not(feature = "deflate"))]
+pub(crate) fn accepted_for_role(_role: crate::WebSocketRole, options: Setup) -> Accepted {
+    match options {}
+}
+
 /// Negotiates the extension for a handshake: on the server from the request's offers, on the
 /// client from the response. Returns `Ok(None)` when the extension is not used.
 #[cfg(not(feature = "deflate"))]
+#[cfg_attr(not(any(feature = "client", test)), allow(dead_code))]
 pub(crate) fn negotiate(
-    _role: crate::filter::Role,
+    _role: crate::WebSocketRole,
     _head: &crate::handshake::Head,
     setup: Setup,
 ) -> Result<Option<Accepted>, &'static str> {
@@ -103,11 +105,12 @@ pub(crate) fn negotiate(
 
 #[cfg(feature = "deflate")]
 pub use enabled::CompressionOptions;
-#[cfg(feature = "deflate")]
 #[cfg(all(feature = "deflate", feature = "client"))]
 pub(crate) use enabled::offer;
 #[cfg(feature = "deflate")]
-pub(crate) use enabled::{Accepted, Decoder, Encoder, Setup, negotiate};
+pub(crate) use enabled::{
+    Accepted, Decoder, Encoder, Setup, StepEncoder, accept_offer, accepted_for_role, negotiate,
+};
 
 #[cfg(feature = "deflate")]
 mod enabled {
@@ -121,7 +124,7 @@ mod enabled {
 
     use super::DecodeError;
     use crate::{
-        filter::Role,
+        WebSocketRole,
         frame::{FIN, RSV1},
         handshake::Head,
     };
@@ -234,6 +237,17 @@ mod enabled {
                 }),
             }
         }
+
+        /// Exclusive compressor step for an ordered outbound extension pipeline.
+        pub(crate) fn step_encoder(&self) -> StepEncoder {
+            let level = self.options.level.min(9);
+            StepEncoder {
+                level,
+                threshold: self.options.threshold,
+                compressor: (!self.negotiated.reset_compressor)
+                    .then(|| Compress::new(Compression::new(level), false)),
+            }
+        }
     }
 
     /// The parameters of one `permessage-deflate` entry of a `Sec-WebSocket-Extensions` field.
@@ -317,55 +331,74 @@ mod enabled {
     /// declines offers it cannot honor, which is never an error; a client fails the handshake
     /// when the response is not an answer to its offer, as RFC 7692 requires.
     pub(crate) fn negotiate(
-        role: Role,
+        role: WebSocketRole,
         head: &Head,
         options: Setup,
     ) -> Result<Option<Accepted>, &'static str> {
         let entries = head.values("Sec-WebSocket-Extensions");
         match role {
-            Role::Server => Ok(accept(entries, &options)),
-            Role::Client => check_response(entries, &options),
+            WebSocketRole::Server => Ok(accept(entries, &options)),
+            WebSocketRole::Client => check_response(entries, &options),
         }
+    }
+
+    /// Pre-negotiated compression state for an already-upgraded connection.
+    pub(crate) fn accepted_for_role(role: WebSocketRole, options: CompressionOptions) -> Accepted {
+        let negotiated = match role {
+            WebSocketRole::Server => Negotiated {
+                reset_compressor: options.server_no_context_takeover,
+                reset_decompressor: options.client_no_context_takeover,
+            },
+            WebSocketRole::Client => Negotiated {
+                reset_compressor: options.client_no_context_takeover,
+                reset_decompressor: options.server_no_context_takeover,
+            },
+        };
+        Accepted {
+            options,
+            negotiated,
+            response: String::new(),
+        }
+    }
+
+    /// Negotiates one `permessage-deflate` offer string on the server.
+    pub(crate) fn accept_offer(offer: &str, options: &CompressionOptions) -> Option<Accepted> {
+        let params = parse(offer)?.ok()?;
+        // Compression here always uses the largest window, so a smaller one cannot be
+        // promised; RFC 7692 says to decline such an offer. `client_max_window_bits` needs no
+        // answer: the client may use any window, as decompression handles every size.
+        if params.server_max_window_bits.is_some_and(|bits| bits != 15) {
+            return None;
+        }
+        let negotiated = Negotiated {
+            reset_compressor: options.server_no_context_takeover
+                || params.server_no_context_takeover,
+            reset_decompressor: options.client_no_context_takeover
+                || params.client_no_context_takeover,
+        };
+        let mut response = NAME.to_owned();
+        if negotiated.reset_compressor {
+            response.push_str("; server_no_context_takeover");
+        }
+        if negotiated.reset_decompressor {
+            response.push_str("; client_no_context_takeover");
+        }
+        if params.server_max_window_bits.is_some() {
+            response.push_str("; server_max_window_bits=15");
+        }
+        Some(Accepted {
+            options: *options,
+            negotiated,
+            response,
+        })
     }
 
     /// The server's choice among a client's offers, in the client's order of preference.
     fn accept<'a>(
-        offers: impl Iterator<Item = &'a str>,
+        mut offers: impl Iterator<Item = &'a str>,
         options: &CompressionOptions,
     ) -> Option<Accepted> {
-        for offer in offers {
-            let Some(Ok(params)) = parse(offer) else {
-                continue;
-            };
-            // Compression here always uses the largest window, so a smaller one cannot be
-            // promised; RFC 7692 says to decline such an offer. `client_max_window_bits` needs no
-            // answer: the client may use any window, as decompression handles every size.
-            if params.server_max_window_bits.is_some_and(|bits| bits != 15) {
-                continue;
-            }
-            let negotiated = Negotiated {
-                reset_compressor: options.server_no_context_takeover
-                    || params.server_no_context_takeover,
-                reset_decompressor: options.client_no_context_takeover
-                    || params.client_no_context_takeover,
-            };
-            let mut response = NAME.to_owned();
-            if negotiated.reset_compressor {
-                response.push_str("; server_no_context_takeover");
-            }
-            if negotiated.reset_decompressor {
-                response.push_str("; client_no_context_takeover");
-            }
-            if params.server_max_window_bits.is_some() {
-                response.push_str("; server_max_window_bits=15");
-            }
-            return Some(Accepted {
-                options: *options,
-                negotiated,
-                response,
-            });
-        }
-        None
+        offers.find_map(|offer| accept_offer(offer, options))
     }
 
     /// The offer a client makes. `client_max_window_bits` is left out, since this client cannot
@@ -797,6 +830,42 @@ mod enabled {
         }
     }
 
+    /// Exclusive compressor step used when ordered outbound extensions or a standalone codec own
+    /// serialization.
+    pub(crate) struct StepEncoder {
+        level: u32,
+        threshold: usize,
+        compressor: Option<Compress>,
+    }
+
+    impl StepEncoder {
+        pub(crate) fn encode(&mut self, payload: &mut bytes::BytesMut, try_only: bool) -> bool {
+            if payload.is_empty() || payload.len() < self.threshold {
+                return false;
+            }
+            if let Some(compressor) = &mut self.compressor {
+                if try_only {
+                    return false;
+                }
+                let Some(data) = deflate(compressor, payload) else {
+                    return false;
+                };
+                payload.clear();
+                payload.extend_from_slice(&data);
+                return true;
+            }
+            let mut compressor = take_compressor(self.level);
+            let data = deflate(&mut compressor, payload);
+            give_compressor(self.level, compressor);
+            let Some(data) = data.filter(|data| data.len() < payload.len()) else {
+                return false;
+            };
+            payload.clear();
+            payload.extend_from_slice(&data);
+            true
+        }
+    }
+
     /// Compresses one message, ending with a sync flush whose trailer is removed. `None` means
     /// the compressor failed, which it does not in practice.
     fn deflate(compressor: &mut Compress, input: &[u8]) -> Option<Vec<u8>> {
@@ -848,14 +917,14 @@ mod enabled {
         }
 
         fn server(extensions: &[&str], options: CompressionOptions) -> Option<Accepted> {
-            negotiate(Role::Server, &head(extensions), options).unwrap()
+            negotiate(WebSocketRole::Server, &head(extensions), options).unwrap()
         }
 
         fn client(
             extensions: &[&str],
             options: CompressionOptions,
         ) -> Result<Option<Accepted>, &'static str> {
-            negotiate(Role::Client, &head(extensions), options)
+            negotiate(WebSocketRole::Client, &head(extensions), options)
         }
 
         #[test]

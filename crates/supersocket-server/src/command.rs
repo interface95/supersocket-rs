@@ -1,5 +1,14 @@
-use std::{collections::HashMap, fmt::Debug, future::Future, hash::Hash, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    fmt::{self, Debug},
+    future::Future,
+    hash::Hash,
+    marker::PhantomData,
+    sync::Arc,
+};
 
+use supersocket_connection::catch_panic;
 use supersocket_proto::{CommandPackage, ProtocolError};
 
 use crate::{
@@ -58,6 +67,14 @@ pub trait AsyncCommand<P: KeyedPackage, S = ()>: Send + Sync + 'static {
         session: &Session<S>,
         package: P,
     ) -> impl Future<Output = HandlerResult> + Send;
+
+    #[doc(hidden)]
+    fn __command_identity(&self) -> (&(dyn Any + Send + Sync), TypeId, &'static str)
+    where
+        Self: Sized,
+    {
+        (self, TypeId::of::<Self>(), std::any::type_name::<Self>())
+    }
 }
 
 /// Runs code before and after commands, for logging, authorization or metrics.
@@ -86,6 +103,176 @@ pub trait CommandFilter<P: KeyedPackage, S = ()>: Send + Sync + 'static {
     }
 }
 
+/// Per-invocation command metadata passed to contextual command filters, like SuperSocket's
+/// `CommandExecutingContext`.
+///
+/// Exposes the session and the underlying registered command's key, type and instance even when
+/// wrapped in per-command filters.
+pub struct CommandContext<'a, P: KeyedPackage, S = ()> {
+    session: &'a Session<S>,
+    key: &'a P::Key,
+    command: &'a (dyn Any + Send + Sync),
+    command_type_id: TypeId,
+    command_name: &'static str,
+}
+
+impl<P: KeyedPackage, S> Clone for CommandContext<'_, P, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: KeyedPackage, S> Copy for CommandContext<'_, P, S> {}
+
+impl<P: KeyedPackage, S> fmt::Debug for CommandContext<'_, P, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandContext")
+            .field("session", &self.session.id())
+            .field("key", &self.key)
+            .field("command_name", &self.command_name)
+            .finish()
+    }
+}
+
+impl<'a, P: KeyedPackage, S> CommandContext<'a, P, S> {
+    fn from_command<C: AsyncCommand<P, S>>(
+        session: &'a Session<S>,
+        key: &'a P::Key,
+        command: &'a C,
+    ) -> Self {
+        let (raw, command_type_id, command_name) = command.__command_identity();
+        Self {
+            session,
+            key,
+            command: raw,
+            command_type_id,
+            command_name,
+        }
+    }
+
+    fn from_dyn(
+        session: &'a Session<S>,
+        key: &'a P::Key,
+        command: &'a dyn DynCommand<P, S>,
+    ) -> Self {
+        let (raw, command_type_id, command_name) = command.command_identity();
+        Self {
+            session,
+            key,
+            command: raw,
+            command_type_id,
+            command_name,
+        }
+    }
+
+    /// The session executing the command.
+    pub fn session(&self) -> &'a Session<S> {
+        self.session
+    }
+
+    /// The key under which the matched command was registered.
+    pub fn key(&self) -> &'a P::Key {
+        self.key
+    }
+
+    /// The concrete Rust type name of the registered command, unwrapped past per-command filters.
+    pub fn command_name(&self) -> &'static str {
+        self.command_name
+    }
+
+    /// The [`TypeId`] of the registered command, unwrapped past per-command filters.
+    pub fn command_type_id(&self) -> TypeId {
+        self.command_type_id
+    }
+
+    /// Downcasts the registered command to its concrete type `C`, unwrapped past per-command
+    /// filters.
+    pub fn command<C: Any>(&self) -> Option<&'a C> {
+        self.command.downcast_ref()
+    }
+}
+
+/// Opt-in command filter that pairs per-invocation state projected from `&P` before execution with
+/// the post-execution result, without requiring `P: Clone`.
+///
+/// Register globally with [`Commands::filter_with_context`] or around a single command with
+/// [`AsyncCommandExt::with_context_filter`].
+pub trait CommandContextFilter<P: KeyedPackage, S = ()>: Send + Sync + 'static {
+    /// Per-invocation state paired between pre- and post-execution hooks, such as a request
+    /// identifier projected from `&P` or a start timestamp.
+    type State: Send + 'static;
+
+    /// Projects per-invocation state from `package` before the command takes ownership of it.
+    fn project(&self, context: CommandContext<'_, P, S>, package: &P) -> Self::State;
+
+    /// Called before the command runs, with mutable access to the projected `state`. Returning
+    /// `false` skips the command and the filters after this one.
+    fn on_executing(
+        &self,
+        _context: CommandContext<'_, P, S>,
+        _package: &P,
+        _state: &mut Self::State,
+    ) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
+    /// Called after the command ran, with the paired `state` and the command's `result`.
+    fn on_executed(
+        &self,
+        _context: CommandContext<'_, P, S>,
+        _state: Self::State,
+        _result: &HandlerResult,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+}
+
+/// A closure-backed contextual command filter created by [`Commands::filter_with`] or
+/// [`AsyncCommandExt::with_projected_filter`].
+pub struct FnContextFilter<Pj, Post, T> {
+    project: Pj,
+    on_executed: Post,
+    _state: PhantomData<fn() -> T>,
+}
+
+impl<P, S, T, Pj, Post> CommandContextFilter<P, S> for FnContextFilter<Pj, Post, T>
+where
+    P: KeyedPackage,
+    S: SessionState,
+    T: Send + 'static,
+    Pj: Fn(CommandContext<'_, P, S>, &P) -> Option<T> + Send + Sync + 'static,
+    Post: Fn(CommandContext<'_, P, S>, T, &HandlerResult) + Send + Sync + 'static,
+{
+    type State = Option<T>;
+
+    fn project(&self, context: CommandContext<'_, P, S>, package: &P) -> Option<T> {
+        (self.project)(context, package)
+    }
+
+    fn on_executing(
+        &self,
+        _context: CommandContext<'_, P, S>,
+        _package: &P,
+        state: &mut Option<T>,
+    ) -> impl Future<Output = bool> + Send {
+        let allowed = state.is_some();
+        async move { allowed }
+    }
+
+    fn on_executed(
+        &self,
+        context: CommandContext<'_, P, S>,
+        state: Option<T>,
+        result: &HandlerResult,
+    ) -> impl Future<Output = ()> + Send {
+        if let Some(state) = state {
+            (self.on_executed)(context, state, result);
+        }
+
+        async {}
+    }
+}
+
 /// Extension methods for [`AsyncCommand`].
 pub trait AsyncCommandExt<P: KeyedPackage, S>: AsyncCommand<P, S> + Sized {
     /// Runs `filter` around this command only.
@@ -95,6 +282,38 @@ pub trait AsyncCommandExt<P: KeyedPackage, S>: AsyncCommand<P, S> + Sized {
             command: self,
             filter,
         }
+    }
+
+    /// Runs a contextual `filter` with paired per-invocation state around this command only.
+    fn with_context_filter<F: CommandContextFilter<P, S>>(
+        self,
+        filter: F,
+    ) -> ContextFiltered<Self, F, P::Key> {
+        ContextFiltered {
+            key: self.key(),
+            command: self,
+            filter,
+        }
+    }
+
+    /// Runs `project` before this command (returning `None` to skip execution) and `on_executed`
+    /// after it with the paired state and result.
+    fn with_projected_filter<T, Pj, Post>(
+        self,
+        project: Pj,
+        on_executed: Post,
+    ) -> ContextFiltered<Self, FnContextFilter<Pj, Post, T>, P::Key>
+    where
+        S: SessionState,
+        T: Send + 'static,
+        Pj: Fn(CommandContext<'_, P, S>, &P) -> Option<T> + Send + Sync + 'static,
+        Post: Fn(CommandContext<'_, P, S>, T, &HandlerResult) + Send + Sync + 'static,
+    {
+        self.with_context_filter(FnContextFilter {
+            project,
+            on_executed,
+            _state: PhantomData,
+        })
     }
 }
 
@@ -127,17 +346,88 @@ where
         self.filter.on_executed(session, &self.key, &result).await;
         result
     }
+
+    #[doc(hidden)]
+    fn __command_identity(&self) -> (&(dyn Any + Send + Sync), TypeId, &'static str) {
+        self.command.__command_identity()
+    }
+}
+
+/// A command wrapped in a contextual filter with paired per-invocation state, created by
+/// [`AsyncCommandExt::with_context_filter`].
+pub struct ContextFiltered<C, F, K> {
+    command: C,
+    filter: F,
+    key: K,
+}
+
+impl<P, S, C, F> AsyncCommand<P, S> for ContextFiltered<C, F, P::Key>
+where
+    P: KeyedPackage,
+    S: SessionState,
+    C: AsyncCommand<P, S>,
+    F: CommandContextFilter<P, S>,
+{
+    fn key(&self) -> P::Key {
+        self.key.clone()
+    }
+
+    async fn execute(&self, session: &Session<S>, package: P) -> HandlerResult {
+        let context = CommandContext::from_command(session, &self.key, &self.command);
+        let mut state = self.filter.project(context, &package);
+        if !self
+            .filter
+            .on_executing(context, &package, &mut state)
+            .await
+        {
+            return Ok(());
+        }
+
+        let outcome = catch_panic(async { self.command.execute(session, package).await }).await;
+        let (result, panic) = command_outcome(outcome);
+        let post =
+            catch_panic(async { self.filter.on_executed(context, state, &result).await }).await;
+        finish_command(result, panic.or_else(|| post.err()))
+    }
+
+    #[doc(hidden)]
+    fn __command_identity(&self) -> (&(dyn Any + Send + Sync), TypeId, &'static str) {
+        self.command.__command_identity()
+    }
+}
+
+// A paired post-filter sees an error during unwinding. Preserve the original
+// panic for the server's normal panic boundary after the post-filters finish.
+fn command_outcome(outcome: Result<HandlerResult, String>) -> (HandlerResult, Option<String>) {
+    match outcome {
+        Ok(result) => (result, None),
+        Err(panic) => (Err(panic.clone().into()), Some(panic)),
+    }
+}
+
+fn finish_command(result: HandlerResult, panic: Option<String>) -> HandlerResult {
+    if let Some(message) = panic {
+        std::panic::resume_unwind(Box::new(message));
+    }
+    result
 }
 
 trait DynCommand<P, S>: Send + Sync {
+    fn command_identity(&self) -> (&(dyn Any + Send + Sync), TypeId, &'static str);
     fn execute<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult>;
 }
 
 impl<P: KeyedPackage, S: SessionState, C: AsyncCommand<P, S>> DynCommand<P, S> for C {
+    fn command_identity(&self) -> (&(dyn Any + Send + Sync), TypeId, &'static str) {
+        AsyncCommand::__command_identity(self)
+    }
+
     fn execute<'a>(&'a self, session: &'a Session<S>, package: P) -> BoxFuture<'a, HandlerResult> {
         Box::pin(AsyncCommand::execute(self, session, package))
     }
 }
+
+type BoxFilterState = Box<dyn Any + Send>;
 
 trait DynCommandFilter<P: KeyedPackage, S>: Send + Sync {
     fn on_executing<'a>(&'a self, session: &'a Session<S>, package: &'a P) -> BoxFuture<'a, bool>;
@@ -147,11 +437,32 @@ trait DynCommandFilter<P: KeyedPackage, S>: Send + Sync {
         key: &'a P::Key,
         result: &'a HandlerResult,
     ) -> BoxFuture<'a, ()>;
+    fn project_state(
+        &self,
+        context: CommandContext<'_, P, S>,
+        package: &P,
+    ) -> Option<BoxFilterState>;
+    fn on_executing_context<'a>(
+        &'a self,
+        context: CommandContext<'a, P, S>,
+        package: &'a P,
+        state: &'a mut Option<BoxFilterState>,
+    ) -> BoxFuture<'a, bool>;
+    fn on_executed_context<'a>(
+        &'a self,
+        context: CommandContext<'a, P, S>,
+        state: Option<BoxFilterState>,
+        result: &'a HandlerResult,
+    ) -> BoxFuture<'a, ()>;
 }
 
-impl<P: KeyedPackage, S: SessionState, F: CommandFilter<P, S>> DynCommandFilter<P, S> for F {
+struct LegacyFilterEntry<F>(F);
+
+impl<P: KeyedPackage, S: SessionState, F: CommandFilter<P, S>> DynCommandFilter<P, S>
+    for LegacyFilterEntry<F>
+{
     fn on_executing<'a>(&'a self, session: &'a Session<S>, package: &'a P) -> BoxFuture<'a, bool> {
-        Box::pin(CommandFilter::on_executing(self, session, package))
+        Box::pin(CommandFilter::on_executing(&self.0, session, package))
     }
 
     fn on_executed<'a>(
@@ -160,7 +471,100 @@ impl<P: KeyedPackage, S: SessionState, F: CommandFilter<P, S>> DynCommandFilter<
         key: &'a P::Key,
         result: &'a HandlerResult,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(CommandFilter::on_executed(self, session, key, result))
+        Box::pin(CommandFilter::on_executed(&self.0, session, key, result))
+    }
+
+    fn project_state(
+        &self,
+        _context: CommandContext<'_, P, S>,
+        _package: &P,
+    ) -> Option<BoxFilterState> {
+        None
+    }
+
+    fn on_executing_context<'a>(
+        &'a self,
+        context: CommandContext<'a, P, S>,
+        package: &'a P,
+        _state: &'a mut Option<BoxFilterState>,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(CommandFilter::on_executing(
+            &self.0,
+            context.session,
+            package,
+        ))
+    }
+
+    fn on_executed_context<'a>(
+        &'a self,
+        context: CommandContext<'a, P, S>,
+        _state: Option<BoxFilterState>,
+        result: &'a HandlerResult,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(CommandFilter::on_executed(
+            &self.0,
+            context.session,
+            context.key,
+            result,
+        ))
+    }
+}
+
+struct ContextFilterEntry<F>(F);
+
+impl<P: KeyedPackage, S: SessionState, F: CommandContextFilter<P, S>> DynCommandFilter<P, S>
+    for ContextFilterEntry<F>
+{
+    fn on_executing<'a>(
+        &'a self,
+        _session: &'a Session<S>,
+        _package: &'a P,
+    ) -> BoxFuture<'a, bool> {
+        unreachable!("context filters always run through run_filtered_with_context")
+    }
+
+    fn on_executed<'a>(
+        &'a self,
+        _session: &'a Session<S>,
+        _key: &'a P::Key,
+        _result: &'a HandlerResult,
+    ) -> BoxFuture<'a, ()> {
+        unreachable!("context filters always run through run_filtered_with_context")
+    }
+
+    fn project_state(
+        &self,
+        context: CommandContext<'_, P, S>,
+        package: &P,
+    ) -> Option<BoxFilterState> {
+        Some(Box::new(self.0.project(context, package)))
+    }
+
+    fn on_executing_context<'a>(
+        &'a self,
+        context: CommandContext<'a, P, S>,
+        package: &'a P,
+        state: &'a mut Option<BoxFilterState>,
+    ) -> BoxFuture<'a, bool> {
+        let state = state
+            .as_mut()
+            .expect("projected context filter state")
+            .downcast_mut::<F::State>()
+            .expect("matching context filter state type");
+        Box::pin(self.0.on_executing(context, package, state))
+    }
+
+    fn on_executed_context<'a>(
+        &'a self,
+        context: CommandContext<'a, P, S>,
+        state: Option<BoxFilterState>,
+        result: &'a HandlerResult,
+    ) -> BoxFuture<'a, ()> {
+        let state = *state
+            .expect("paired context filter state")
+            .downcast::<F::State>()
+            .expect("matching context filter state type");
+        Box::pin(self.0.on_executed(context, state, result))
     }
 }
 
@@ -171,6 +575,7 @@ type UnknownHandler<P, S> =
 pub struct Commands<P: KeyedPackage, S = ()> {
     commands: HashMap<P::Key, Box<dyn DynCommand<P, S>>>,
     filters: Vec<Box<dyn DynCommandFilter<P, S>>>,
+    has_context_filters: bool,
     unknown: Option<UnknownHandler<P, S>>,
 }
 
@@ -182,6 +587,7 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
         Self {
             commands: HashMap::new(),
             filters: Vec::new(),
+            has_context_filters: false,
             unknown: None,
         }
     }
@@ -206,8 +612,33 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
     /// Adds a filter that runs around every command. Filters run in the order they were added
     /// before the command, and in reverse order after it.
     pub fn filter(&mut self, filter: impl CommandFilter<P, S>) -> &mut Self {
-        self.filters.push(Box::new(filter));
+        self.filters.push(Box::new(LegacyFilterEntry(filter)));
         self
+    }
+
+    /// Adds an opt-in contextual filter that pairs per-invocation state projected from `&P` with
+    /// the post-execution result and registered command identity. Filters run in registration
+    /// order before the command, and in reverse order after it.
+    pub fn filter_with_context(&mut self, filter: impl CommandContextFilter<P, S>) -> &mut Self {
+        self.has_context_filters = true;
+        self.filters.push(Box::new(ContextFilterEntry(filter)));
+        self
+    }
+
+    /// Adds a closure-based contextual filter around every command. `project` extracts per-call
+    /// state from `&P` before execution (returning `None` skips the command and subsequent
+    /// filters), and `on_executed` receives that paired state with the command's result.
+    pub fn filter_with<T, Pj, Post>(&mut self, project: Pj, on_executed: Post) -> &mut Self
+    where
+        T: Send + 'static,
+        Pj: Fn(CommandContext<'_, P, S>, &P) -> Option<T> + Send + Sync + 'static,
+        Post: Fn(CommandContext<'_, P, S>, T, &HandlerResult) + Send + Sync + 'static,
+    {
+        self.filter_with_context(FnContextFilter {
+            project,
+            on_executed,
+            _state: PhantomData,
+        })
     }
 
     /// Handles packages whose key matches no command. Without it they are ignored.
@@ -239,6 +670,11 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
             return command.execute(&session, package).await;
         }
 
+        if self.has_context_filters {
+            return self
+                .run_filtered_with_context(&session, package, key, command.as_ref())
+                .await;
+        }
         self.run_filtered(&session, package, key, command.as_ref())
             .await
     }
@@ -263,6 +699,44 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
 
         result
     }
+
+    async fn run_filtered_with_context(
+        &self,
+        session: &Session<S>,
+        package: P,
+        key: &P::Key,
+        command: &dyn DynCommand<P, S>,
+    ) -> HandlerResult {
+        let context = CommandContext::from_dyn(session, key, command);
+        let mut states = Vec::with_capacity(self.filters.len());
+        let outcome = catch_panic(async {
+            for filter in &self.filters {
+                let mut state = filter.project_state(context, &package);
+                if !filter
+                    .on_executing_context(context, &package, &mut state)
+                    .await
+                {
+                    return None;
+                }
+                states.push(state);
+            }
+            Some(command.execute(session, package).await)
+        })
+        .await;
+        let Some(outcome) = outcome.transpose() else {
+            return Ok(());
+        };
+        let (result, mut panic) = command_outcome(outcome);
+        for (filter, state) in self.filters.iter().zip(states).rev() {
+            let post =
+                catch_panic(async { filter.on_executed_context(context, state, &result).await })
+                    .await;
+            if let Err(error) = post {
+                panic.get_or_insert(error);
+            }
+        }
+        finish_command(result, panic)
+    }
 }
 
 impl<P: KeyedPackage, S: SessionState> DynPackageHandler<P, S> for Commands<P, S> {
@@ -281,6 +755,15 @@ impl<P: KeyedPackage, S: SessionState> DynPackageHandler<P, S> for Commands<P, S
             return command.execute(session, package);
         }
 
+        // Pick the future before boxing so ordinary filters never reserve context storage.
+        if self.has_context_filters {
+            return Box::pin(self.run_filtered_with_context(
+                session,
+                package,
+                key,
+                command.as_ref(),
+            ));
+        }
         Box::pin(self.run_filtered(session, package, key, command.as_ref()))
     }
 }
@@ -354,5 +837,361 @@ where
 impl<P: KeyedPackage, S: SessionState> Default for Commands<P, S> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        any::TypeId,
+        hash::{Hash, Hasher},
+        io,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use bytes::BytesMut;
+    use supersocket_proto::PipelineFilter;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
+        sync::Notify,
+        time::timeout,
+    };
+
+    use super::{
+        AsyncCommand, AsyncCommandExt, CommandContext, CommandContextFilter, CommandFilter,
+        KeyedPackage,
+    };
+    use crate::{ConnectionInfo, ErrorAction, HandlerResult, PackageHandling, Server, Session};
+
+    #[derive(Clone, Debug)]
+    struct CaseFoldKey(String);
+
+    impl PartialEq for CaseFoldKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.eq_ignore_ascii_case(&other.0)
+        }
+    }
+
+    impl Eq for CaseFoldKey {}
+
+    impl Hash for CaseFoldKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            for byte in self.0.bytes() {
+                byte.to_ascii_uppercase().hash(state);
+            }
+        }
+    }
+
+    // Intentionally does NOT implement Clone.
+    struct NonClonePackage {
+        key: CaseFoldKey,
+        request_id: String,
+        action: String,
+    }
+
+    impl KeyedPackage for NonClonePackage {
+        type Key = CaseFoldKey;
+
+        fn key(&self) -> &Self::Key {
+            &self.key
+        }
+    }
+
+    #[derive(Default)]
+    struct NonCloneLineFilter;
+
+    impl PipelineFilter for NonCloneLineFilter {
+        type Package = NonClonePackage;
+
+        fn filter(
+            &mut self,
+            buf: &mut BytesMut,
+        ) -> Result<Option<NonClonePackage>, supersocket_proto::ProtocolError> {
+            let Some(pos) = buf.iter().position(|&b| b == b'\n') else {
+                return Ok(None);
+            };
+            let line = buf.split_to(pos + 1);
+            let text = std::str::from_utf8(&line[..pos])?.trim_end_matches('\r');
+            let mut parts = text.splitn(3, ' ');
+            let key = CaseFoldKey(parts.next().unwrap_or("").to_owned());
+            let request_id = parts.next().unwrap_or("").to_owned();
+            let action = parts.next().unwrap_or("").to_owned();
+            Ok(Some(NonClonePackage {
+                key,
+                request_id,
+                action,
+            }))
+        }
+    }
+
+    struct TraceCommand {
+        tag: &'static str,
+        hold_r1: Arc<Notify>,
+        r1_entered: Arc<Notify>,
+    }
+
+    impl AsyncCommand<NonClonePackage> for TraceCommand {
+        fn key(&self) -> CaseFoldKey {
+            CaseFoldKey("TRACE".into())
+        }
+
+        async fn execute(&self, session: &Session, package: NonClonePackage) -> HandlerResult {
+            if package.request_id == "r1" {
+                self.r1_entered.notify_one();
+                self.hold_r1.notified().await;
+            }
+            if package.action == "fail" {
+                return Err(io::Error::other("boom").into());
+            }
+
+            session
+                .send(format!("ok:{}:{}\n", self.tag, package.request_id))
+                .await?;
+            Ok(())
+        }
+    }
+
+    struct LegacyOuter(Arc<Mutex<Vec<String>>>);
+
+    impl CommandFilter<NonClonePackage> for LegacyOuter {
+        async fn on_executing(&self, _session: &Session, package: &NonClonePackage) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("legacy-pre:{}", package.request_id));
+            package.action != "block-global"
+        }
+
+        async fn on_executed(&self, _session: &Session, key: &CaseFoldKey, result: &HandlerResult) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("legacy-post:{}:{}", key.0, result.is_ok()));
+        }
+    }
+
+    struct GlobalAudit(Arc<Mutex<Vec<String>>>);
+
+    impl CommandContextFilter<NonClonePackage> for GlobalAudit {
+        type State = (String, Instant, &'static str);
+
+        fn project(
+            &self,
+            context: CommandContext<'_, NonClonePackage>,
+            package: &NonClonePackage,
+        ) -> Self::State {
+            (
+                package.request_id.clone(),
+                Instant::now(),
+                context
+                    .command::<TraceCommand>()
+                    .map_or("missing", |cmd| cmd.tag),
+            )
+        }
+
+        async fn on_executing(
+            &self,
+            context: CommandContext<'_, NonClonePackage>,
+            package: &NonClonePackage,
+            state: &mut Self::State,
+        ) -> bool {
+            assert_eq!(context.key().0, "TRACE");
+            assert_eq!(context.command_type_id(), TypeId::of::<TraceCommand>());
+            assert!(context.command_name().ends_with("TraceCommand"));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("global-pre:{}:{}", state.0, package.key.0));
+            true
+        }
+
+        async fn on_executed(
+            &self,
+            context: CommandContext<'_, NonClonePackage>,
+            (request_id, started_at, tag): Self::State,
+            result: &HandlerResult,
+        ) {
+            let _elapsed = started_at.elapsed();
+            assert_eq!(context.key().0, "TRACE");
+            assert_eq!(
+                context.command::<TraceCommand>().map(|cmd| cmd.tag),
+                Some("v1")
+            );
+            self.0.lock().unwrap().push(format!(
+                "global-post:{request_id}:{}:{tag}:ok={}",
+                context.key().0,
+                result.is_ok()
+            ));
+        }
+    }
+
+    struct PerCommandContextGate(Arc<Mutex<Vec<String>>>);
+
+    impl CommandContextFilter<NonClonePackage> for PerCommandContextGate {
+        type State = (String, &'static str);
+
+        fn project(
+            &self,
+            _context: CommandContext<'_, NonClonePackage>,
+            package: &NonClonePackage,
+        ) -> Self::State {
+            (package.request_id.clone(), "projected")
+        }
+
+        async fn on_executing(
+            &self,
+            context: CommandContext<'_, NonClonePackage>,
+            package: &NonClonePackage,
+            state: &mut Self::State,
+        ) -> bool {
+            tokio::task::yield_now().await;
+            assert_eq!(context.key().0, "TRACE");
+            assert_eq!(context.command_type_id(), TypeId::of::<TraceCommand>());
+            state.1 = "mutated";
+            if package.action == "deny-local" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("local-denied:{}", state.0));
+                return false;
+            }
+
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("local-pre:{}:{}", state.0, state.1));
+            true
+        }
+
+        async fn on_executed(
+            &self,
+            context: CommandContext<'_, NonClonePackage>,
+            (request_id, phase): Self::State,
+            result: &HandlerResult,
+        ) {
+            assert_eq!(
+                context.command::<TraceCommand>().map(|cmd| cmd.tag),
+                Some("v1")
+            );
+            self.0.lock().unwrap().push(format!(
+                "local-post:{request_id}:{phase}:ok={}",
+                result.is_ok()
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_filters_pair_non_clone_invocations_and_unwrap_command_identity() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let hold_r1 = Arc::new(Notify::new());
+        let r1_entered = Arc::new(Notify::new());
+        let cmd = TraceCommand {
+            tag: "v1",
+            hold_r1: hold_r1.clone(),
+            r1_entered: r1_entered.clone(),
+        }
+        .with_filter(LegacyOuter(events.clone()))
+        .with_context_filter(PerCommandContextGate(events.clone()));
+
+        let log = events.clone();
+        let server = Server::builder(NonCloneLineFilter::default)
+            .configure(|options| {
+                options.package_handling = PackageHandling::Concurrent { max_in_flight: 4 };
+            })
+            .commands(move |commands| {
+                commands
+                    .add(cmd)
+                    .filter(LegacyOuter(log.clone()))
+                    .filter_with_context(GlobalAudit(log));
+            })
+            .on_error(async |_, _| ErrorAction::Continue)
+            .build()
+            .unwrap();
+        server.start().unwrap();
+
+        let (mut peer, stream) = duplex(1024);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+
+        // Send r1 (held) with lowercase key, then r2 (fails immediately while r1 is in flight),
+        // plus a globally blocked and a locally denied invocation.
+        peer.write_all(b"trace r1 ok\n").await.unwrap();
+        timeout(Duration::from_secs(3), r1_entered.notified())
+            .await
+            .unwrap();
+
+        peer.write_all(b"TrAcE r2 fail\ntrace r3 block-global\ntrace r4 deny-local\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        hold_r1.notify_one();
+
+        let mut reply = vec![0u8; 9];
+        timeout(Duration::from_secs(3), peer.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"ok:v1:r1\n");
+
+        drop(peer);
+        server.shutdown().await;
+
+        let recorded = events.lock().unwrap().clone();
+        assert!(
+            recorded.contains(&"global-pre:r1:trace".to_owned()),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"global-pre:r2:TrAcE".to_owned()),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"local-post:r2:mutated:ok=false".to_owned()),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"global-post:r2:TRACE:v1:ok=false".to_owned()),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"local-post:r1:mutated:ok=true".to_owned()),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"global-post:r1:TRACE:v1:ok=true".to_owned()),
+            "{recorded:?}"
+        );
+        // r2 finished while r1 was still blocked in execute.
+        let r2_post = recorded
+            .iter()
+            .position(|item| item == "global-post:r2:TRACE:v1:ok=false")
+            .unwrap();
+        let r1_post = recorded
+            .iter()
+            .position(|item| item == "global-post:r1:TRACE:v1:ok=true")
+            .unwrap();
+        assert!(r2_post < r1_post, "{recorded:?}");
+
+        // r3 was rejected by the first global filter, so inner filters and post hooks did not run.
+        assert!(!recorded.iter().any(|item| item.contains("global-pre:r3")));
+        assert!(!recorded.iter().any(|item| item.contains("global-post:r3")));
+
+        // r4 was denied by the per-command context filter: its local post hook did not run,
+        // while outer global filters saw Ok(()).
+        assert!(
+            recorded.contains(&"local-denied:r4".to_owned()),
+            "{recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|item| item.starts_with("local-post:r4"))
+        );
+        assert!(
+            recorded.contains(&"global-post:r4:TRACE:v1:ok=true".to_owned()),
+            "{recorded:?}"
+        );
     }
 }

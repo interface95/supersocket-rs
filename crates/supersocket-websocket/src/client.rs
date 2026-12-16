@@ -1,15 +1,4 @@
-use std::{
-    collections::hash_map::RandomState,
-    fmt,
-    hash::{BuildHasher, Hasher},
-    io,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use supersocket_client::{
@@ -23,8 +12,8 @@ use crate::{
     filter::{HeadFilter, Package, Role, WebSocketPackage},
     fragments::{FrameSink, Sending, closing},
     frame::{
-        FIN, MAX_CLOSE_FRAME, MAX_CONTROL_PAYLOAD, MAX_HEADER_SIZE, OP_BINARY, OP_PING, OP_PONG,
-        OP_TEXT, apply_mask, close_frame, encode_header,
+        FIN, MAX_CLOSE_FRAME, MAX_CONTROL_PAYLOAD, OP_BINARY, OP_PING, OP_PONG, OP_TEXT,
+        close_frame, random_bytes, write_frame,
     },
     handshake::{Head, accept_key, base64, push_header},
 };
@@ -290,12 +279,15 @@ impl WebSocketClient {
                 }
                 Package::Violation(code, why) => {
                     if self.sender.sending.start_close() {
-                        let _ = self.sender.send_close(Some(code), why);
+                        let _ = self.sender.send_close(Some(code), &why);
                     }
                     self.close_transport().await;
-                    return Err(ReadError::Protocol(ProtocolError::new(why)));
+                    return Err(ReadError::Protocol(ProtocolError::new(why.into_owned())));
                 }
-                Package::Fragment | Package::Pong | Package::Handshake(_) => {}
+                Package::Fragment
+                | Package::Pong(_)
+                | Package::Handshake(_)
+                | Package::Upgraded(_) => {}
             }
         }
         self.close_transport().await;
@@ -552,13 +544,7 @@ impl fmt::Debug for WebSocketSender {
 
 /// Appends a masked client frame to `buf`.
 fn encode_frame(first: u8, payload: &[u8], mask: [u8; 4], buf: &mut BytesMut) {
-    let mut header = [0; MAX_HEADER_SIZE];
-    let size = encode_header(first, payload.len(), Some(mask), &mut header);
-    buf.reserve(size + payload.len());
-    buf.extend_from_slice(&header[..size]);
-    let start = buf.len();
-    buf.extend_from_slice(payload);
-    apply_mask(&mut buf[start..], mask);
+    write_frame(first, payload, Some(mask), buf);
 }
 
 /// The `Sec-WebSocket-Extensions` value offering compression.
@@ -622,19 +608,6 @@ fn check_response(
 
 fn invalid_data(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-/// Unpredictable bytes for masking keys and handshake keys, from the hasher the standard library
-/// keys with random numbers from the operating system.
-fn random_bytes<const N: usize>() -> [u8; N] {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut bytes = [0; N];
-    for chunk in bytes.chunks_mut(8) {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-        chunk.copy_from_slice(&hasher.finish().to_ne_bytes()[..chunk.len()]);
-    }
-    bytes
 }
 
 /// A `ws://` or `wss://` URL.

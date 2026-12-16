@@ -492,3 +492,305 @@ async fn the_client_can_send_in_fragments() {
     client.close(CloseCode::NORMAL, "").await.unwrap();
     server.shutdown().await;
 }
+
+#[cfg(feature = "deflate")]
+mod post_upgrade_codec {
+    use supersocket::{
+        Error,
+        bytes::{Bytes, BytesMut},
+        websocket::{
+            CompressionOptions, ExtensionError, RsvBits, WebSocketEvent, WebSocketExtension,
+            WebSocketRole, WebSocketUpgrade,
+        },
+    };
+
+    use super::*;
+
+    struct XorRsv2(u8);
+
+    impl WebSocketExtension for XorRsv2 {
+        fn rsv(&self) -> RsvBits {
+            RsvBits::RSV2
+        }
+
+        fn decode(
+            &mut self,
+            _kind: MessageKind,
+            rsv: RsvBits,
+            payload: &mut BytesMut,
+            _max_size: usize,
+        ) -> Result<(), ExtensionError> {
+            if rsv == RsvBits::RSV2 {
+                for byte in payload.iter_mut() {
+                    *byte ^= self.0;
+                }
+            }
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            _kind: MessageKind,
+            payload: &mut BytesMut,
+        ) -> Result<RsvBits, ExtensionError> {
+            if payload.is_empty() {
+                return Ok(RsvBits::NONE);
+            }
+            for byte in payload.iter_mut() {
+                *byte ^= self.0;
+            }
+            Ok(RsvBits::RSV2)
+        }
+    }
+
+    struct BadRsv1;
+
+    impl WebSocketExtension for BadRsv1 {
+        fn rsv(&self) -> RsvBits {
+            RsvBits::RSV1
+        }
+
+        fn decode(
+            &mut self,
+            _kind: MessageKind,
+            _rsv: RsvBits,
+            _payload: &mut BytesMut,
+            _max_size: usize,
+        ) -> Result<(), ExtensionError> {
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            _kind: MessageKind,
+            _payload: &mut BytesMut,
+        ) -> Result<RsvBits, ExtensionError> {
+            Ok(RsvBits::RSV1)
+        }
+    }
+
+    #[test]
+    fn paired_codec_enforces_roles_masking_limits_buffered_tails_fragments_and_extensions() {
+        // 1. Validation: zero max_message_size and RSV conflicts fail explicitly.
+        assert!(matches!(
+            WebSocketUpgrade::server().max_message_size(0).build_codec(),
+            Err(Error::InvalidOptions(_))
+        ));
+        assert!(matches!(
+            WebSocketUpgrade::server()
+                .compression(CompressionOptions::default())
+                .extension(BadRsv1)
+                .build_codec(),
+            Err(Error::InvalidOptions(_))
+        ));
+
+        // 2. Paired Client <-> Server codecs with compression + custom RSV2 extension + buffered tail.
+        let mut client_writer = WebSocketUpgrade::client()
+            .max_message_size(128)
+            .compression(CompressionOptions {
+                threshold: 0,
+                ..CompressionOptions::default()
+            })
+            .extension(XorRsv2(0xAA))
+            .build_codec()
+            .unwrap();
+        assert_eq!(client_writer.role(), WebSocketRole::Client);
+        assert_eq!(client_writer.max_message_size(), 128);
+
+        let mut initial_wire = BytesMut::new();
+        client_writer
+            .encode_text("first-in-tail", &mut initial_wire)
+            .unwrap();
+        // Verify client frames have the MASK bit (0x80) set in byte 1.
+        assert_ne!(initial_wire[1] & 0x80, 0);
+
+        let mut fragmented_wire = BytesMut::new();
+        client_writer
+            .encode_fragmented(
+                &Message::from("fragmented-compressed-xor"),
+                6,
+                &mut fragmented_wire,
+            )
+            .unwrap();
+        // Split fragmented_wire across the HTTP upgrade's buffered tail and later live bytes,
+        // and inject a masked Ping right before the remaining fragments!
+        let split_at = 11;
+        initial_wire.extend_from_slice(&fragmented_wire[..split_at]);
+
+        let (mut server_decoder, mut server_encoder) = WebSocketUpgrade::server()
+            .max_message_size(128)
+            .buffered(initial_wire.freeze())
+            .compression(CompressionOptions {
+                threshold: 0,
+                ..CompressionOptions::default()
+            })
+            .extension(XorRsv2(0xAA))
+            .build_codec()
+            .unwrap()
+            .split();
+
+        let mut empty = BytesMut::new();
+        assert_eq!(
+            server_decoder.decode(&mut empty).unwrap(),
+            Some(WebSocketEvent::Message(Message::from("first-in-tail")))
+        );
+        // Incomplete second message in buffered tail waits for the rest.
+        assert_eq!(server_decoder.decode(&mut empty).unwrap(), None);
+
+        let mut live = BytesMut::new();
+        live.extend_from_slice(&fragmented_wire[split_at..]);
+        client_writer.encode_ping(b"ping!", &mut live).unwrap();
+
+        assert_eq!(
+            server_decoder.decode(&mut live).unwrap(),
+            Some(WebSocketEvent::Message(Message::from(
+                "fragmented-compressed-xor"
+            )))
+        );
+        assert_eq!(
+            server_decoder.decode(&mut live).unwrap(),
+            Some(WebSocketEvent::Ping(Bytes::from_static(b"ping!")))
+        );
+
+        // Server -> Client direction: server frames are UNMASKED.
+        let mut server_wire = BytesMut::new();
+        server_encoder
+            .encode_pong(b"ping!", &mut server_wire)
+            .unwrap();
+        assert_eq!(server_wire[1] & 0x80, 0);
+        server_encoder
+            .encode_fragmented(
+                &Message::from(&b"\x01\x02\x03\x04\x05\x06\x07"[..]),
+                3,
+                &mut server_wire,
+            )
+            .unwrap();
+        server_encoder
+            .encode_close(Some(CloseCode::NORMAL), "goodbye", &mut server_wire)
+            .unwrap();
+        // Encoding after close fails.
+        assert!(
+            server_encoder
+                .encode_text("late", &mut server_wire)
+                .is_err()
+        );
+
+        assert_eq!(
+            client_writer.decode(&mut server_wire).unwrap(),
+            Some(WebSocketEvent::Pong(Bytes::from_static(b"ping!")))
+        );
+        assert_eq!(
+            client_writer.decode(&mut server_wire).unwrap(),
+            Some(WebSocketEvent::Message(Message::from(
+                &b"\x01\x02\x03\x04\x05\x06\x07"[..]
+            )))
+        );
+        assert_eq!(
+            client_writer.decode(&mut server_wire).unwrap(),
+            Some(WebSocketEvent::Close(Some(CloseFrame {
+                code: CloseCode::NORMAL,
+                reason: "goodbye".into(),
+            })))
+        );
+
+        // 3. Role masking violations:
+        //    - Server rejects unmasked frame.
+        //    - Client rejects masked frame.
+        let mut raw_server = WebSocketUpgrade::server().build_codec().unwrap();
+        let mut unmasked = BytesMut::from(&[0x81, 0x02, b'h', b'i'][..]);
+        assert_eq!(
+            raw_server.decode(&mut unmasked).unwrap_err().code(),
+            CloseCode::PROTOCOL_ERROR
+        );
+
+        let mut raw_client = WebSocketUpgrade::client().build_codec().unwrap();
+        let mut masked = BytesMut::new();
+        let mut tmp_client = WebSocketUpgrade::client().build_codec().unwrap();
+        tmp_client.encode_text("hi", &mut masked).unwrap();
+        assert_eq!(
+            raw_client.decode(&mut masked).unwrap_err().code(),
+            CloseCode::PROTOCOL_ERROR
+        );
+
+        // 4. Size limit enforced on decompressed bomb (compressed bytes < 64, inflated > 64).
+        let mut sender = WebSocketUpgrade::client()
+            .compression(CompressionOptions {
+                threshold: 0,
+                ..CompressionOptions::default()
+            })
+            .build_codec()
+            .unwrap();
+        let mut receiver = WebSocketUpgrade::server()
+            .max_message_size(64)
+            .compression(CompressionOptions::default())
+            .build_codec()
+            .unwrap();
+        let mut bomb = BytesMut::new();
+        sender.encode_text(&"A".repeat(256), &mut bomb).unwrap();
+        assert!(bomb.len() < 64);
+        assert_eq!(
+            receiver.decode(&mut bomb).unwrap_err().code(),
+            CloseCode::MESSAGE_TOO_BIG
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_upgrade_client_stream_communicates_with_server_after_manual_http_upgrade() {
+    use supersocket::{bytes::Bytes, websocket::WebSocketUpgrade};
+
+    let (server, address) = start(WebSocketServer::builder().on_message(
+        async |session, message| {
+            session.ping(b"srv-ping").await?;
+            session.send(&message).await?;
+            Ok(())
+        },
+    ));
+
+    let mut tcp = TcpStream::connect(address).await.unwrap();
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+
+    let mut buf = vec![0u8; 1024];
+    let mut filled = 0;
+    let head_end = loop {
+        let n = tcp.read(&mut buf[filled..]).await.unwrap();
+        filled += n;
+        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    assert!(head.contains(&derive_accept_key(key.as_bytes())), "{head}");
+
+    let tail = Bytes::copy_from_slice(&buf[head_end..filled]);
+    let mut stream = WebSocketUpgrade::client()
+        .buffered(tail)
+        .into_stream(tcp)
+        .unwrap();
+
+    stream
+        .send_fragmented(&Message::from("post-upgrade-hello"), 5)
+        .await
+        .unwrap();
+    // receive() automatically answers the server's Ping with Pong and returns the message!
+    let reply = timeout(WAIT, stream.receive()).await.unwrap().unwrap();
+    assert_eq!(reply, Some(Message::from("post-upgrade-hello")));
+
+    stream.close(CloseCode::NORMAL, "bye").await.unwrap();
+    assert_eq!(
+        timeout(WAIT, stream.receive()).await.unwrap().unwrap(),
+        None
+    );
+    assert_eq!(
+        stream.close_frame().map(|f| f.code),
+        Some(CloseCode::NORMAL)
+    );
+
+    server.shutdown().await;
+}

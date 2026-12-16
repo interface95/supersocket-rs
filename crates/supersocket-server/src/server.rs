@@ -31,12 +31,26 @@ use crate::{
 
 /// Information about a server, available to every session through [`Session::server`].
 pub struct ServerInfo<S = ()> {
+    lifecycle: Mutex<Lifecycle>,
+    accepting: CancellationToken,
     options: ServerOptions,
     sessions: SessionContainer<S>,
     services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 
 impl<S> ServerInfo<S> {
+    /// Where the server is in its life.
+    pub fn status(&self) -> ServerStatus {
+        match *self.lifecycle.lock().unwrap() {
+            Lifecycle::Idle(_) => ServerStatus::Idle,
+            Lifecycle::Starting => ServerStatus::Starting,
+            Lifecycle::Running if self.accepting.is_cancelled() => ServerStatus::Draining,
+            Lifecycle::Running => ServerStatus::Running,
+            Lifecycle::Stopping { .. } | Lifecycle::Finalizing => ServerStatus::Stopping,
+            Lifecycle::Stopped => ServerStatus::Stopped,
+        }
+    }
+
     /// Name of the server.
     pub fn name(&self) -> &str {
         &self.options.name
@@ -166,7 +180,9 @@ pub(crate) async fn handle_with_limit<Fut>(
 where
     Fut: Future<Output = HandlerResult>,
 {
-    let handled = catch_panic(async {
+    // Keep one copy of the handler future in each connection task. The panic
+    // boundary only needs a pinned borrow while the handler is being polled.
+    let handling = std::pin::pin!(async {
         // Most handlers finish on their first poll. Only compute a deadline when they wait,
         // counting synchronous work from before the handler's future was constructed.
         let started = tokio::time::Instant::now();
@@ -186,8 +202,8 @@ where
         tokio::time::timeout_at(deadline, future)
             .await
             .map_err(|_| ())
-    })
-    .await;
+    });
+    let handled = catch_panic(handling).await;
     match handled {
         Ok(Ok(Ok(()))) => Ok(()),
         Ok(Ok(Err(error))) => Err(PackageError::Handler(error)),
@@ -239,8 +255,29 @@ where
 type ConnectedHandler<S> = Arc<dyn Fn(Session<S>) -> BoxFuture<'static, ()> + Send + Sync>;
 type ClosedHandler<S> =
     Arc<dyn Fn(Session<S>, CloseReason) -> BoxFuture<'static, ()> + Send + Sync>;
-type ErrorHandler<S> =
-    Arc<dyn Fn(Session<S>, PackageError) -> BoxFuture<'static, ErrorAction> + Send + Sync>;
+pub(crate) type RequestErrorHandler<S> =
+    Box<dyn FnOnce(Session<S>, PackageError) -> BoxFuture<'static, ErrorAction> + Send>;
+
+type CaptureErrorContext<P, S> = Box<dyn Fn(&P) -> RequestErrorHandler<S> + Send + Sync>;
+
+pub(crate) enum ErrorHandler<P, S> {
+    Plain(Box<dyn Fn(Session<S>, PackageError) -> BoxFuture<'static, ErrorAction> + Send + Sync>),
+    WithContext(CaptureErrorContext<P, S>),
+}
+
+type LifecycleHook<S> = Box<dyn Fn(Arc<ServerInfo<S>>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+async fn run_hooks<'a, S: SessionState>(
+    hooks: impl Iterator<Item = &'a LifecycleHook<S>>,
+    info: &Arc<ServerInfo<S>>,
+) {
+    for hook in hooks {
+        if let Err(panic) = catch_panic(async { hook(info.clone()).await }).await {
+            tracing::error!(%panic, "server lifecycle callback panicked");
+        }
+    }
+}
+
 type SocketConfigurator = Box<dyn Fn(&TcpStream) + Send + Sync>;
 type AcceptHook = Box<dyn Fn(&ConnectionInfo) -> bool + Send + Sync>;
 type SessionFactory<S> = Arc<dyn Fn(&ConnectionInfo) -> S + Send + Sync>;
@@ -253,7 +290,9 @@ pub struct ServerBuilder<P, S = ()> {
     package_handler: Option<Box<dyn DynPackageHandler<P, S>>>,
     on_connected: Option<ConnectedHandler<S>>,
     on_closed: Option<ClosedHandler<S>>,
-    on_error: Option<ErrorHandler<S>>,
+    on_error: Option<ErrorHandler<P, S>>,
+    on_started: Vec<LifecycleHook<S>>,
+    on_shutdown: Vec<LifecycleHook<S>>,
     middlewares: Vec<Box<dyn DynMiddleware<S>>>,
     handshake_required: bool,
     configure_socket: Option<SocketConfigurator>,
@@ -295,6 +334,8 @@ impl<P: Send + 'static> ServerBuilder<P> {
                 && self.on_connected.is_none()
                 && self.on_closed.is_none()
                 && self.on_error.is_none()
+                && self.on_started.is_empty()
+                && self.on_shutdown.is_empty()
                 && self.middlewares.is_empty()
                 && self.sessions.is_none()
                 && self.scheduler.is_none(),
@@ -308,6 +349,8 @@ impl<P: Send + 'static> ServerBuilder<P> {
             on_connected: None,
             on_closed: None,
             on_error: None,
+            on_started: Vec::new(),
+            on_shutdown: Vec::new(),
             middlewares: Vec::new(),
             handshake_required: self.handshake_required,
             configure_socket: self.configure_socket,
@@ -409,9 +452,61 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
         F: Fn(Session<S>, PackageError) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ErrorAction> + Send + 'static,
     {
-        self.on_error = Some(Arc::new(move |session, error| {
+        self.on_error = Some(ErrorHandler::Plain(Box::new(move |session, error| {
             Box::pin(handler(session, error))
-        }));
+        })));
+        self
+    }
+
+    /// Captures just the metadata needed by an error handler before the request is
+    /// moved into its scheduler or handler. Each invocation owns its own context,
+    /// including on timeout and panic. The package does not have to implement Clone.
+    ///
+    /// Replaces any previous error handler. The extractor must be quick. A panic
+    /// while extracting metadata closes that session with an internal error.
+    pub fn on_error_with_context<C, F, Fut>(
+        mut self,
+        extract: impl Fn(&P) -> C + Send + Sync + 'static,
+        handler: F,
+    ) -> Self
+    where
+        C: Send + 'static,
+        F: Fn(Session<S>, PackageError, C) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ErrorAction> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.on_error = Some(ErrorHandler::WithContext(Box::new(move |package| {
+            let context = extract(package);
+            let handler = handler.clone();
+            Box::new(move |session, error| Box::pin(handler(session, error, context)))
+        })));
+        self
+    }
+
+    /// Runs after a successful start, in registration order. Listeners are already
+    /// active. Use [`Server::start_async`] to wait for these callbacks. Shutdown
+    /// cancels a pending startup callback. Panics are logged and isolated.
+    pub fn on_started<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(Arc<ServerInfo<S>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_started
+            .push(Box::new(move |info| Box::pin(callback(info))));
+        self
+    }
+
+    /// Registers asynchronous cleanup after connections and middleware stop.
+    /// Hooks run once, in reverse order, only if startup succeeded. All callers
+    /// of [`Server::shutdown`] wait for them. A hook can join background work;
+    /// bound its duration as needed and do not await shutdown of the same server.
+    pub fn on_shutdown<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(Arc<ServerInfo<S>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_shutdown
+            .push(Box::new(move |info| Box::pin(callback(info))));
         self
     }
 
@@ -530,11 +625,24 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     ///
     /// If startup fails, the server drops listeners created by factories and keeps those
     /// registered with [`Self::listener`]. A retry calls the factories again.
-    pub fn listener_factory(mut self, factory: impl ListenerFactory) -> Self {
-        self.listeners
-            .push(ListenerRegistration::Factory(Box::new(move || {
-                Ok(Box::new(factory.bind()?))
-            })));
+    pub fn listener_factory(self, factory: impl ListenerFactory) -> Self {
+        self.listener_factory_with(move |_| factory.bind(), |setup| setup)
+    }
+
+    /// Binds a custom listener using the final validated options at each start attempt.
+    /// The local layers run after global layers. A local connection factory overrides
+    /// the global factory for this listener only. This is separate from the TCP and
+    /// Unix endpoints in [`ServerOptions::listeners`].
+    pub fn listener_factory_with<L: Listener>(
+        mut self,
+        bind: impl Fn(&ServerOptions) -> io::Result<L> + Send + Sync + 'static,
+        configure: impl FnOnce(ListenerSetup) -> ListenerSetup,
+    ) -> Self {
+        let setup = configure(ListenerSetup::default());
+        self.listeners.push(ListenerRegistration::Factory {
+            bind: Box::new(move |options| Ok(Box::new(bind(options)?))),
+            setup: (!setup.is_empty()).then(|| Arc::new(setup)),
+        });
         self
     }
 
@@ -595,6 +703,8 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
         Ok(Server {
             inner: Arc::new(ServerInner {
                 info: Arc::new(ServerInfo {
+                    lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
+                    accepting: CancellationToken::new(),
                     options: self.options,
                     sessions: self.sessions.unwrap_or_default(),
                     services: self.services,
@@ -604,6 +714,9 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 on_connected: self.on_connected,
                 on_closed: self.on_closed,
                 on_error: self.on_error,
+                on_started: self.on_started,
+                on_shutdown: self.on_shutdown,
+                ready: CancellationToken::new(),
                 middlewares,
                 handshake_required: self.handshake_required,
                 configure_socket: self.configure_socket,
@@ -612,11 +725,9 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 scheduler: self.scheduler,
                 session_factory: self.session_factory,
                 endpoints,
-                lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
                 connection_limit,
                 next_session_id: AtomicU64::new(1),
                 stopped: CancellationToken::new(),
-                accepting: CancellationToken::new(),
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
             }),
@@ -660,9 +771,14 @@ pub struct Server<P, S = ()> {
     inner: Arc<ServerInner<P, S>>,
 }
 
+type BindListener = Box<dyn Fn(&ServerOptions) -> io::Result<Box<dyn DynListener>> + Send + Sync>;
+
 enum ListenerRegistration {
     Bound(Box<dyn DynListener>),
-    Factory(Box<dyn Fn() -> io::Result<Box<dyn DynListener>> + Send + Sync>),
+    Factory {
+        bind: BindListener,
+        setup: Option<Arc<ListenerSetup>>,
+    },
 }
 
 /// Admission and task registration must agree with shutdown about which work to wait for.
@@ -681,7 +797,9 @@ pub(crate) struct ServerInner<P, S> {
     pub(crate) package_handler: Option<Box<dyn DynPackageHandler<P, S>>>,
     pub(crate) on_connected: Option<ConnectedHandler<S>>,
     pub(crate) on_closed: Option<ClosedHandler<S>>,
-    pub(crate) on_error: Option<ErrorHandler<S>>,
+    pub(crate) on_error: Option<ErrorHandler<P, S>>,
+    on_started: Vec<LifecycleHook<S>>,
+    on_shutdown: Vec<LifecycleHook<S>>,
     pub(crate) middlewares: Vec<Box<dyn DynMiddleware<S>>>,
     pub(crate) handshake_required: bool,
     pub(crate) configure_socket: Option<SocketConfigurator>,
@@ -691,12 +809,10 @@ pub(crate) struct ServerInner<P, S> {
     pub(crate) session_factory: SessionFactory<S>,
     /// The listeners of the options: TCP and Unix sockets.
     endpoints: Vec<Arc<Endpoint>>,
-    lifecycle: Mutex<Lifecycle>,
     connection_limit: Option<Arc<Semaphore>>,
     pub(crate) next_session_id: AtomicU64,
     stopped: CancellationToken,
-    /// Cancelled to close the listeners while the sessions go on.
-    accepting: CancellationToken,
+    ready: CancellationToken,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tracker: TaskTracker,
 }
@@ -1011,6 +1127,8 @@ impl<P: Send + 'static> Server<P> {
             on_connected: None,
             on_closed: None,
             on_error: None,
+            on_started: Vec::new(),
+            on_shutdown: Vec::new(),
             middlewares: Vec::new(),
             handshake_required: false,
             configure_socket: None,
@@ -1033,15 +1151,22 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
     /// Where the server is in its life.
     pub fn status(&self) -> ServerStatus {
-        let server = &self.inner;
-        match *server.lifecycle.lock().unwrap() {
-            Lifecycle::Idle(_) => ServerStatus::Idle,
-            Lifecycle::Starting => ServerStatus::Starting,
-            Lifecycle::Running if server.accepting.is_cancelled() => ServerStatus::Draining,
-            Lifecycle::Running => ServerStatus::Running,
-            Lifecycle::Stopping { .. } | Lifecycle::Finalizing => ServerStatus::Stopping,
-            Lifecycle::Stopped => ServerStatus::Stopped,
+        self.inner.info.status()
+    }
+
+    /// Starts accepting connections and waits for all [startup hooks](ServerBuilder::on_started).
+    /// Returns [`Error::NotRunning`] if shutdown interrupts those hooks. Dropping the
+    /// wait does not detach the hooks from the server's task tracker.
+    pub async fn start_async(&self) -> Result<Vec<ListenAddr>, Error> {
+        let addresses = self.start()?;
+        if !self.inner.on_started.is_empty() {
+            tokio::select! {
+                biased;
+                () = self.inner.ready.cancelled() => {}
+                () = self.inner.shutdown.cancelled() => return Err(Error::NotRunning),
+            }
         }
+        Ok(addresses)
     }
 
     /// Binds all listeners and starts accepting connections. Returns where they listen, in the
@@ -1055,7 +1180,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         // Shutdown must wait for synchronous startup, including rollback and the registration
         // of listener tasks. Never hold the lifecycle lock while calling application code.
         let (_startup, listeners) = {
-            let mut lifecycle = server.lifecycle.lock().unwrap();
+            let mut lifecycle = server.info.lifecycle.lock().unwrap();
             let Lifecycle::Idle(listeners) = &mut *lifecycle else {
                 return Err(Error::AlreadyStarted);
             };
@@ -1080,12 +1205,15 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             // Keep factory results local to this attempt, so rollback only retains registrations.
             let mut created = Vec::new();
             for registration in &listeners {
-                if let ListenerRegistration::Factory(bind) = registration {
+                if let ListenerRegistration::Factory { bind, .. } = registration {
                     if self.status() != ServerStatus::Starting {
                         return Err(Error::NotRunning);
                     }
 
-                    created.push(catch_panic_sync(bind).map_err(io::Error::other)??);
+                    created.push(
+                        catch_panic_sync(|| bind(server.info.options()))
+                            .map_err(io::Error::other)??,
+                    );
                 }
             }
 
@@ -1108,7 +1236,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
                 let listener = match registration {
                     ListenerRegistration::Bound(listener) => listener,
-                    ListenerRegistration::Factory(_) => {
+                    ListenerRegistration::Factory { .. } => {
                         fresh.next().expect("one listener per factory")
                     }
                 };
@@ -1117,7 +1245,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 addresses.push(address);
             }
 
-            let mut lifecycle = server.lifecycle.lock().unwrap();
+            let mut lifecycle = server.info.lifecycle.lock().unwrap();
             if !matches!(*lifecycle, Lifecycle::Starting) {
                 return Err(Error::NotRunning);
             }
@@ -1132,7 +1260,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                     server.shutdown_middleware(middleware.as_ref());
                 }
 
-                let mut lifecycle = server.lifecycle.lock().unwrap();
+                let mut lifecycle = server.info.lifecycle.lock().unwrap();
                 if matches!(*lifecycle, Lifecycle::Starting) {
                     *lifecycle = Lifecycle::Idle(listeners);
                 }
@@ -1167,14 +1295,16 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             .into_iter()
             .zip(&addresses[server.endpoints.len()..])
         {
-            let listener = match registration {
-                ListenerRegistration::Bound(listener) => listener,
-                ListenerRegistration::Factory(_) => fresh.next().expect("one listener per factory"),
+            let (listener, setup) = match registration {
+                ListenerRegistration::Bound(listener) => (listener, None),
+                ListenerRegistration::Factory { setup, .. } => {
+                    (fresh.next().expect("one listener per factory"), setup)
+                }
             };
             tracing::info!(server = server.info.name(), %address, "listening");
             server
                 .tracker
-                .spawn(custom_accept_loop(server.clone(), listener));
+                .spawn(custom_accept_loop(server.clone(), listener, setup));
         }
 
         if let Some(timeout) = server.info.options.idle_session_timeout {
@@ -1183,6 +1313,16 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 .spawn(clear_idle_sessions(server.clone(), timeout));
         }
 
+        if !server.on_started.is_empty() {
+            let owner = server.clone();
+            server.tracker.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = owner.shutdown.cancelled() => {}
+                    () = run_hooks(owner.on_started.iter(), &owner.info) => owner.ready.cancel(),
+                }
+            });
+        }
         Ok(addresses)
     }
 
@@ -1199,8 +1339,47 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         stream: impl Stream,
         connection: ConnectionInfo,
     ) -> Result<(), Error> {
+        self.serve_stream(stream, connection, connection::InitialInput::default())
+    }
+
+    /// Accepts a stream whose handshake was decoded upstream. The normal admission and
+    /// registration hooks run before `handshake` reaches the package handler, even when
+    /// the peer sends no further data. The supplied `filter` replaces the initial filter
+    /// factory for this session and processes `buffered` before reading the transport.
+    /// Requires [`ServerBuilder::require_handshake`]. The handler must still call
+    /// [`Session::complete_handshake`]. Other constraints match [`Self::serve_connection`].
+    pub fn serve_connection_with_handshake(
+        &self,
+        stream: impl Stream,
+        connection: ConnectionInfo,
+        handshake: P,
+        filter: impl PipelineFilter<Package = P>,
+        buffered: bytes::BytesMut,
+    ) -> Result<(), Error> {
+        if !self.inner.handshake_required {
+            return Err(Error::InvalidOptions(
+                "a supplied handshake requires require_handshake()".into(),
+            ));
+        }
+        self.serve_stream(
+            stream,
+            connection,
+            connection::InitialInput::Negotiated {
+                handshake: Box::new(handshake),
+                filter: Box::new(filter),
+                buffered,
+            },
+        )
+    }
+
+    fn serve_stream(
+        &self,
+        stream: impl Stream,
+        connection: ConnectionInfo,
+        initial: connection::InitialInput<P>,
+    ) -> Result<(), Error> {
         let server = &self.inner;
-        let lifecycle = server.lifecycle.lock().unwrap();
+        let lifecycle = server.info.lifecycle.lock().unwrap();
         if !matches!(*lifecycle, Lifecycle::Running) {
             return Err(Error::NotRunning);
         }
@@ -1220,6 +1399,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             server.clone(),
             Box::new(stream),
             connection,
+            None,
+            initial,
             permit,
         ));
         drop(lifecycle);
@@ -1235,7 +1416,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             server = self.inner.info.name(),
             "no longer accepting connections"
         );
-        self.inner.accepting.cancel();
+        self.inner.info.accepting.cancel();
     }
 
     /// Stops accepting connections, closes every session with [`CloseReason::ServerShutdown`] and
@@ -1245,7 +1426,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         let server = &self.inner;
         tracing::info!(server = server.info.name(), "shutting down");
         let previous = {
-            let mut lifecycle = server.lifecycle.lock().unwrap();
+            let mut lifecycle = server.info.lifecycle.lock().unwrap();
             match *lifecycle {
                 Lifecycle::Stopped => return,
                 Lifecycle::Stopping { .. } | Lifecycle::Finalizing => None,
@@ -1266,7 +1447,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         // Any waiter can finish shutdown if an earlier waiter was cancelled.
         let finalize = {
-            let mut lifecycle = server.lifecycle.lock().unwrap();
+            let mut lifecycle = server.info.lifecycle.lock().unwrap();
             if let Lifecycle::Stopping { started } = *lifecycle {
                 *lifecycle = Lifecycle::Finalizing;
                 Some(started)
@@ -1285,7 +1466,23 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             }
         }
 
-        *server.lifecycle.lock().unwrap() = Lifecycle::Stopped;
+        if started && !server.on_shutdown.is_empty() {
+            // Finalization must outlive any one waiter. The tracker is already drained.
+            let owner = self.clone();
+            tokio::spawn(async move {
+                let server = &owner.inner;
+                run_hooks(server.on_shutdown.iter().rev(), &server.info).await;
+                owner.finish_shutdown();
+            });
+            server.stopped.cancelled().await;
+        } else {
+            self.finish_shutdown();
+        }
+    }
+
+    fn finish_shutdown(&self) {
+        let server = &self.inner;
+        *server.info.lifecycle.lock().unwrap() = Lifecycle::Stopped;
         server.stopped.cancel();
         tracing::info!(server = server.info.name(), "stopped");
     }
@@ -1333,7 +1530,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => break,
-            _ = server.accepting.cancelled() => break,
+            _ = server.info.accepting.cancelled() => break,
             accepted = bound.accept() => accepted,
         };
         let accepted = match accepted {
@@ -1396,12 +1593,13 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
 async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     mut listener: Box<dyn DynListener>,
+    setup: Option<Arc<ListenerSetup>>,
 ) {
     loop {
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => return,
-            _ = server.accepting.cancelled() => return,
+            _ = server.info.accepting.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
         let (stream, connection) = match accepted {
@@ -1423,6 +1621,8 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
             server.clone(),
             stream,
             connection,
+            setup.clone(),
+            connection::InitialInput::default(),
             permit,
         ));
     }
@@ -1437,14 +1637,14 @@ async fn acquire_permit<P, S>(
 ) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
     let Some(limit) = &server.connection_limit else {
         // The listener can finish an accept while cancellation is already in progress.
-        return (!server.accepting.is_cancelled() && !server.shutdown.is_cancelled())
+        return (!server.info.accepting.is_cancelled() && !server.shutdown.is_cancelled())
             .then_some(None);
     };
 
     tokio::select! {
         biased;
         _ = server.shutdown.cancelled() => None,
-        _ = server.accepting.cancelled() => None,
+        _ = server.info.accepting.cancelled() => None,
         permit = limit.clone().acquire_owned() => {
             Some(Some(permit.expect("the connection limit is never closed")))
         }
@@ -1501,6 +1701,43 @@ pub async fn shutdown_signal() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn extractor_panic_records_internal_error_even_when_shutdown_cancels_callbacks() {
+        use tokio::io::AsyncWriteExt;
+
+        let stop = Arc::new(std::sync::OnceLock::<CancellationToken>::new());
+        let request_stop = stop.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(supersocket_proto::LineFilter::default)
+            .on_package(async |_, _| Ok(()))
+            .on_error_with_context(
+                move |_| {
+                    request_stop.get().unwrap().cancel();
+                    panic!("extractor failed");
+                },
+                async |_, _, ()| ErrorAction::Continue,
+            )
+            .on_closed(move |_, reason| {
+                tx.send(reason).unwrap();
+                async {}
+            })
+            .build()
+            .unwrap();
+        stop.set(server.inner.shutdown.clone()).unwrap();
+        server.start().unwrap();
+        let (mut peer, stream) = tokio::io::duplex(32);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+
+        peer.write_all(b"one\r\n").await.unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap();
+        server.shutdown().await;
+        assert_eq!(reason, Some(CloseReason::InternalError));
+    }
 
     #[tokio::test]
     async fn unrepresentable_handler_deadlines_time_out_before_a_second_poll() {

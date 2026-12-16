@@ -1,20 +1,27 @@
 //! The pipeline filters of a WebSocket connection: [`HeadFilter`] reads the HTTP head that opens
 //! it, then switches to [`FrameFilter`], like SuperSocket's WebSocket pipeline filters.
 
-use std::fmt;
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use bytes::{Buf, Bytes, BytesMut};
 use supersocket_proto::{BoxFilter, PipelineFilter, ProtocolError};
 
 use crate::{
-    CloseCode, CloseFrame, Message,
+    CloseCode, CloseFrame, Message, MessageKind, WebSocketRole,
+    codec::UpgradedSession,
     deflate::{self, Accepted, DecodeError, Decoder, Setup},
+    extension::{
+        InboundStep, OutboundPipeline, RsvBits, ServerExtensions, WebSocketExtensionFactory,
+        decode_inbound, negotiate_server,
+    },
     frame::{
         MAX_CONTROL_PAYLOAD, MAX_HEADER_SIZE, OP_BINARY, OP_CLOSE, OP_CONTINUATION, OP_PING,
-        OP_PONG, OP_TEXT, RSV1, apply_mask,
+        OP_PONG, OP_TEXT, apply_mask,
     },
     handshake::{Head, HeadError, MAX_HEAD_SIZE, head_length, parse_head},
 };
+
+pub(crate) use crate::WebSocketRole as Role;
 
 /// A package produced by a WebSocket connection's pipeline filters.
 pub struct WebSocketPackage(pub(crate) Package);
@@ -39,38 +46,35 @@ impl fmt::Debug for WebSocketPackage {
 pub(crate) enum Package {
     /// The HTTP head that opens the connection: the client's request or the server's response,
     /// with what was negotiated from it.
-    Handshake(Result<Handshake, HeadError>),
+    Handshake(Result<Box<Handshake>, HeadError>),
+    /// Synthetic opening package for an externally upgraded server stream (`serve_upgraded`).
+    Upgraded(Box<UpgradedSession>),
     /// A complete non-final data frame, so the reader can reset its per-frame byte budget.
     Fragment,
     Message(Message),
     Ping(Bytes),
-    Pong,
+    Pong(Bytes),
     /// The peer started or answered the closing handshake.
     Close(Option<CloseFrame>),
     /// The peer broke the protocol, so the connection must be closed with this code.
-    Violation(CloseCode, &'static str),
+    Violation(CloseCode, Cow<'static, str>),
 }
 
-/// A handshake head that was read, and the extension negotiated from it, if any.
+/// A handshake head that was read, and the extensions negotiated from it, if any.
 pub(crate) struct Handshake {
     pub(crate) head: Head,
     pub(crate) deflate: Option<Accepted>,
-}
-
-/// Which end of the connection reads the frames: clients mask their frames and servers do not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
-    Server,
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    Client,
+    pub(crate) extension_response: Option<String>,
+    pub(crate) outbound: Option<OutboundPipeline>,
 }
 
 /// Reads the HTTP head that opens a connection, then switches to a [`FrameFilter`].
 pub(crate) struct HeadFilter {
-    role: Role,
+    role: WebSocketRole,
     max_size: usize,
     /// Settings for negotiating per-message compression, if it is offered at all.
     deflate: Option<Setup>,
+    extensions: Arc<[Arc<dyn WebSocketExtensionFactory>]>,
     searched: usize,
     next: Option<FrameFilter>,
     failed: bool,
@@ -79,11 +83,22 @@ pub(crate) struct HeadFilter {
 impl HeadFilter {
     /// A filter for `role` whose frames and messages may be at most `max_size` bytes, and which
     /// negotiates per-message compression with `deflate`.
-    pub(crate) fn new(role: Role, max_size: usize, deflate: Option<Setup>) -> Self {
+    #[cfg_attr(not(any(feature = "client", fuzzing, test)), allow(dead_code))]
+    pub(crate) fn new(role: WebSocketRole, max_size: usize, deflate: Option<Setup>) -> Self {
+        Self::with_extensions(role, max_size, deflate, Arc::from([]))
+    }
+
+    pub(crate) fn with_extensions(
+        role: WebSocketRole,
+        max_size: usize,
+        deflate: Option<Setup>,
+        extensions: Arc<[Arc<dyn WebSocketExtensionFactory>]>,
+    ) -> Self {
         Self {
             role,
             max_size,
             deflate,
+            extensions,
             searched: 0,
             next: None,
             failed: false,
@@ -112,24 +127,88 @@ impl PipelineFilter for HeadFilter {
                 return Ok(None);
             }
         };
-        let handshake = head.and_then(|head| {
-            let deflate = match self.deflate {
-                Some(setup) => {
-                    deflate::negotiate(self.role, &head, setup).map_err(HeadError::Malformed)?
+        let (handshake, next_filter) = match head {
+            Err(error) => (Err(error), None),
+            Ok(head) => match self.role {
+                WebSocketRole::Server => {
+                    match negotiate_server(&head, self.deflate, &self.extensions) {
+                        Err(why) => (Err(HeadError::Malformed(why)), None),
+                        Ok(ServerExtensions::None) => (
+                            Ok(Handshake {
+                                head,
+                                deflate: None,
+                                extension_response: None,
+                                outbound: None,
+                            }),
+                            Some(FrameFilter::new(self.role, self.max_size, None)),
+                        ),
+                        #[cfg(feature = "deflate")]
+                        Ok(ServerExtensions::DeflateOnly(accepted)) => {
+                            let decoder = accepted.decoder();
+                            let response = accepted.response().to_owned();
+                            (
+                                Ok(Handshake {
+                                    head,
+                                    deflate: Some(accepted),
+                                    extension_response: Some(response),
+                                    outbound: None,
+                                }),
+                                Some(FrameFilter::new(self.role, self.max_size, Some(decoder))),
+                            )
+                        }
+                        Ok(ServerExtensions::Pipeline {
+                            response,
+                            rsv,
+                            inbound,
+                            outbound,
+                        }) => (
+                            Ok(Handshake {
+                                head,
+                                deflate: None,
+                                extension_response: Some(response),
+                                outbound: Some(outbound),
+                            }),
+                            Some(FrameFilter::with_pipeline(
+                                self.role,
+                                self.max_size,
+                                rsv,
+                                inbound,
+                            )),
+                        ),
+                    }
                 }
-                None => None,
-            };
-            Ok(Handshake { head, deflate })
-        });
-        match &handshake {
-            Ok(handshake) => {
-                let decoder = handshake.deflate.as_ref().map(Accepted::decoder);
-                self.next = Some(FrameFilter::new(self.role, self.max_size, decoder));
-            }
+                WebSocketRole::Client => {
+                    let negotiated = match self.deflate {
+                        Some(setup) => deflate::negotiate(self.role, &head, setup)
+                            .map_err(HeadError::Malformed),
+                        None => Ok(None),
+                    };
+                    match negotiated {
+                        Err(error) => (Err(error), None),
+                        Ok(deflate) => {
+                            let decoder = deflate.as_ref().map(Accepted::decoder);
+                            (
+                                Ok(Handshake {
+                                    head,
+                                    deflate,
+                                    extension_response: None,
+                                    outbound: None,
+                                }),
+                                Some(FrameFilter::new(self.role, self.max_size, decoder)),
+                            )
+                        }
+                    }
+                }
+            },
+        };
+        match next_filter {
+            Some(filter) => self.next = Some(filter),
             // The connection is about to be closed; ignore whatever follows.
-            Err(_) => self.failed = true,
+            None => self.failed = true,
         }
-        Ok(Some(WebSocketPackage(Package::Handshake(handshake))))
+        Ok(Some(WebSocketPackage(Package::Handshake(
+            handshake.map(Box::new),
+        ))))
     }
 
     fn next_filter(&mut self) -> Option<BoxFilter<WebSocketPackage>> {
@@ -143,17 +222,26 @@ impl PipelineFilter for HeadFilter {
     }
 }
 
-type Violation = (CloseCode, &'static str);
+type Violation = (CloseCode, Cow<'static, str>);
 
-const INVALID_TEXT: Violation = (CloseCode::INVALID_PAYLOAD, "text is not valid UTF-8");
+const fn invalid_text() -> Violation {
+    (
+        CloseCode::INVALID_PAYLOAD,
+        Cow::Borrowed("text is not valid UTF-8"),
+    )
+}
 
 /// Cuts frames, unmasks them and joins fragments into messages. Breaking the protocol produces
 /// a violation package, after which the rest of the input is ignored, as it is after a close frame.
 pub(crate) struct FrameFilter {
-    role: Role,
+    role: WebSocketRole,
     max_size: usize,
-    /// Decompresses messages, when per-message compression was negotiated.
+    /// Decompresses messages on the fast path when no custom extension pipeline is active.
     deflate: Option<Decoder>,
+    /// Ordered inbound extension steps when custom extensions (or a standalone codec) are active.
+    pipeline: Vec<InboundStep>,
+    /// Reserved bits negotiated for data frames on this connection.
+    negotiated_rsv: RsvBits,
     /// The fragmented message being received.
     partial: Option<Partial>,
     done: bool,
@@ -164,33 +252,72 @@ struct Partial {
     payload: BytesMut,
     /// How many bytes of a text message are known to be valid UTF-8.
     valid: usize,
-    /// Whether the message is compressed, so that its text is checked once decompressed.
-    compressed: bool,
+    /// Reserved bits from the initial frame of this message.
+    rsv: u8,
+    /// Whether wire bytes may be transformed so UTF-8 must be checked after `finish`.
+    transformed: bool,
 }
 
 impl FrameFilter {
-    pub(crate) fn new(role: Role, max_size: usize, deflate: Option<Decoder>) -> Self {
+    pub(crate) fn new(role: WebSocketRole, max_size: usize, deflate: Option<Decoder>) -> Self {
+        let negotiated_rsv = if deflate.is_some() {
+            RsvBits::RSV1
+        } else {
+            RsvBits::NONE
+        };
         Self {
             role,
             max_size,
             deflate,
+            pipeline: Vec::new(),
+            negotiated_rsv,
             partial: None,
             done: false,
         }
     }
 
+    pub(crate) fn with_pipeline(
+        role: WebSocketRole,
+        max_size: usize,
+        negotiated_rsv: RsvBits,
+        pipeline: Vec<InboundStep>,
+    ) -> Self {
+        Self {
+            role,
+            max_size,
+            deflate: None,
+            pipeline,
+            negotiated_rsv,
+            partial: None,
+            done: false,
+        }
+    }
+
+    pub(crate) fn role(&self) -> WebSocketRole {
+        self.role
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub(crate) fn max_size(&self) -> usize {
+        self.max_size
+    }
+
     fn check(&self, header: &Header) -> Result<(), Violation> {
-        let protocol_error = |why| Err((CloseCode::PROTOCOL_ERROR, why));
+        let protocol_error =
+            |why: &'static str| Err((CloseCode::PROTOCOL_ERROR, Cow::Borrowed(why)));
         if (header.length_code == 126 && header.length < 126)
             || (header.length_code == 127 && header.length < 65536)
         {
             return protocol_error("nonminimal payload length");
         }
-        // RSV1 marks a compressed message, on its first frame only.
-        let compressed = header.rsv == RSV1
-            && self.deflate.is_some()
-            && matches!(header.opcode, OP_TEXT | OP_BINARY);
-        if header.rsv != 0 && !compressed {
+        // Negotiated RSV bits may appear on the first frame of a data message only.
+        let rsv_allowed = header.rsv == 0
+            || (matches!(header.opcode, OP_TEXT | OP_BINARY)
+                && (header.rsv & !self.negotiated_rsv.bits()) == 0);
+        if !rsv_allowed {
             return protocol_error("reserved bits are set");
         }
         match header.opcode {
@@ -204,8 +331,12 @@ impl FrameFilter {
             _ => return protocol_error("reserved opcode"),
         }
         match (self.role, header.mask.is_some()) {
-            (Role::Server, false) => return protocol_error("client frames must be masked"),
-            (Role::Client, true) => return protocol_error("server frames must not be masked"),
+            (WebSocketRole::Server, false) => {
+                return protocol_error("client frames must be masked");
+            }
+            (WebSocketRole::Client, true) => {
+                return protocol_error("server frames must not be masked");
+            }
             _ => {}
         }
         if header.opcode & 0x8 != 0 {
@@ -225,7 +356,7 @@ impl FrameFilter {
         let room =
             (self.max_size.saturating_sub(header.size)).min(self.max_size.saturating_sub(received));
         if header.length > room as u64 {
-            return Err((CloseCode::MESSAGE_TOO_BIG, "message too big"));
+            return Err((CloseCode::MESSAGE_TOO_BIG, Cow::Borrowed("message too big")));
         }
         Ok(())
     }
@@ -233,7 +364,8 @@ impl FrameFilter {
     fn frame(&mut self, header: Header, buf: &mut BytesMut) -> Result<Package, Violation> {
         let length = header.length as usize;
         let opcode = header.opcode;
-        let compressed = header.rsv == RSV1;
+        let rsv = header.rsv;
+        let transformed = rsv != 0 || !self.pipeline.is_empty();
         if let Some(mask) = header.mask {
             apply_mask(&mut buf[..length], mask);
         }
@@ -241,8 +373,12 @@ impl FrameFilter {
         match opcode {
             OP_PING => Ok(Package::Ping(buf.split_to(length).freeze())),
             OP_PONG => {
-                buf.advance(length);
-                Ok(Package::Pong)
+                let payload = if length == 0 {
+                    Bytes::new()
+                } else {
+                    buf.split_to(length).freeze()
+                };
+                Ok(Package::Pong(payload))
             }
             OP_CLOSE => {
                 let frame = parse_close(&buf[..length]);
@@ -261,15 +397,15 @@ impl FrameFilter {
 
                 // Finishing a text message already validates the entire joined string.
                 let partial = self.partial.take().expect("checked by `check`");
-                self.finish(partial.opcode, partial.payload, partial.compressed)
+                self.finish(partial.opcode, partial.payload, partial.rsv)
                     .map(Package::Message)
             }
-            OP_TEXT if header.fin && !compressed && length < buf.len() => {
+            OP_TEXT if header.fin && !transformed && length < buf.len() => {
                 // A pipelined text message needs its own string. Skip sharing the read buffer.
                 let text = std::str::from_utf8(&buf[..length]).map(str::to_owned);
                 buf.advance(length);
                 Ok(Package::Message(Message::Text(
-                    text.map_err(|_| INVALID_TEXT)?,
+                    text.map_err(|_| invalid_text())?,
                 )))
             }
             _ => {
@@ -281,16 +417,15 @@ impl FrameFilter {
                 };
 
                 if header.fin {
-                    return self
-                        .finish(opcode, payload, compressed)
-                        .map(Package::Message);
+                    return self.finish(opcode, payload, rsv).map(Package::Message);
                 }
 
                 let mut partial = Partial {
                     opcode,
                     payload,
                     valid: 0,
-                    compressed,
+                    rsv,
+                    transformed,
                 };
                 partial.check_text()?;
                 self.partial = Some(partial);
@@ -299,24 +434,39 @@ impl FrameFilter {
         }
     }
 
-    /// Turns the complete payload of a message into the message, decompressing it first when it
-    /// is compressed.
-    fn finish(
-        &mut self,
-        opcode: u8,
-        payload: BytesMut,
-        compressed: bool,
-    ) -> Result<Message, Violation> {
-        if !compressed {
+    /// Turns the complete payload of a message into the message, running negotiated extensions or
+    /// per-message decompression first.
+    fn finish(&mut self, opcode: u8, mut payload: BytesMut, rsv: u8) -> Result<Message, Violation> {
+        if !self.pipeline.is_empty() {
+            let kind = if opcode == OP_TEXT {
+                MessageKind::Text
+            } else {
+                MessageKind::Binary
+            };
+            decode_inbound(
+                &mut self.pipeline,
+                kind,
+                RsvBits::from_header(rsv),
+                &mut payload,
+                self.max_size,
+            )?;
             return message(opcode, payload);
         }
+
+        if rsv == 0 {
+            return message(opcode, payload);
+        }
+
         let decoder = self.deflate.as_mut().expect("checked by `check`");
         match decoder.decode(&payload, self.max_size) {
             Ok(data) => decoded_message(opcode, data),
-            Err(DecodeError::TooBig) => Err((CloseCode::MESSAGE_TOO_BIG, "message too big")),
-            Err(DecodeError::Corrupt) => {
-                Err((CloseCode::INVALID_PAYLOAD, "invalid compressed data"))
+            Err(DecodeError::TooBig) => {
+                Err((CloseCode::MESSAGE_TOO_BIG, Cow::Borrowed("message too big")))
             }
+            Err(DecodeError::Corrupt) => Err((
+                CloseCode::INVALID_PAYLOAD,
+                Cow::Borrowed("invalid compressed data"),
+            )),
         }
     }
 
@@ -359,14 +509,14 @@ impl Partial {
     /// Checks the text received so far, so that invalid UTF-8 fails as soon as it arrives rather
     /// than when the message ends.
     fn check_text(&mut self) -> Result<(), Violation> {
-        if self.opcode != OP_TEXT || self.compressed {
+        if self.opcode != OP_TEXT || self.transformed {
             return Ok(());
         }
         match std::str::from_utf8(&self.payload[self.valid..]) {
             Ok(_) => self.valid = self.payload.len(),
             // A character cut off at the end may be completed by the next fragment.
             Err(error) if error.error_len().is_none() => self.valid += error.valid_up_to(),
-            Err(_) => return Err(INVALID_TEXT),
+            Err(_) => return Err(invalid_text()),
         }
         Ok(())
     }
@@ -385,7 +535,7 @@ fn message(opcode: u8, payload: BytesMut) -> Result<Message, Violation> {
 
     String::from_utf8(text)
         .map(Message::Text)
-        .map_err(|_| INVALID_TEXT)
+        .map_err(|_| invalid_text())
 }
 
 /// Like [`message`], for a decompressed payload.
@@ -395,7 +545,7 @@ fn decoded_message(opcode: u8, data: Vec<u8>) -> Result<Message, Violation> {
     }
     String::from_utf8(data)
         .map(Message::Text)
-        .map_err(|_| INVALID_TEXT)
+        .map_err(|_| invalid_text())
 }
 
 fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame>, Violation> {
@@ -403,17 +553,20 @@ fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame>, Violation> {
         [] => Ok(None),
         [_] => Err((
             CloseCode::PROTOCOL_ERROR,
-            "close frame with a one-byte payload",
+            Cow::Borrowed("close frame with a one-byte payload"),
         )),
         [high, low, ref reason @ ..] => {
             let code = CloseCode::new(u16::from_be_bytes([high, low]));
             if !code.is_allowed() {
-                return Err((CloseCode::PROTOCOL_ERROR, "invalid close code"));
+                return Err((
+                    CloseCode::PROTOCOL_ERROR,
+                    Cow::Borrowed("invalid close code"),
+                ));
             }
             let reason = std::str::from_utf8(reason).map_err(|_| {
                 (
                     CloseCode::INVALID_PAYLOAD,
-                    "close reason is not valid UTF-8",
+                    Cow::Borrowed("close reason is not valid UTF-8"),
                 )
             })?;
             Ok(Some(CloseFrame {
@@ -893,7 +1046,7 @@ mod tests {
         use flate2::{Compress, Compression, FlushCompress};
 
         use super::*;
-        use crate::{deflate::CompressionOptions, handshake::parse_head};
+        use crate::{deflate::CompressionOptions, frame::RSV1, handshake::parse_head};
 
         /// "Hello", compressed as in RFC 7692 section 7.2.3.1.
         const HELLO: [u8; 7] = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];

@@ -11,16 +11,19 @@ use std::{
 use supersocket_proto::{CommandPackage, ProtocolError};
 use supersocket_server::{
     CloseReason, ConnectionFactory, ConnectionInfo, Error, ErrorAction, HandlerResult,
-    KeyedPackage, ListenAddr, ListenOptions, Listener, ListenerSetup, Middleware, PackageError,
-    PackageHandler, PackageHandlingScheduler, PackageTask, Server, ServerBuilder, ServerInfo,
-    ServerOptions, Session, SessionState, SessionStore, StreamLayer,
+    KeyedPackage, ListenAddr, ListenOptions, Listener, ListenerFactory, ListenerSetup, Middleware,
+    PackageError, PackageHandler, PackageHandlingScheduler, PackageTask, Server, ServerBuilder,
+    ServerInfo, ServerOptions, ServerStatus, Session, SessionState, SessionStore, StreamLayer,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Accept, CloseCode, CloseFrame, HandshakeRequest, Message, Rejection, WebSocketSession,
+    Accept, CloseCode, CloseFrame, HandshakeRequest, Message, Rejection, WebSocketExtensionFactory,
+    WebSocketSession, WebSocketUpgrade,
+    codec::UpgradedSession,
     commands::{MessageHandler, SubprotocolBuilder, WebSocketCommands, text_command},
-    deflate::{Accepted, Encoder, Setup},
+    deflate::{Encoder, Setup},
+    extension::{OutboundPipeline, is_token},
     filter::{Handshake, HeadFilter, Package, Role, WebSocketPackage},
     fragments::{Sending, closing},
     frame::{FIN, MAX_CLOSE_FRAME, MAX_HEADER_SIZE, OP_PING, OP_PONG, close_frame, encode_header},
@@ -40,10 +43,13 @@ type StateFactory<S> = Arc<dyn Fn(&ConnectionInfo) -> S + Send + Sync>;
 pub struct WebSocketState<S = ()> {
     pub(crate) request: OnceLock<HandshakeRequest>,
     pub(crate) protocol: OnceLock<String>,
+    pub(crate) negotiated_extensions: OnceLock<String>,
     /// The handler of the chosen subprotocol, when it has one of its own.
     pub(crate) handler: OnceLock<MessageHandler<S>>,
-    /// Compresses outgoing messages, when the extension was negotiated.
+    /// Compresses outgoing messages on the lock-free path when no custom extension is active.
     pub(crate) compression: OnceLock<Encoder>,
+    /// Ordered outbound pipeline when custom extensions are active on this connection.
+    pub(crate) outbound: OnceLock<OutboundPipeline>,
     pub(crate) close_frame: OnceLock<CloseFrame>,
     pub(crate) sending: Sending,
     pub(crate) user: S,
@@ -54,8 +60,10 @@ impl<S> WebSocketState<S> {
         Self {
             request: OnceLock::new(),
             protocol: OnceLock::new(),
+            negotiated_extensions: OnceLock::new(),
             handler: OnceLock::new(),
             compression: OnceLock::new(),
+            outbound: OnceLock::new(),
             close_frame: OnceLock::new(),
             sending: Sending::default(),
             user,
@@ -146,6 +154,7 @@ impl WebSocketServer {
             options: ServerOptions::default(),
             protocols: Vec::new(),
             deflate: None,
+            extensions: Vec::new(),
             on_handshake: None,
             install: None,
             deferred: Vec::new(),
@@ -160,6 +169,11 @@ impl<S: Send + Sync + 'static> WebSocketServer<S> {
     /// Information about the server, including its sessions.
     pub fn info(&self) -> &ServerInfo<WebSocketState<S>> {
         self.server.info()
+    }
+
+    /// Where the server is in its life; see [`Server::status`].
+    pub fn status(&self) -> ServerStatus {
+        self.server.status()
     }
 
     /// The connected sessions, those that completed the handshake.
@@ -222,6 +236,29 @@ impl<S: Send + Sync + 'static> WebSocketServer<S> {
     ) -> Result<(), Error> {
         self.server.serve_connection(stream, connection)
     }
+
+    /// Runs a session on a connection whose HTTP `101 Switching Protocols` upgrade has already
+    /// been completed by an external HTTP server.
+    ///
+    /// The session connects without waiting for a frame. Pre-read frame bytes passed
+    /// to [`WebSocketUpgrade::buffered`] are decoded before reading `stream`. No HTTP
+    /// reply is sent and the caller's transport key is preserved.
+    pub fn serve_upgraded(
+        &self,
+        stream: impl supersocket_server::Stream,
+        connection: ConnectionInfo,
+        upgrade: WebSocketUpgrade,
+    ) -> Result<(), Error> {
+        let max_size = self.server.info().options().max_package_length;
+        let (buffered, session, filter) = upgrade.into_server_upgraded(max_size)?;
+        self.server.serve_connection_with_handshake(
+            stream,
+            connection,
+            WebSocketPackage(Package::Upgraded(Box::new(session))),
+            filter,
+            buffered.into(),
+        )
+    }
 }
 
 impl<S> fmt::Debug for WebSocketServer<S> {
@@ -249,6 +286,7 @@ pub struct WebSocketBuilder<S = ()> {
     /// The subprotocols in order of preference, each with its own handler or none.
     protocols: Vec<(String, Option<MessageHandler<S>>)>,
     deflate: Option<Setup>,
+    extensions: Vec<Arc<dyn WebSocketExtensionFactory>>,
     on_handshake: Option<HandshakeHandler<S>>,
     install: Option<InstallHandler<S>>,
     // Applied to the server builder at the end, once the options, which the filter needs, are
@@ -298,6 +336,7 @@ impl WebSocketBuilder {
                 .map(|(name, _)| (name, None))
                 .collect(),
             deflate: self.deflate,
+            extensions: self.extensions,
             on_handshake: None,
             install: None,
             deferred: Vec::new(),
@@ -456,6 +495,14 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
         self
     }
 
+    /// Registers a server-side WebSocket extension factory negotiated against matching client
+    /// `Sec-WebSocket-Extensions` offers during the opening handshake; see
+    /// [`WebSocketExtensionFactory`].
+    pub fn extension(mut self, factory: impl WebSocketExtensionFactory) -> Self {
+        self.extensions.push(Arc::new(factory));
+        self
+    }
+
     /// Runs when a session has completed its handshake.
     pub fn on_connected<F, Fut>(self, handler: F) -> Self
     where
@@ -559,6 +606,12 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
         self.defer(move |builder| builder.listener(listener))
     }
 
+    /// Binds a custom listener when [`WebSocketServer::start`] runs; see
+    /// [`ServerBuilder::listener_factory`].
+    pub fn listener_factory(self, factory: impl ListenerFactory) -> Self {
+        self.defer(move |builder| builder.listener_factory(factory))
+    }
+
     /// Changes the options in place.
     pub fn configure(mut self, configure: impl FnOnce(&mut ServerOptions)) -> Self {
         configure(&mut self.options);
@@ -574,17 +627,34 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
     /// Checks the options and builds the server.
     pub fn build(self) -> Result<WebSocketServer<S>, Error> {
         let keepalive = Keepalive::from_options(self.ping_interval, self.pong_timeout)?;
+        for factory in &self.extensions {
+            let name = factory.name();
+            if !is_token(name) {
+                return Err(Error::InvalidOptions(format!(
+                    "invalid WebSocket extension token {name:?}"
+                )));
+            }
+            if self.deflate.is_some() && name.eq_ignore_ascii_case("permessage-deflate") {
+                return Err(Error::InvalidOptions(
+                    "permessage-deflate is already configured via compression()".into(),
+                ));
+            }
+        }
+
         let max_size = self.options.max_package_length;
         let deflate = self.deflate;
+        let extensions: Arc<[Arc<dyn WebSocketExtensionFactory>]> = self.extensions.into();
         let settings = Settings {
             protocols: self.protocols,
             on_handshake: self.on_handshake,
         };
         let state_factory = self.state_factory;
-        let builder = Server::builder(move || HeadFilter::new(Role::Server, max_size, deflate))
-            .session_with(move |connection| WebSocketState::new(state_factory(connection)))
-            .options(self.options)
-            .require_handshake();
+        let builder = Server::builder(move || {
+            HeadFilter::with_extensions(Role::Server, max_size, deflate, extensions.clone())
+        })
+        .session_with(move |connection| WebSocketState::new(state_factory(connection)))
+        .options(self.options)
+        .require_handshake();
         let mut builder = match self.install {
             Some(install) => install(builder, settings),
             None => builder.package_handler(Handler {
@@ -677,8 +747,10 @@ where
         let package = package.0;
         if !session.is_handshake_complete() {
             // Frames sent before the handshake was answered are ignored.
-            if let Package::Handshake(head) = package {
-                self.handshake(session, head).await;
+            match package {
+                Package::Handshake(head) => self.handshake(session, head).await,
+                Package::Upgraded(upgraded) => self.upgraded(session, *upgraded),
+                _ => {}
             }
             return Ok(());
         }
@@ -710,13 +782,14 @@ where
                 }
             }
             Package::Violation(code, why) => {
-                tracing::debug!(%code, why, "WebSocket protocol violation");
+                tracing::debug!(%code, %why, "WebSocket protocol violation");
                 if session.sending.start_close() {
-                    let _ = send_close(session, Some(code), why);
+                    let _ = send_close(session, Some(code), &why);
                 }
                 session.close(CloseReason::ProtocolError);
             }
-            Package::Fragment | Package::Pong | Package::Handshake(_) => {}
+            Package::Fragment | Package::Pong(_) | Package::Handshake(_) | Package::Upgraded(_) => {
+            }
         }
         Ok(())
     }
@@ -740,13 +813,20 @@ impl<S: Send + Sync + 'static, F> Handler<S, F> {
     async fn handshake(
         &self,
         session: &Session<WebSocketState<S>>,
-        handshake: Result<Handshake, HeadError>,
+        handshake: Result<Box<Handshake>, HeadError>,
     ) {
         let read = handshake.map_err(Rejection::from).and_then(|handshake| {
+            let handshake = *handshake;
             let (request, key) = read_request(handshake.head)?;
-            Ok((request, key, handshake.deflate))
+            Ok((
+                request,
+                key,
+                handshake.deflate,
+                handshake.extension_response,
+                handshake.outbound,
+            ))
         });
-        let (request, key, deflate) = match read {
+        let (request, key, deflate, extension_response, outbound) = match read {
             Ok(accepted) => accepted,
             Err(rejection) => return reject(session, &rejection).await,
         };
@@ -764,6 +844,12 @@ impl<S: Send + Sync + 'static, F> Handler<S, F> {
         if let Some(accepted) = &deflate {
             let _ = session.compression.set(accepted.encoder());
         }
+        if let Some(outbound) = outbound {
+            let _ = session.outbound.set(outbound);
+        }
+        if let Some(response) = &extension_response {
+            let _ = session.negotiated_extensions.set(response.clone());
+        }
         let _ = session.request.set(request);
         let accept = match &self.settings.on_handshake {
             Some(validate) => match validate(WebSocketSession::from(session.clone())).await {
@@ -775,12 +861,40 @@ impl<S: Send + Sync + 'static, F> Handler<S, F> {
         let response = accept_response(
             &key,
             chosen.map(|(protocol, _)| protocol.as_str()),
-            deflate.as_ref().map(Accepted::response),
+            extension_response.as_deref(),
             &accept,
         );
         if session.send(response).await.is_ok() {
             session.complete_handshake();
         }
+    }
+
+    fn upgraded(&self, session: &Session<WebSocketState<S>>, upgraded: UpgradedSession) {
+        if let Some(protocol) = upgraded.protocol {
+            if let Some((_, Some(handler))) = self
+                .settings
+                .protocols
+                .iter()
+                .find(|(ours, _)| *ours == protocol)
+            {
+                let _ = session.handler.set(handler.clone());
+            }
+            let _ = session.protocol.set(protocol);
+        }
+        if let Some(request) = upgraded.request {
+            let _ = session.request.set(request);
+        }
+        if let Some(encoder) = upgraded
+            .deflate
+            .as_ref()
+            .map(crate::deflate::Accepted::encoder)
+        {
+            let _ = session.compression.set(encoder);
+        }
+        if let Some(outbound) = upgraded.outbound {
+            let _ = session.outbound.set(outbound);
+        }
+        session.complete_handshake();
     }
 }
 

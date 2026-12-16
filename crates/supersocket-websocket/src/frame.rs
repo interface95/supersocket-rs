@@ -1,5 +1,13 @@
 //! The frame layout of RFC 6455 section 5.2.
 
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use bytes::BytesMut;
+
 use crate::CloseCode;
 
 pub(crate) const OP_CONTINUATION: u8 = 0x0;
@@ -13,6 +21,12 @@ pub(crate) const OP_PONG: u8 = 0xA;
 pub(crate) const FIN: u8 = 0x80;
 /// The RSV1 bit of the first byte: the message is compressed (RFC 7692).
 pub(crate) const RSV1: u8 = 0x40;
+/// The RSV2 bit of the first byte.
+pub(crate) const RSV2: u8 = 0x20;
+/// The RSV3 bit of the first byte.
+pub(crate) const RSV3: u8 = 0x10;
+/// Mask of all three reserved bits (`RSV1 | RSV2 | RSV3`).
+pub(crate) const RSV_MASK: u8 = RSV1 | RSV2 | RSV3;
 
 /// The largest frame header: two bytes, an eight-byte length and a four-byte masking key.
 pub(crate) const MAX_HEADER_SIZE: usize = 14;
@@ -121,6 +135,33 @@ fn truncate(text: &str, limit: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// Appends one WebSocket frame (`first` byte and `payload`) to `buf`, masking it in place when
+/// `mask` is given.
+pub(crate) fn write_frame(first: u8, payload: &[u8], mask: Option<[u8; 4]>, buf: &mut BytesMut) {
+    let mut header = [0; MAX_HEADER_SIZE];
+    let size = encode_header(first, payload.len(), mask, &mut header);
+    buf.reserve(size + payload.len());
+    buf.extend_from_slice(&header[..size]);
+    let start = buf.len();
+    buf.extend_from_slice(payload);
+    if let Some(mask) = mask {
+        apply_mask(&mut buf[start..], mask);
+    }
+}
+
+/// Unpredictable bytes for masking keys and handshake keys, from the hasher the standard library
+/// keys with random numbers from the operating system.
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0; N];
+    for chunk in bytes.chunks_mut(8) {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        chunk.copy_from_slice(&hasher.finish().to_ne_bytes()[..chunk.len()]);
+    }
+    bytes
 }
 
 #[cfg(test)]

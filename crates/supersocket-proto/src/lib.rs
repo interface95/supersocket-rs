@@ -15,6 +15,7 @@
 //! | [`TerminatorFilter`] | any terminator |
 //! | [`FixedSizeFilter`] | packages of a fixed size |
 //! | [`FixedHeaderFilter`] | a fixed-size header that carries the body length |
+//! | [`PackagePartsFilter`] | multi-stage packages assembled across part readers |
 //! | [`BeginEndMarkFilter`] | packages wrapped in begin and end marks |
 //! | [`TransparentFilter`] | no framing, every read is a package |
 
@@ -32,8 +33,10 @@ pub use filter::{
 #[cfg(feature = "codec")]
 pub use filters::CodecFilter;
 pub use filters::{
-    BeginEndMarkFilter, CommandLineFilter, Decoder, FixedHeaderFilter, FixedHeaderProtocol,
-    FixedSizeFilter, LineFilter, TerminatorFilter, TransparentFilter,
+    BeginEndMarkFilter, BoxPartReader, CommandLineFilter, Decoder, FixedHeaderFilter,
+    FixedHeaderProtocol, FixedSizeFilter, LineFilter, PackagePartReader, PackagePartsFilter,
+    PackagePartsOptions, PackagePartsProtocol, PartContext, PartReaderProtocol, PartStep,
+    TerminatorFilter, TransparentFilter,
 };
 pub use head::head_length;
 pub use package::{CommandPackage, TextPackage};

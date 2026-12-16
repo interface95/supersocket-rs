@@ -3,7 +3,10 @@
 //! An [`EasyClient`] opens its connection through a chain of [`Connector`]s: a
 //! [`TcpConnector`], [custom transport](ClientBuilder::transport) or proxy first, then layers
 //! such as TLS. It cuts what the server sends into packages with the same pipeline filters
-//! the server uses, and sends through a queue that writes in batches, like a server session.
+//! the server uses, sends through a queue that writes in batches (or through a reusable
+//! [`TypedClientSender`]), and records why the connection ended in [`ClientCloseReason`].
+//! For datagram endpoints, [`UdpClient`] sends one UDP datagram per call without coalescing and
+//! decodes incoming datagrams with explicit size and truncation bounds.
 //!
 //! ```no_run
 //! use supersocket_client::EasyClient;
@@ -27,8 +30,11 @@ mod endpoint;
 mod proxy;
 #[cfg(feature = "tls")]
 mod tls;
+mod udp;
 
-pub use client::{ClientBuilder, ClientOptions, ClientSender, EasyClient};
+pub use client::{
+    ClientBuilder, ClientCloseReason, ClientOptions, ClientSender, EasyClient, TypedClientSender,
+};
 #[cfg(feature = "gzip")]
 pub use connector::GzipConnector;
 pub use connector::{Connection, Connector, ConnectorChain, TcpConnector};
@@ -41,5 +47,9 @@ pub use supersocket_connection::{BoxStream, Stream};
 pub use tls::TlsConnector;
 #[cfg(feature = "tls")]
 pub use tokio_rustls::rustls;
+pub use udp::{
+    DatagramFilter, TypedUdpClientSender, UdpClient, UdpClientBuilder, UdpClientOptions,
+    UdpClientSender,
+};
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

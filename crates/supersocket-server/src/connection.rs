@@ -9,6 +9,7 @@ use bytes::BytesMut;
 use supersocket_connection::{
     BoxStream, PackageReader, ReadError, ReadOptions, Rewind, catch_panic, catch_panic_sync,
 };
+use supersocket_proto::BoxFilter;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -24,9 +25,26 @@ use crate::{
     options::{PackageHandling, checked_deadline},
     proxy_protocol,
     scheduler::DynPackageHandlingScheduler,
-    server::{Endpoint, ErrorAction, ServerInner, handle_with_limit},
+    server::{Endpoint, ErrorAction, ErrorHandler, PackageError, ServerInner, handle_with_limit},
     session::{CloseReason, ConnectionInfo, Session, SessionState},
 };
+
+/// Bytes carried over from the previous protocol, with an optional decoded handshake.
+/// Boxing the first package keeps its size out of every ordinary connection task.
+pub(crate) enum InitialInput<P> {
+    Buffered(BytesMut),
+    Negotiated {
+        handshake: Box<P>,
+        filter: BoxFilter<P>,
+        buffered: BytesMut,
+    },
+}
+
+impl<P> Default for InitialInput<P> {
+    fn default() -> Self {
+        Self::Buffered(BytesMut::new())
+    }
+}
 
 /// Serves a TCP connection accepted on a plain listener.
 pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
@@ -65,7 +83,7 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
                 connection,
                 reader,
                 Box::new(writer),
-                buffered,
+                InitialInput::Buffered(buffered),
                 deadline,
             )
         }) else {
@@ -132,7 +150,7 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
                 connection,
                 reader,
                 Box::new(writer),
-                BytesMut::new(),
+                InitialInput::default(),
                 deadline,
             )
         }) else {
@@ -251,6 +269,7 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
         stream,
         connection,
         Some(&listener.setup),
+        InitialInput::default(),
         deadline,
     )
     .await;
@@ -261,6 +280,8 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     stream: BoxStream,
     connection: ConnectionInfo,
+    setup: Option<Arc<ListenerSetup>>,
+    initial: InitialInput<P>,
     permit: Option<OwnedSemaphorePermit>,
 ) {
     let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
@@ -274,7 +295,16 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
         if !admit(&server, &connection) {
             return;
         }
-        serve_layered(&server, id, stream, connection, None, deadline).await;
+        serve_layered(
+            &server,
+            id,
+            stream,
+            connection,
+            setup.as_deref(),
+            initial,
+            deadline,
+        )
+        .await;
     }
     .instrument(span)
     .await
@@ -305,6 +335,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
     stream: BoxStream,
     connection: ConnectionInfo,
     local: Option<&ListenerSetup>,
+    initial: InitialInput<P>,
     deadline: Instant,
 ) {
     let wrapping = async {
@@ -332,7 +363,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
             connection,
             parts.reader,
             parts.writer,
-            BytesMut::new(),
+            initial,
             deadline,
         ) {
             session.await;
@@ -351,7 +382,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
         connection,
         reader,
         Box::new(writer),
-        BytesMut::new(),
+        initial,
         deadline,
     ) {
         session.await;
@@ -451,7 +482,7 @@ async fn read_proxy_header(
     Some(rest)
 }
 
-/// Creates the session and the reader of its packages, which starts with `buffered`, and returns
+/// Creates the session and the reader of its packages, which starts with `initial`, and returns
 /// the task that runs the session; `None` when the pipeline filter cannot be created.
 fn start<P, S, R>(
     server: &Arc<ServerInner<P, S>>,
@@ -459,7 +490,7 @@ fn start<P, S, R>(
     connection: ConnectionInfo,
     reader: R,
     writer: Box<dyn AsyncWrite + Send + Unpin>,
-    buffered: BytesMut,
+    initial: InitialInput<P>,
     deadline: Instant,
 ) -> Option<impl Future<Output = ()> + use<P, S, R>>
 where
@@ -474,11 +505,21 @@ where
             return None;
         }
     };
+    let (handshake, filter, buffered) = match initial {
+        InitialInput::Buffered(bytes) => (None, None, bytes),
+        InitialInput::Negotiated {
+            handshake,
+            filter,
+            buffered,
+        } => (Some(handshake), Some(filter), buffered),
+    };
     let filter = match catch_panic_sync(|| {
-        let mut filter = server.filter_factory.create(FilterContext {
-            session_id: id,
-            connection: &connection,
-            state: &state,
+        let mut filter = filter.unwrap_or_else(|| {
+            server.filter_factory.create(FilterContext {
+                session_id: id,
+                connection: &connection,
+                state: &state,
+            })
         });
         filter.set_context(&state);
         filter
@@ -508,6 +549,7 @@ where
         session,
         packages,
         writer,
+        handshake,
         deadline,
     ))
 }
@@ -533,6 +575,7 @@ async fn run_session<P, S, R>(
     session: Session<S>,
     mut packages: PackageReader<R, P>,
     writer: Box<dyn AsyncWrite + Send + Unpin>,
+    initial_handshake: Option<Box<P>>,
     deadline: Instant,
 ) where
     P: Send + 'static,
@@ -556,9 +599,17 @@ async fn run_session<P, S, R>(
     }
 
     let mut connected = false;
-    let reason = read_loop(&server, &session, &mut packages, &mut connected, deadline).await;
+    let reason = read_loop(
+        &server,
+        &session,
+        &mut packages,
+        &mut connected,
+        initial_handshake,
+        deadline,
+    )
+    .await;
     session.close(reason);
-    let reason = session.close_reason();
+    let reason = session.close_reason().unwrap_or(CloseReason::Unknown);
 
     // Let the protocol queue a goodbye, send what is still queued (unless the peer stops
     // reading), and close the connection before the closed events run. A connection that is
@@ -709,6 +760,7 @@ async fn read_loop<P, S, R>(
     session: &Session<S>,
     packages: &mut PackageReader<R, P>,
     connected: &mut bool,
+    initial_handshake: Option<Box<P>>,
     deadline: Instant,
 ) -> CloseReason
 where
@@ -720,7 +772,15 @@ where
     let close_token = session.close_token().clone();
     if !session.is_handshake_complete() {
         // Boxed, so that the read loop of every session does not carry the handshake's state.
-        if let Err(reason) = Box::pin(handshake(server, session, packages, deadline)).await {
+        if let Err(reason) = Box::pin(handshake(
+            server,
+            session,
+            packages,
+            initial_handshake,
+            deadline,
+        ))
+        .await
+        {
             return reason;
         }
     }
@@ -841,6 +901,7 @@ async fn handshake<P, S, R>(
     server: &ServerInner<P, S>,
     session: &Session<S>,
     packages: &mut PackageReader<R, P>,
+    mut initial: Option<Box<P>>,
     deadline: Instant,
 ) -> Result<(), CloseReason>
 where
@@ -859,7 +920,11 @@ where
             return Ok(());
         }
 
-        let package = match packages.try_next_with_context(Some(session.state())) {
+        let decoded = match initial.take() {
+            Some(package) => Ok(Some(*package)),
+            None => packages.try_next_with_context(Some(session.state())),
+        };
+        let package = match decoded {
             Ok(Some(package)) => package,
             Ok(None) if packages.is_eof() => return Err(CloseReason::RemoteClosed),
             Ok(None) => {
@@ -962,14 +1027,28 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     };
     let limit = server.info.options().package_handling_timeout;
 
-    let handled = match scheduler {
-        Some(scheduler) => {
+    let mut request_error = None;
+    let handled = match (scheduler, &server.on_error) {
+        // Direct dispatch keeps the common path independent of context storage.
+        (None, None | Some(ErrorHandler::Plain(_))) => {
+            handle_with_limit(limit, || handler.handle(session, package)).await
+        }
+        (Some(scheduler), on_error) => {
             handle_with_limit(limit, || {
+                if let Some(ErrorHandler::WithContext(capture)) = on_error {
+                    request_error = Some(capture(&package));
+                }
                 crate::scheduler::dispatch(scheduler, session, package, handler.as_ref())
             })
             .await
         }
-        None => handle_with_limit(limit, || handler.handle(session, package)).await,
+        (None, Some(ErrorHandler::WithContext(capture))) => {
+            handle_with_limit(limit, || {
+                request_error = Some(capture(&package));
+                handler.handle(session, package)
+            })
+            .await
+        }
     };
     let Err(error) = handled else {
         return;
@@ -980,9 +1059,26 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
         return;
     };
 
+    // Extraction failed before the handler ran. Record it even if shutdown
+    // concurrently cancelled the session and no error callback can run.
+    if matches!(on_error, ErrorHandler::WithContext(_)) && request_error.is_none() {
+        if let PackageError::Panicked(panic) = error {
+            tracing::error!(%panic, "error context extractor panicked");
+        }
+        session.close(CloseReason::InternalError);
+        return;
+    }
+
     // Closing takes priority. After EOF, still allow an immediately ready error reply.
     let mut callback = pin!(catch_panic(async {
-        on_error(session.clone(), error).await
+        match on_error {
+            ErrorHandler::Plain(callback) => callback(session.clone(), error),
+            ErrorHandler::WithContext(_) => {
+                let callback = request_error.expect("context was captured before handling");
+                callback(session.clone(), error)
+            }
+        }
+        .await
     }));
     let end = read_done.unwrap_or_else(|| session.close_token());
     let mut closed = pin!(end.cancelled());
