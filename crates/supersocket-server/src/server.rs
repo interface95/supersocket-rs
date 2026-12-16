@@ -990,12 +990,14 @@ impl<P, S> ServerInner<P, S> {
     /// `finish_shutdown` takes the pool handle and publishes `Stopped` under the lifecycle lock
     /// held here, so a caller on a worker either asks the pool or learns that the server has
     /// stopped. A start takes its lease under the same lock, before its startup token exists,
-    /// and one that rolls back releases it under that lock after the token. So whenever a
-    /// shutdown may have to wait, the server holds a lease of its own and a caller here gets
-    /// one. The pool refuses once the workers have been told to stop, which takes a server
-    /// without a lease: idle, or with a start that has failed. Its shutdown then has nothing to
-    /// wait for but another caller that is finishing it. This runs before every poll, because a
-    /// future can be handed from one task to another between two polls.
+    /// and one that rolls back releases it under that lock after the token. So while a shutdown
+    /// waits for the server's own work (a start, its tasks, finalization), the server holds a
+    /// lease and a caller here gets one. The pool refuses once the workers have been told to
+    /// stop, which takes a server without a lease: idle, or with a start that has failed. The
+    /// one wait left there is for another caller that is finishing the shutdown, dropping the
+    /// listeners of an idle server for instance, and nothing keeps this caller's task for it.
+    /// This runs before every poll, because a future can be handed from one task to another
+    /// between two polls.
     fn follow_shutdown_caller(&self, held: &mut Option<Lease>) -> bool {
         let released = {
             let lifecycle = self.info.lifecycle.lock().unwrap();
@@ -1876,7 +1878,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         if started && server.uses_worker_pool {
             if let Some(runtime) = server.caller_runtime() {
                 // With a worker pool, finalization runs on the runtime that started the server,
-                // never on a worker that may be stopping, and must outlive any one waiter.
+                // wherever the waiters are, and must outlive any one of them.
                 // Constructing the guard before spawning guarantees `finish_shutdown` runs even
                 // if the runtime rejects the task.
                 let guard = FinalizeGuard {

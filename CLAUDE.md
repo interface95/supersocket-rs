@@ -179,10 +179,14 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
   handle, the listeners of an interrupted start), then the startup token, and releases its
   lease last, under the lifecycle lock: a `shutdown()` caller on a worker may be taking its own
   lease, or waiting for that token, and this lease may be all that keeps the workers running.
-  So whenever a shutdown may have to wait, the server holds a lease. `finish_shutdown` releases
-  the lease together with the server's pool handle. A session on a worker (`on_worker` in
-  `connection.rs`) clones that lease into each half it hands to `Session::detach` (`LeasedIo` in
-  `session.rs`). A server never closes a pool.
+  So while a shutdown waits for the server's own work (a start, its tasks, finalization), the
+  server holds a lease. A second caller that waits while a first one finishes the shutdown of an
+  idle server has no such lease behind it. `finish_shutdown` releases the lease together with
+  the server's pool handle. A session on a worker (`on_worker` in `connection.rs`) clones that
+  lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A server
+  never closes a pool. The pool's own lock is a leaf: a server takes it under its lifecycle
+  lock, so nothing that runs under it may call out (`WorkerPool`'s `Debug` copies the state
+  first and writes without the lock).
 - Failure: `supervise_worker_pool` holds only a `Weak<ServerInner>` and the pool's failed token,
   is not tracked by the server, and calls `shutdown` when a worker dies. It runs until
   `finish_shutdown` (its stop token belongs to `ActiveRuntime`, not to `server.shutdown`), so a
@@ -190,8 +194,9 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
   dead worker are dropped, so only the `Cleanup` guard runs for its sessions: they leave the
   container, but `unregister_session` and the close callbacks do not run.
 - Shutdown of a server with a pool spawns finalization on the runtime that started it
-  (`ActiveRuntime`), never on a worker. `FinalizeGuard` runs `finish_shutdown` even if that task
-  is dropped. A `shutdown()` future holds a lease of its own while it is polled on a worker of
+  (`ActiveRuntime`), wherever `shutdown` is awaited. That is a worker only if `Server::start`
+  was called on one. `FinalizeGuard` runs `finish_shutdown` even if that task is dropped. A
+  `shutdown()` future holds a lease of its own while it is polled on a worker of
   the server's pool, so the task is resumed before the workers stop (unless the pool is closed
   or dropped while nothing uses it, in which case the server still reaches `Stopped`, or its
   worker dies), and holds none while it is polled anywhere else: a future that is kept but no

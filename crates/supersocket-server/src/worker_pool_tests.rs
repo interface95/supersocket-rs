@@ -1308,3 +1308,58 @@ fn listeners_accepting_at_the_same_time_take_each_worker_equally_often() {
 
     assert_eq!(taken, [LISTENERS * CONNECTIONS / WORKERS; WORKERS]);
 }
+
+#[test]
+fn formatting_a_pool_does_not_hold_its_lock_while_it_writes() {
+    use std::fmt::Write as _;
+
+    /// A writer that stops in its first write until the test lets it go on.
+    struct Paused {
+        reached: Option<std_mpsc::Sender<()>>,
+        pass: std_mpsc::Receiver<()>,
+    }
+
+    impl fmt::Write for Paused {
+        fn write_str(&mut self, _text: &str) -> fmt::Result {
+            if let Some(reached) = self.reached.take() {
+                let _ = reached.send(());
+                let _ = self.pass.recv_timeout(TIMEOUT);
+            }
+
+            Ok(())
+        }
+    }
+
+    let pool = WorkerPool::new(1).expect("pool builds");
+    let (reached_tx, reached_rx) = std_mpsc::channel();
+    let (pass_tx, pass_rx) = std_mpsc::channel();
+    let formatted = pool.clone();
+    let formatter = thread::spawn(move || {
+        let mut out = Paused {
+            reached: Some(reached_tx),
+            pass: pass_rx,
+        };
+        write!(out, "{formatted:?}").expect("formatting succeeds");
+    });
+    reached_rx
+        .recv_timeout(TIMEOUT)
+        .expect("the pool was never written");
+
+    // The writer is the caller's code. It may be about to lock something that another thread
+    // holds while that thread takes a lease, as a starting server does.
+    let leased = pool.clone();
+    let (lease_tx, lease_rx) = std_mpsc::channel();
+    let leaser = thread::spawn(move || {
+        let _ = lease_tx.send(leased.lease().is_ok());
+    });
+    let lease = lease_rx.recv_timeout(Duration::from_secs(1));
+    pass_tx.send(()).expect("the writer left early");
+    formatter.join().expect("the formatting thread panicked");
+    leaser.join().expect("the leasing thread panicked");
+
+    assert_eq!(
+        lease,
+        Ok(true),
+        "the pool was locked while its `Debug` output was being written"
+    );
+}

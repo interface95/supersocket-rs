@@ -1929,7 +1929,8 @@ async fn a_shutdown_future_moved_off_a_worker_does_not_keep_the_pool_alive() {
 }
 
 /// Holds a synchronous callback of the server until the test lets it go on. Dropping the
-/// test's end lets it go on as well, so a failing test leaves no thread blocked.
+/// test's end lets it go on as well, and so does [`TIMEOUT`]: a failing test may be unwinding
+/// through the very value that is held here, with its end of the gate still alive.
 struct Gate {
     reached: mpsc::UnboundedSender<()>,
     pass: Mutex<std_mpsc::Receiver<()>>,
@@ -1948,7 +1949,7 @@ impl Gate {
 
     fn hold(&self) {
         let _ = self.reached.send(());
-        let _ = self.pass.lock().unwrap().recv();
+        let _ = self.pass.lock().unwrap().recv_timeout(TIMEOUT);
     }
 }
 
@@ -2234,11 +2235,14 @@ async fn a_shutdown_that_interrupts_a_start_waits_for_its_listeners_to_be_droppe
         .expect("the interrupted start never dropped its listener")
         .expect("the interrupted start never dropped its listener");
 
-    // The listener is still being dropped, so the shutdown must still be waiting.
-    let early = timeout(Duration::from_millis(200), &mut done_rx).await;
-
+    // The listener is still being dropped, so the start must still hold its startup token,
+    // which is what the shutdown waits for.
     assert!(
-        early.is_err(),
+        !server.inner.tracker.is_empty(),
+        "the start released its startup token while one of its listeners was still being dropped"
+    );
+    assert!(
+        matches!(done_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
         "shutdown returned while a listener of the start it interrupted was still being dropped"
     );
     drop_pass.send(()).expect("the listener was dropped early");

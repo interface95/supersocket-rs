@@ -253,18 +253,30 @@ impl WorkerPool {
 
 impl fmt::Debug for WorkerPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self
-            .inner
-            .shared
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // Copy the state out and write it without the lock. The writer is the caller's code,
+        // and a server takes this lock while it holds its own lifecycle lock: a writer that
+        // asks such a server for its status would wait for a start that waits for this lock.
+        let (closed, failed, alive_workers, leases) = {
+            let state = self
+                .inner
+                .shared
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                state.closed,
+                state.failed,
+                state.alive_workers,
+                state.leases,
+            )
+        };
+
         f.debug_struct("WorkerPool")
             .field("workers", &self.inner.handles.len())
-            .field("closed", &state.closed)
-            .field("failed", &state.failed)
-            .field("alive_workers", &state.alive_workers)
-            .field("leases", &state.leases)
+            .field("closed", &closed)
+            .field("failed", &failed)
+            .field("alive_workers", &alive_workers)
+            .field("leases", &leases)
             .finish()
     }
 }
