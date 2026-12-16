@@ -1100,9 +1100,17 @@ cargo run --example bootstrap --features config -- servers.toml
 
 连接数上千且都很忙时，Tokio 多线程运行时会让一部分请求等上几毫秒，p99 延迟因此远高于中位数。
 忙碌的 worker 一次最多取 1024 个就绪的 I/O 事件，被唤醒的任务会挤满它只有 256 个位置的本地队列，溢出到全局队列，
-在那里排在几千个任务后面，而新唤醒的任务一直先运行。有两种办法能压低这段尾延迟，代价是饱和吞吐有所下降：用
-`max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时（需要 Tokio 1.54 或更高版本），
-或者在每个核心上各跑一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。
+在那里排在几千个任务后面，而新唤醒的任务一直先运行。服务端用 6 个核时，默认运行时的 p99 在 1000 连接下好于
+.NET SuperSocket，1500 到 3000 连接时与它大致持平，5000 和 10000 连接时比它差 10–22%，吞吐是它的 1.7 到 2.3 倍。
+有两种办法能让等待变均匀，各有代价：
+
+- 在每个核心上各跑一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。各连接数下它的 p99
+  都是 .NET 的 1/2.2 到 1/2.8，但每个服务端只能看到自己的会话。
+- 用 `max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时（需要 Tokio 1.54 或更高版本）。
+  各连接数下它的 p99 都是 .NET 的 1/1.9 到 1/2.5，吞吐比默认低 8–32%。
+
+不要为此使用 `global_queue_interval(1)`：它的分位数看起来更好，但会让一部分连接饿上好几秒。
+
 原因、取舍、测量结果和复现方法见 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections)。
 
 ## 路线图

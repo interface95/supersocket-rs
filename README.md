@@ -1240,11 +1240,21 @@ must not be compared directly with the Linux echo results above to infer pipelin
 With thousands of busy connections, Tokio's multi-thread runtime lets some requests wait for
 milliseconds, so the p99 latency grows far beyond the median. A busy worker takes up to 1,024 ready
 I/O events at once, and the tasks they wake overflow its 256-slot local queue into the global
-queue, where they wait behind thousands of others while newly woken tasks keep running first. Two
-remedies cut that tail at some cost in saturated throughput: building the runtime with
-`max_io_events_per_tick(256)` and `max_io_events_per_busy_tick(61)` (Tokio 1.54 or newer), or
-running a current-thread runtime and a server on each core, sharing the port through
-`ListenOptions::reuse_port`.
+queue, where they wait behind thousands of others while newly woken tasks keep running first. With
+the server on 6 cores, the default runtime's p99 was ahead of .NET SuperSocket's at 1,000
+connections, about level with it from 1,500 to 3,000 and 10–22% behind it at 5,000 and 10,000, at
+1.7 to 2.3 times the throughput. Two remedies make the waits even, each at a price:
+
+- A current-thread runtime and a server on each core, sharing the port through
+  `ListenOptions::reuse_port`. Its p99 was 2.2 to 2.8 times lower than .NET's at every connection
+  count, but each server only sees its own sessions.
+- A runtime built with `max_io_events_per_tick(256)` and `max_io_events_per_busy_tick(61)`
+  (Tokio 1.54 or newer). Its p99 was 1.9 to 2.5 times lower than .NET's at every count, at 8–32%
+  less throughput than the default.
+
+Do not use `global_queue_interval(1)` for this: its percentiles look better still, but it starved
+some connections for seconds.
+
 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections) explains the
 cause and the trade-offs and has the measurements and how to reproduce them.
 

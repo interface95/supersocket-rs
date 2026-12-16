@@ -22,7 +22,8 @@
 //! - `RT_EVENT_INTERVAL`: how many tasks a worker runs between polls for I/O and timers
 //!   (`event_interval`, 61 by default).
 //! - `RT_GLOBAL_QUEUE_INTERVAL`: how many tasks a worker runs between checks of the global
-//!   queue (`global_queue_interval`).
+//!   queue (`global_queue_interval`). With 1, it runs its own tasks only while the global queue
+//!   is empty, which starves them on a saturated server.
 //! - `RT_MAX_IO_EVENTS`: the most I/O events one poll of the driver takes
 //!   (`max_io_events_per_tick`, 1024 by default).
 //! - `RT_MAX_IO_EVENTS_BUSY`: the same for a worker that still has tasks to run

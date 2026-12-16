@@ -138,7 +138,8 @@ alternating rounds; the table shows the medians. `multi_thread` is `bench_pipeli
 multi-thread runtime, `percore` its `BENCH_RUNTIME=percore` mode, `raw Tokio` is `raw_server`
 serving the same protocol directly on Tokio without framework features, and .NET is SuperSocket 2.1
 on .NET 11.0.0. The last two columns compare requests per second with .NET and with `raw_server`
-on the same runtime mode.
+on the same runtime mode. The row with the smaller I/O batches comes from the later runs described
+[below](#from-1000-to-10000-connections).
 
 | Server | Connections | Requests/s | p50 µs | p99 µs | vs .NET | vs raw Tokio |
 |---|---:|---:|---:|---:|---:|---:|
@@ -154,7 +155,7 @@ on the same runtime mode.
 | .NET | 1000 | 839,216 | 1,161 | 1,927 | 1.00× | — |
 | multi_thread | 5000 | 1,316,612 | 835 | 14,427 | 2.14× | 91.6% |
 | raw Tokio, multi_thread (`raw_server`) | 5000 | 1,436,926 | 1,198 | 8,860 | 2.33× | 100.0% |
-| multi_thread, `max_io_events_per_tick` 256, `max_io_events_per_busy_tick` 61 | 5000 | 1,045,578 | 4,766 | 5,554 | 1.70× | — |
+| multi_thread, `max_io_events_per_tick` 256, `max_io_events_per_busy_tick` 61 | 5000 | 1,074,442 | 4,632 | 5,338 | 1.74× | — |
 | percore (`SO_REUSEPORT`, one current-thread runtime per core) | 5000 | 1,262,659 | 3,881 | 4,678 | 2.05× | 87.6% |
 | raw Tokio, percore (`raw_server`) | 5000 | 1,440,986 | 3,463 | 3,797 | 2.34× | 100.0% |
 | .NET | 5000 | 616,006 | 7,824 | 13,222 | 1.00× | — |
@@ -178,8 +179,18 @@ Tokio's schedule latencies (Tokio's `schedule-latency` feature) put the p99 from
 polling it at 15.2 ms, about the end-to-end p99. A server written directly on Tokio (`raw_server`)
 shows the same pattern, and a stronger client does not change it.
 
-Two remedies cut the p99 to about a third, at some cost in saturated throughput:
+Two remedies make the waits even. Each has a price, and the
+[next section](#from-1000-to-10000-connections) compares them:
 
+- **A thread per core**: a current-thread runtime and a server on each core, all listening on the
+  same port with `ListenOptions::reuse_port` (`SO_REUSEPORT`). The kernel spreads new connections
+  among them, and a connection stays on the thread that accepted it. There is no global queue to
+  overflow, and every core works. But each server has a session container of its own:
+  `Server::sessions()`, broadcasts, session keys and `max_connections` only cover that core's
+  sessions, and whatever all of them share, such as the session limit of `bench_pipeline`, must
+  be shared explicitly. Nor can a core with busier connections hand work to an idle one. Linux
+  spreads connections by a hash of their addresses, but macOS gives them all to one listener, so
+  measure this mode on Linux.
 - **Smaller I/O batches for busy workers**, with Tokio 1.54 or newer. A worker that still has
   tasks to run takes at most 61 events, so the tasks they wake fit in its local queue; the other
   events wait in the kernel until the next poll. The application stays as it is:
@@ -192,16 +203,79 @@ Two remedies cut the p99 to about a third, at some cost in saturated throughput:
       .build()?;
   ```
 
-  At saturation, though, the workers kept only about 5.45 of the 6 cores busy.
-- **A thread per core**: a current-thread runtime and a server on each core, all listening on the
-  same port with `ListenOptions::reuse_port` (`SO_REUSEPORT`). The kernel spreads new connections
-  among them, and a connection stays on the thread that accepted it. There is no global queue to
-  overflow, and every core works. But each server has a session container of its own:
-  `Server::sessions()`, broadcasts, session keys and `max_connections` only cover that core's
-  sessions, and whatever all of them share, such as the session limit of `bench_pipeline`, must
-  be shared explicitly. Nor can a core with busier connections hand work to an idle one. Linux
-  spreads connections by a hash of their addresses, but macOS gives them all to one listener, so
-  measure this mode on Linux.
+  At saturation, though, the workers kept only about 5.4 of the 6 cores busy.
+
+### From 1,000 to 10,000 connections
+
+Two more runs on the same machine, within an hour and with the same method, measured the default
+runtime and the two remedies at six connection counts: 3 alternating rounds again, medians, the
+server on 6 cores, so its local queues hold 1,536 tasks.
+
+p99 latency in milliseconds:
+
+| Runtime | 1,000 | 1,500 | 2,000 | 3,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| multi_thread (default) | 1.25 | 2.50 | 3.65 | 5.85 | 14.53 | 32.53 |
+| multi_thread, smaller I/O batches | 1.01 | 1.43 | 1.81 | 2.74 | 5.34 | 13.81 |
+| percore | 0.80 | 1.14 | 1.50 | 2.26 | 4.72 | 12.39 |
+| .NET SuperSocket | 1.96 | 2.76 | 3.57 | 6.09 | 13.16 | 26.66 |
+
+p99.9 latency in milliseconds:
+
+| Runtime | 1,000 | 1,500 | 2,000 | 3,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| multi_thread (default) | 1.89 | 3.32 | 4.55 | 7.10 | 15.71 | 34.37 |
+| multi_thread, smaller I/O batches | 1.83 | 2.87 | 3.34 | 4.48 | 7.01 | 15.05 |
+| percore | 1.47 | 2.42 | 3.01 | 4.59 | 6.74 | 13.39 |
+| .NET SuperSocket | 2.98 | 3.99 | 5.07 | 9.88 | 17.72 | 31.29 |
+
+Requests per second:
+
+| Runtime | 1,000 | 1,500 | 2,000 | 3,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| multi_thread (default) | 1,460,284 | 1,460,491 | 1,459,359 | 1,430,573 | 1,301,517 | 1,188,957 |
+| multi_thread, smaller I/O batches | 1,340,149 | 1,324,211 | 1,330,105 | 1,284,910 | 1,074,442 | 803,439 |
+| percore | 1,502,735 | 1,497,830 | 1,484,384 | 1,453,810 | 1,236,538 | 893,779 |
+| .NET SuperSocket | 839,903 | 865,972 | 846,708 | 777,000 | 617,342 | 521,190 |
+
+- The default runtime serves 1.7 to 2.3 times as many requests as .NET at every count, the most
+  of all from 5,000 connections on, and its median stays under a millisecond. Its p99 is ahead of
+  .NET's at 1,000 connections, within 10% of it from 1,500 to 3,000 and behind it beyond: by 10%
+  at 5,000 connections and by 22% at 10,000. The waits have a ceiling, though. The p99.9 is ahead
+  of .NET's up to 5,000 connections, and the longest sampled wait of the three rounds was 20 ms
+  at 5,000 connections and 37 ms at 10,000, against 63 and 73 ms for .NET.
+- A thread per core has the lowest p99 at every count, 2.2 to 2.8 times lower than .NET's. Up to
+  3,000 connections it also serves the most requests; at 5,000 it serves 5% fewer than the
+  default and at 10,000 25% fewer.
+- Smaller I/O batches lower the p99 at every count as well, to 1.9–2.5 times below .NET's. They
+  cost 8–10% of the default's throughput up to 3,000 connections, 17% at 5,000 and 32% at 10,000.
+
+At 10,000 connections both remedies serve 25–32% fewer requests than the default, though still
+1.5 to 1.7 times as many as .NET.
+
+How saturated the server is matters as much as the number of connections. In single rounds with
+5,000 connections, a server on 3 cores had a p99 of 39.3 ms on the default runtime (.NET:
+23.6 ms). On 12 cores the server was no longer saturated, kept 10.3 of them busy, and the default
+runtime's p99 was 4.6 ms (.NET: 9.6 ms).
+
+### Not a remedy: `global_queue_interval(1)`
+
+Serving the global queue first looks like a third remedy, and by its percentiles it is the best
+one: at 5,000 connections `global_queue_interval(1)` brought the p99 from 14.53 ms to 4.97 ms for
+1% of the throughput. But it starves connections. With this setting a worker runs the tasks in
+its local queue only while the global queue is empty, and on a saturated server it never is:
+
+| Connections | 1,000 | 1,500 | 2,000 | 3,000 | 5,000 | 10,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| p99 in ms, median of 3 rounds | 1.86 | 8.69 | 2.30 | 3.08 | 4.97 | 12.62 |
+| Longest sampled wait in ms, worst round | 7 | 24 | 1,655 | 1,652 | 7,003 | 7,009 |
+
+In one round at 5,000 connections a tenth of the connections completed a single request in the
+7-second window, while the median connection completed 2,106. At 10,000 connections at least 1%
+of them completed a single request in every round. A starved connection adds hardly any samples
+in this closed loop, so the percentiles hide it; `per_connection_requests` and `sampled_max_us`
+in the client's result show it. At 1,500 connections, about as many as the local queues hold,
+even the p99 is more than three times the default's.
 
 ### Reproduce
 
@@ -217,8 +291,8 @@ BENCH_THREADS=6 taskset -c 0-5 target/release/examples/bench_pipeline &
 server=$!
 
 # The client with 16 threads on 16 CPUs that share no core with the server's (here CPUs n and
-# n + 16 are the two threads of one core) and smaller I/O batches of its own; 100, 1,000 or
-# 5,000 connections.
+# n + 16 are the two threads of one core) and smaller I/O batches of its own; from 100 to 10,000
+# connections.
 BENCH_THREADS=16 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 6-15,22-27 \
   target/release/pipeline run 127.0.0.1:4040 5000 10 32 1 $server default-5000
 ```
@@ -303,9 +377,10 @@ to the default inline writes is the cost of that task hand-over.
 In this loopback test, most of the work is the kernel's. `perf` puts over 80% of the Rust server's
 CPU time per request in the kernel's TCP and loopback code; user space takes about 0.8–0.9 µs per
 request, against about 4.2 µs for .NET. Both servers pay for the kernel's part (.NET somewhat
-more), and a leaner user space only shortens the rest: in the table above the framework reaches
-88–97% of `raw_server` and serves 1.33 to 2.14 times as many requests as .NET, while `raw_server`
-itself serves at most 2.34 times at 5,000 connections.
+more), and a leaner user space only shortens the rest: in the first table of this section the
+framework reaches 88–97% of `raw_server` and serves 1.33 to 2.14 times as many requests as .NET,
+while `raw_server` itself serves at most 2.34 times at 5,000 connections. At 10,000 connections,
+where .NET slows down more, the two served 2.28 and 2.45 times as many.
 
 ## Isolated Rust optimization experiments
 

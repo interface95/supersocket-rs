@@ -237,6 +237,9 @@ The first release.
   runtime and a server on each thread sharing the port, and takes Tokio runtime settings from
   `RT_*` variables. Built with `--cfg tokio_unstable`, it can print the scheduler's counters.
 - `raw_server` serves the same protocol directly on Tokio, as a baseline without the framework.
+- `tools/bench/README.md` compares the default runtime, a thread per core and smaller I/O batches
+  with .NET SuperSocket from 1,000 to 10,000 connections, and shows that
+  `global_queue_interval(1)` starves connections.
 - `pipeline` reports a latency histogram, the mean and more percentiles, and how evenly the
   connections were served. Built with `--cfg tokio_unstable`, it can add the scheduler counters
   of its own runtime, and with the `schedule-latency` feature how long its tasks waited to be
