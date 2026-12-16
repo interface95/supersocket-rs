@@ -53,12 +53,29 @@ fn echo() -> ServerBuilder<TextPackage> {
     })
 }
 
+fn commands() -> ServerBuilder<CommandPackage> {
+    Server::builder(CommandLineFilter::default).on_package(async |session, package| {
+        session.send(format!("{}\r\n", package.body)).await?;
+        Ok(())
+    })
+}
+
 fn line_options(name: &str) -> ServerOptions {
     ServerOptions {
         name: name.into(),
         listeners: vec![ListenOptions::new("127.0.0.1:0")],
         ..ServerOptions::default()
     }
+}
+
+async fn wait_until(ready: impl Fn() -> bool) {
+    timeout(WAIT, async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -85,12 +102,7 @@ async fn named_servers_remain_independently_usable_after_startup() {
     );
     let bootstrap = file
         .load()
-        .register("commands", || {
-            Server::builder(CommandLineFilter::default).on_package(async |session, package| {
-                session.send(format!("{}\r\n", package.body)).await?;
-                Ok(())
-            })
-        })
+        .register("commands", commands)
         .register("echo", || {
             Server::builder(LineFilter::default).on_package(async |session, package| {
                 session
@@ -371,21 +383,61 @@ async fn only_a_successful_update_replaces_the_server_on_its_port() {
     assert_eq!(client.line().await, "after");
 
     let address = first.addresses()[0].tcp().unwrap();
-    let updated = host
-        .update("first", |config| {
-            config.options.listeners[0].address = address.to_string();
-            config.options.max_connections = Some(17);
-        })
-        .await
-        .unwrap();
+    let update = host.update("first", |config| {
+        config.options.listeners[0].address = address.to_string();
+        config.options.max_connections = Some(17);
+    });
+    let updated = timeout(WAIT, update).await.unwrap().unwrap();
 
-    client.expect_closed().await;
-    assert_eq!(first.status(), ServerStatus::Stopped);
+    assert_eq!(first.status(), ServerStatus::Draining);
+    client.send("still connected\r\n").await;
+    assert_eq!(client.line().await, "still connected");
     assert_eq!(updated.addresses(), first.addresses());
     assert_eq!(updated.options().max_connections, Some(17));
     let mut peer = Client::connect(address).await;
     peer.send("new\r\n").await;
     assert_eq!(peer.line().await, "new");
+    assert_eq!(updated.session_count(), 2);
+
+    host.stop_accepting();
+    client.send("drain\r\n").await;
+    assert_eq!(client.line().await, "drain");
+    timeout(WAIT, host.shutdown()).await.unwrap();
+    client.expect_closed().await;
+    peer.expect_closed().await;
+    assert_eq!(first.status(), ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_server_stops_after_its_last_peer_disconnects() {
+    let config = format!("{SINGLE}idle_session_timeout = \"5m\"\n");
+    let file = ConfigFile::new("drain.toml", &config);
+    let host = file.load().register("line", echo).start().await.unwrap();
+    let original = host.get("first").unwrap();
+    let address = original.addresses()[0].tcp().unwrap();
+    let mut left = Client::connect(address).await;
+    let mut right = Client::connect(address).await;
+    left.send("left\r\n").await;
+    right.send("right\r\n").await;
+    assert_eq!(left.line().await, "left");
+    assert_eq!(right.line().await, "right");
+
+    let update = host.update("first", |config| config.options.max_package_length = 512);
+    let updated = timeout(WAIT, update).await.unwrap().unwrap();
+
+    assert_eq!(updated.session_count(), 2);
+    assert!(Arc::ptr_eq(&updated.draining()[0], &original));
+    drop(left);
+    wait_until(|| updated.session_count() == 1).await;
+    right.send("still connected\r\n").await;
+    assert_eq!(right.line().await, "still connected");
+    assert_eq!(original.status(), ServerStatus::Draining);
+
+    drop(right);
+    wait_until(|| original.status() == ServerStatus::Stopped && updated.draining().is_empty())
+        .await;
+    assert_eq!(updated.session_count(), 0);
+    assert_eq!(updated.status(), ServerStatus::Running);
     host.shutdown().await;
 }
 
@@ -401,27 +453,39 @@ async fn json_update_renames_and_switches_type_without_restarting_siblings() {
     let load = || {
         file.load()
             .register("line", echo)
-            .register("commands", || Server::builder(CommandLineFilter::default))
+            .register("commands", commands)
     };
     let host = load().start().await.unwrap();
+    let first = host.get("first").unwrap();
+    let mut client = Client::connect(first.addresses()[0].tcp().unwrap()).await;
+    client.send("before\r\n").await;
+    assert_eq!(client.line().await, "before");
     let second = host.get("second").unwrap();
     let mut peer = Client::connect(second.addresses()[0].tcp().unwrap()).await;
     peer.send("before\r\n").await;
     assert_eq!(peer.line().await, "before");
 
-    let updated = host
-        .update("first", |config| {
-            config.options.name = "renamed".into();
-            config.server_type = "commands".into();
-            config.options.max_connections = Some(17);
-        })
-        .await
-        .unwrap();
-    host.reload().await.unwrap();
+    let update = host.update("first", |config| {
+        config.options.name = "renamed".into();
+        config.server_type = "commands".into();
+        config.options.max_connections = Some(17);
+    });
+    let updated = timeout(WAIT, update).await.unwrap().unwrap();
+    timeout(WAIT, host.reload()).await.unwrap().unwrap();
 
     assert!(host.get("first").is_none());
     assert!(Arc::ptr_eq(&updated, &host.get("renamed").unwrap()));
     assert!(Arc::ptr_eq(&second, &host.get("second").unwrap()));
+    let mut command_client = Client::connect(updated.addresses()[0].tcp().unwrap()).await;
+    client.send("ECHO old\r\n").await;
+    command_client.send("ECHO new\r\n").await;
+    assert_eq!(client.line().await, "ECHO old");
+    assert_eq!(command_client.line().await, "new");
+    assert_eq!(updated.session_count(), 2);
+
+    timeout(WAIT, updated.shutdown()).await.unwrap();
+    client.expect_closed().await;
+    command_client.expect_closed().await;
     peer.send("after\r\n").await;
     assert_eq!(peer.line().await, "after");
     host.shutdown().await;
@@ -669,7 +733,7 @@ async fn edits_during_startup_and_rejected_reloads_are_not_overwritten() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_sessions() {
+async fn edited_json_preserves_connections_until_the_service_is_removed() {
     // The watcher can briefly hold the update lock during either manual operation.
     async fn retry_busy<T>(
         mut operation: impl AsyncFnMut() -> Result<T, BootstrapError>,
@@ -712,13 +776,7 @@ async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_ses
     assert!(Arc::ptr_eq(&original, &host.get("first").unwrap()));
 
     fs::write(&file.0, format!(r#"{{"servers":[{second},{first}]}}"#)).unwrap();
-    timeout(WAIT, async {
-        while host.get("second").is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until(|| host.get("second").is_some()).await;
 
     let servers = host.servers();
     assert_eq!(servers[0].name(), "second");
@@ -729,6 +787,19 @@ async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_ses
     peer.send("new\r\n").await;
     assert_eq!(peer.line().await, "new");
 
+    let changed = first.replace(r#""listeners""#, r#""max_connections":8,"listeners""#);
+    fs::write(&file.0, format!(r#"{{"servers":[{second},{changed}]}}"#)).unwrap();
+    wait_until(|| {
+        original.status() != ServerStatus::Running
+            && host.get("first").unwrap().options().max_connections == Some(8)
+    })
+    .await;
+
+    client.send("after reload\r\n").await;
+    assert_eq!(client.line().await, "after reload");
+    assert_eq!(original.status(), ServerStatus::Draining);
+    assert!(Arc::ptr_eq(&servers[0], &host.get("second").unwrap()));
+
     fs::write(&file.0, r#"{"servers":[]}"#).unwrap();
     client.expect_closed().await;
     peer.expect_closed().await;
@@ -738,18 +809,12 @@ async fn edited_json_adds_and_removes_servers_without_interrupting_unchanged_ses
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_reload_preserves_the_old_port_then_changes_options_on_that_port() {
-    let file = ConfigFile::new("reload.toml", SINGLE);
-    let vars = [("APP__SERVERS__0__MAX_CONNECTIONS".into(), "7".into())];
-    let host = Bootstrap::load_with_env(&file.0, "APP", vars)
-        .unwrap()
-        .reload_interval(Duration::ZERO)
-        .register("line", echo)
-        .start()
-        .await
-        .unwrap();
+    let initial = format!("{SINGLE}max_connections = 7\n");
+    let file = ConfigFile::new("reload.toml", &initial);
+    let host = file.load().register("line", echo).start().await.unwrap();
     let original = host.get("first").unwrap();
     let address = original.addresses()[0].tcp().unwrap();
-    let replacement = SINGLE.replace("127.0.0.1:0", &address.to_string());
+    let replacement = initial.replace("127.0.0.1:0", &address.to_string());
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy = SINGLE
         .replace("first", "busy")
@@ -768,24 +833,43 @@ async fn failed_reload_preserves_the_old_port_then_changes_options_on_that_port(
     assert_eq!(client.line().await, "old");
 
     fs::write(&file.0, &replacement).unwrap();
-    host.reload().await.unwrap();
-    fs::write(&file.0, format!("{replacement}max_package_length = 512\n")).unwrap();
-    host.reload().await.unwrap();
+    timeout(WAIT, host.reload()).await.unwrap().unwrap();
+    let middle = host.get("first").unwrap();
+    let mut intermediate = Client::connect(address).await;
+    intermediate.send("middle\r\n").await;
+    assert_eq!(intermediate.line().await, "middle");
 
-    client.expect_closed().await;
-    assert_eq!(original.status(), ServerStatus::Stopped);
+    fs::write(&file.0, format!("{replacement}max_package_length = 8\n")).unwrap();
+    timeout(WAIT, host.reload()).await.unwrap().unwrap();
+
+    assert_eq!(original.status(), ServerStatus::Draining);
+    assert_eq!(middle.status(), ServerStatus::Draining);
+    client.send("still connected\r\n").await;
+    intermediate.send("still connected\r\n").await;
+    assert_eq!(client.line().await, "still connected");
+    assert_eq!(intermediate.line().await, "still connected");
     let current = host.get("first").unwrap();
     assert_eq!(current.addresses(), original.addresses());
+    assert_eq!(current.draining().len(), 2);
     let options = current
         .as_server::<TextPackage, ()>()
         .unwrap()
         .info()
         .options();
-    assert_eq!(options.max_package_length, 512);
+    assert_eq!(options.max_package_length, 8);
     assert_eq!(options.max_connections, Some(7));
-    let mut client = Client::connect(address).await;
-    client.send("new\r\n").await;
-    assert_eq!(client.line().await, "new");
+    let mut peer = Client::connect(address).await;
+    peer.send("new\r\n").await;
+    assert_eq!(peer.line().await, "new");
+    assert_eq!(current.session_count(), 3);
+    peer.send("still connected\r\n").await;
+    peer.expect_closed().await;
+
+    assert!(timeout(WAIT, host.remove("first")).await.unwrap().unwrap());
+    client.expect_closed().await;
+    intermediate.expect_closed().await;
+    assert_eq!(original.status(), ServerStatus::Stopped);
+    assert_eq!(middle.status(), ServerStatus::Stopped);
     host.shutdown().await;
 }
 

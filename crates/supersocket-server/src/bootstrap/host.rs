@@ -18,6 +18,7 @@ use super::{Bootstrap, BootstrapError, Factory, HostedServer, SharedListeners};
 use crate::{
     ConfigError, ServerOptions, ServerStatus,
     config::{ConfigChange, ConfigSource, PreparedWrite, ServerConfig},
+    server::Admission,
 };
 
 /// Owns the servers started by [`Bootstrap::start`]. Keep the host alive while serving.
@@ -26,8 +27,8 @@ use crate::{
 ///
 /// Run updates on the original Tokio runtime. Concurrent changes return
 /// [`BootstrapError::Busy`] so a lifecycle callback cannot wait for its own update.
-/// A session callback must not await removal or replacement of its own server, or shutdown
-/// of the host. Send the request to a separate management task and let the callback return.
+/// A session callback must not await removal of its own server or shutdown of the host.
+/// Send that request to a separate management task and let the callback return.
 #[must_use = "dropping the host requests shutdown of its servers"]
 pub struct ServerHost {
     state: Arc<State>,
@@ -36,7 +37,7 @@ pub struct ServerHost {
 struct State {
     factories: HashMap<String, Factory>,
     source: Arc<ConfigSource>,
-    // Serialize updates through shutdown of retired instances. Readers only need the snapshot.
+    // Serialize updates through shutdown of removed instances. Readers only need the snapshot.
     contents: Mutex<Arc<String>>,
     servers: RwLock<Vec<Arc<HostedServer>>>,
     closed: CancellationToken,
@@ -50,6 +51,7 @@ enum Update<'a> {
     Save {
         contents: &'a mut Arc<String>,
         write: PreparedWrite,
+        edited: Option<usize>,
     },
 }
 
@@ -114,8 +116,8 @@ impl ServerHost {
     }
 
     /// Reads the original file again, even if its contents have not changed.
-    /// Unchanged instances keep their connections.
-    /// Changed and removed instances shut down after all replacements have started successfully.
+    /// Instances with the same name keep existing connections, even if their options or
+    /// registered type change. Names missing from the file are removed and their sessions close.
     pub async fn reload(&self) -> Result<(), BootstrapError> {
         self.state.reload(true).await
     }
@@ -158,12 +160,13 @@ impl ServerHost {
     /// the original JSON or TOML file. A rename keeps the instance's position in the file.
     ///
     /// Unchanged settings return the existing handle without writing or restarting. Otherwise
-    /// the replacement starts before the old instance is shut down, closing its sessions.
+    /// new connections use the replacement. Existing connections continue on their original
+    /// instance with its original settings, even when renaming or switching registered types.
+    /// They count towards the new connection limit. The update does not wait for them to end.
+    /// See [`HostedServer::draining`] for access to their sessions.
+    ///
     /// Validation, startup or save failures leave the previous instance running. Environment
     /// overrides remain in effect. An edit that conflicts with them is rejected.
-    ///
-    /// This waits for the old server's sessions to finish. When updating from one of those
-    /// sessions, dispatch the request to a separate task without waiting for its result.
     ///
     /// ```no_run
     /// # async fn example(host: &supersocket_server::ServerHost) -> Result<(), supersocket_server::BootstrapError> {
@@ -242,7 +245,10 @@ impl ServerHost {
             self.state.tasks.close();
             self.state.tasks.wait().await;
         };
-        tokio::join!(finish_updates, shutdown_all(&servers));
+        tokio::join!(
+            finish_updates,
+            shutdown_all(servers.iter().map(Arc::as_ref))
+        );
     }
 }
 
@@ -256,7 +262,15 @@ impl Drop for ServerHost {
 impl State {
     fn begin_update(&self) -> Result<MutexGuard<'_, Arc<String>>, BootstrapError> {
         self.ensure_open()?;
-        self.contents.try_lock().map_err(|_| BootstrapError::Busy)
+        let guard = self.contents.try_lock().map_err(|_| BootstrapError::Busy)?;
+        if let Some(closing) = Admission::shutting_down() {
+            let live = self.servers.read().unwrap();
+            if live.iter().any(|s| Arc::ptr_eq(&s.admission, &closing)) {
+                return Err(BootstrapError::Busy);
+            }
+        }
+
+        Ok(guard)
     }
 
     fn ensure_open(&self) -> Result<(), BootstrapError> {
@@ -290,9 +304,13 @@ impl State {
             );
         }
 
+        let mut edited = None;
         match &change {
             ConfigChange::Add(server) => desired.push((*server).clone()),
-            ConfigChange::Update { index, after, .. } => desired[*index] = (*after).clone(),
+            ConfigChange::Update { index, after, .. } => {
+                desired[*index] = (*after).clone();
+                edited = Some(*index);
+            }
             ConfigChange::Remove(index) => {
                 desired.remove(*index);
             }
@@ -316,10 +334,17 @@ impl State {
         })
         .await??;
 
-        self.publish(desired, Update::Save { contents, write })
-            .await?
-            .shutdown()
-            .await;
+        self.publish(
+            desired,
+            Update::Save {
+                contents,
+                write,
+                edited,
+            },
+        )
+        .await?
+        .shutdown()
+        .await;
         Ok(())
     }
 
@@ -396,7 +421,7 @@ impl State {
         Ok(())
     }
 
-    /// Publishes the new snapshot and returns the instances that still need to shut down.
+    /// Publishes the new snapshot and returns removed instances for immediate shutdown.
     async fn publish(
         &self,
         configs: Vec<ServerConfig>,
@@ -413,25 +438,39 @@ impl State {
         }
 
         let current = self.servers.read().unwrap().clone();
-        let mut retiring: HashMap<_, _> = current.iter().map(|s| (s.name(), s)).collect();
+        let mut removed: HashMap<_, _> = current.iter().map(|s| (s.name(), s)).collect();
+        let mut replaced = Vec::new();
         let mut slots = Vec::with_capacity(configs.len());
         let mut batch = Batch {
             state: self,
             servers: Vec::new(),
+            releasing: Vec::new(),
         };
-        for config in configs {
-            let name = &config.options.name;
-            if let Some(old) = retiring.get(name.as_str()) {
+        for (index, config) in configs.into_iter().enumerate() {
+            // An API edit keeps the entry in place, even when it changes the name.
+            // File reloads use names, so reordering cannot move sessions to another service.
+            let previous_name = match &update {
+                Update::Save {
+                    edited: Some(i), ..
+                } if *i == index => current[index].name(),
+                _ => &config.options.name,
+            };
+            let previous = removed.remove(previous_name);
+            if let Some(old) = previous {
                 if old.server_type == config.server_type && old.options() == &config.options {
                     slots.push(Some(Arc::clone(old)));
-                    retiring.remove(name.as_str());
                     continue;
                 }
+
+                replaced.push((index, old));
             }
 
             let factory = &self.factories[&config.server_type];
             let name = config.options.name.clone();
-            let inner = match catch_panic_sync(|| factory(config.options)) {
+            let admission = previous
+                .map(|old| old.admission.clone())
+                .unwrap_or_else(|| Arc::new(Admission::new(config.options.max_connections)));
+            let inner = match catch_panic_sync(|| factory(config.options, admission.clone())) {
                 Ok(Ok(server)) => server,
                 Ok(Err(source)) => return Err(BootstrapError::Build { name, source }),
                 Err(_) => return Err(BootstrapError::FactoryPanicked { name }),
@@ -443,11 +482,13 @@ impl State {
                 addresses: Vec::new(),
                 listeners: SharedListeners::default(),
                 inner,
+                admission,
+                draining: Default::default(),
             }));
         }
 
         let mut available = SharedListeners::default();
-        for server in retiring.values() {
+        for server in removed.values().chain(replaced.iter().map(|(_, old)| old)) {
             available.extend(&server.listeners);
         }
 
@@ -468,12 +509,15 @@ impl State {
         let publish = || -> Result<(), BootstrapError> {
             let mut live = self.servers.write().unwrap();
             self.ensure_open()?;
-            if let Update::Save { contents, write } = update {
+            if let Update::Save {
+                contents, write, ..
+            } = update
+            {
                 *contents = Arc::new(write.commit()?);
             }
 
             let mut started = batch.servers.drain(..);
-            *live = slots
+            let mut next: Vec<_> = slots
                 .into_iter()
                 .map(|slot| {
                     slot.unwrap_or_else(|| {
@@ -481,6 +525,19 @@ impl State {
                     })
                 })
                 .collect();
+            for (index, old) in &replaced {
+                // Transfer the flat index only after commit. A failed candidate must never
+                // own (and hence shut down) connections belonging to the active instance.
+                let mut earlier = std::mem::take(&mut *old.draining.lock().unwrap());
+                earlier.retain(|server| server.strong_count() != 0);
+                earlier.push(Arc::downgrade(old));
+                let new = Arc::get_mut(&mut next[*index]).expect("unpublished replacement");
+                *new.draining.get_mut().unwrap() = earlier;
+                new.admission.set_max(new.options().max_connections);
+                old.inner.retire();
+            }
+
+            *live = next;
             Ok(())
         };
         if let Err(error) = publish() {
@@ -488,7 +545,18 @@ impl State {
             return Err(error);
         }
 
-        batch.servers.extend(retiring.into_values().cloned());
+        for (_, old) in replaced {
+            batch.releasing.push(old.clone());
+            let server = old.clone();
+            let tracked = self.tasks.token();
+            self.runtime.spawn(async move {
+                server.inner.wait_drained().await;
+                server.inner.shutdown().await;
+                drop(tracked);
+            });
+        }
+
+        batch.servers.extend(removed.into_values().cloned());
         for server in &batch.servers {
             server.stop_accepting();
         }
@@ -499,7 +567,9 @@ impl State {
 
     fn cleanup(&self, servers: Vec<Arc<HostedServer>>) {
         for server in servers {
-            if matches!(server.status(), ServerStatus::Idle | ServerStatus::Stopped) {
+            if matches!(server.status(), ServerStatus::Idle | ServerStatus::Stopped)
+                && server.draining().is_empty()
+            {
                 continue;
             }
 
@@ -514,10 +584,12 @@ impl State {
 }
 
 // If the caller cancels before publication the new servers need cleanup. After publication
-// that responsibility switches to the retired servers.
+// that responsibility switches to the removed servers. Replacements already have a task
+// waiting for the old connections to finish, even if the caller cancels during handover.
 struct Batch<'a> {
     state: &'a State,
     servers: Vec<Arc<HostedServer>>,
+    releasing: Vec<Arc<HostedServer>>,
 }
 
 impl Batch<'_> {
@@ -543,7 +615,12 @@ impl Batch<'_> {
     }
 
     async fn shutdown(&mut self) {
-        shutdown_all(&self.servers).await;
+        // Release obsolete listening sockets before returning, independently of live sessions.
+        for old in self.releasing.drain(..) {
+            old.listeners.released().await;
+        }
+
+        shutdown_all(self.servers.iter().map(Arc::as_ref)).await;
         self.servers.clear();
     }
 }
@@ -554,11 +631,15 @@ impl Drop for Batch<'_> {
     }
 }
 
-async fn shutdown_all(servers: &[Arc<HostedServer>]) {
-    let mut pending: Vec<_> = servers
-        .iter()
-        .map(|server| server.inner.shutdown())
-        .collect();
+pub(super) async fn shutdown_all<'a>(servers: impl IntoIterator<Item = &'a HostedServer>) {
+    let mut draining = Vec::new();
+    let mut pending = Vec::new();
+    for server in servers {
+        draining.extend(server.draining());
+        pending.push(server.inner.shutdown());
+    }
+
+    pending.extend(draining.iter().map(|server| server.inner.shutdown()));
     poll_fn(|cx| {
         pending.retain_mut(|shutdown| shutdown.as_mut().poll(cx).is_pending());
         if pending.is_empty() {
@@ -578,6 +659,106 @@ mod tests {
     use tokio::sync::Notify;
 
     use crate::{Bootstrap, Server};
+
+    #[tokio::test]
+    async fn update_releases_a_removed_listener_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        fs::write(
+            &path,
+            r#"{"servers":[{"name":"first","server_type":"echo","listeners":[{"address":"127.0.0.1:0"}]}]}"#,
+        )
+        .unwrap();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", || Server::builder(LineFilter::default))
+            .start()
+            .await
+            .unwrap();
+        let address = host.get("first").unwrap().addresses()[0].tcp().unwrap();
+
+        host.update("first", |config| config.options.listeners.clear())
+            .await
+            .unwrap();
+
+        let rebound = std::net::TcpListener::bind(address).unwrap();
+        assert_eq!(rebound.local_addr().unwrap(), address);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn previous_connections_count_towards_a_new_limit_and_keep_their_ids() {
+        use supersocket_proto::TextPackage;
+        use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+
+        use crate::{ConnectionInfo, Error};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        fs::write(
+            &path,
+            r#"{"servers":[{"name":"first","server_type":"echo","listeners":[{"address":"127.0.0.1:0"}]}]}"#,
+        )
+        .unwrap();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", || {
+                Server::builder(LineFilter::default).on_connected(async |session| {
+                    session.send(session.id().to_be_bytes()).await.unwrap();
+                })
+            })
+            .start()
+            .await
+            .unwrap();
+        let connect = |server: &super::HostedServer| {
+            let (stream, peer) = tokio::io::duplex(64);
+            server
+                .as_server::<TextPackage, ()>()
+                .unwrap()
+                .serve_connection(stream, ConnectionInfo::default())?;
+            Ok::<_, Error>(peer)
+        };
+        let mut original = connect(&host.get("first").unwrap()).unwrap();
+        let first_id = original.read_u64().await.unwrap();
+
+        let limited = host
+            .update("first", |config| config.options.max_connections = Some(1))
+            .await
+            .unwrap();
+        assert!(matches!(connect(&limited), Err(Error::ConnectionLimit)));
+        let address = limited.addresses()[0].tcp().unwrap();
+        let mut second = TcpStream::connect(address).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), second.readable())
+                .await
+                .is_err()
+        );
+
+        let expanded = host
+            .update("first", |config| {
+                config.options.listeners[0].address = address.to_string();
+                config.options.max_connections = Some(2);
+            })
+            .await
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        let second_id = timeout(wait, second.read_u64()).await.unwrap().unwrap();
+        assert_ne!(second_id, first_id);
+        assert!(matches!(connect(&expanded), Err(Error::ConnectionLimit)));
+        let mut third = TcpStream::connect(address).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), third.readable())
+                .await
+                .is_err()
+        );
+
+        drop(original);
+        let third_id = timeout(wait, third.read_u64()).await.unwrap().unwrap();
+        assert!(third_id > second_id);
+        host.shutdown().await;
+    }
 
     #[tokio::test]
     async fn failed_edit_leaves_the_instance_and_file_usable() {
@@ -650,6 +831,67 @@ mod tests {
         assert_eq!(first.status(), crate::ServerStatus::Running);
         assert_eq!(fs::read_to_string(&path).unwrap(), initial);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn draining_shutdown_hook_cannot_remove_its_replacement() {
+        use std::sync::{OnceLock, Weak};
+
+        use supersocket_proto::TextPackage;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        fs::write(
+            &path,
+            r#"{"servers":[{"name":"first","server_type":"echo"}]}"#,
+        )
+        .unwrap();
+        let owner = Arc::new(OnceLock::<Weak<super::ServerHost>>::new());
+        let callback = owner.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", move || {
+                let callback = callback.clone();
+                let tx = tx.clone();
+                Server::builder(LineFilter::default).on_shutdown(move |info| {
+                    let callback = callback.clone();
+                    let tx = tx.clone();
+                    async move {
+                        if info.options().max_connections.is_none() {
+                            let host = callback.get().unwrap().upgrade().unwrap();
+                            tx.send(host.remove(info.name()).await).unwrap();
+                        }
+                    }
+                })
+            })
+            .start()
+            .await
+            .unwrap();
+        let host = Arc::new(host);
+        owner.set(Arc::downgrade(&host)).unwrap();
+        let (stream, client) = tokio::io::duplex(64);
+        host.get("first")
+            .unwrap()
+            .as_server::<TextPackage, ()>()
+            .unwrap()
+            .serve_connection(stream, crate::ConnectionInfo::default())
+            .unwrap();
+
+        let updated = host
+            .update("first", |config| config.options.max_connections = Some(10))
+            .await
+            .unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        drop(client);
+        let nested = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+
+        assert!(matches!(nested, Some(Err(super::BootstrapError::Busy))));
+        assert!(Arc::ptr_eq(&updated, &host.get("first").unwrap()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
         host.shutdown().await;
     }
 

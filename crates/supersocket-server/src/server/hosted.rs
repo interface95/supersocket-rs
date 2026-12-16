@@ -1,24 +1,47 @@
 //! Bound TCP and Unix sockets may pass to a replacement without closing the listening port.
 
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     sync::{Arc, Weak},
 };
 
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 
 #[cfg(unix)]
 use super::unix_socket_id;
-use super::{Bound, Endpoint};
+use super::{Admission, Bound, ConnectionLimit, Endpoint};
 use crate::{Error, ListenAddr, Server, SessionState};
 
 // Only listener tasks keep the sockets alive. Retained management handles cannot delay release.
 #[derive(Debug, Default)]
 pub(crate) struct SharedListeners {
     sockets: HashMap<ListenAddr, (Weak<Bound>, Weak<Endpoint>)>,
+    bindings: TaskTracker,
+}
+
+// Drop the socket before signalling release. A replacement sharing that socket owns a
+// separate binding, so its lifetime cannot hold up retirement of the old listener.
+struct Binding {
+    bound: Arc<Bound>,
+    _lease: TaskTrackerToken,
+}
+
+impl Borrow<Bound> for Binding {
+    fn borrow(&self) -> &Bound {
+        &self.bound
+    }
 }
 
 impl SharedListeners {
+    pub(crate) async fn released(&self) {
+        self.bindings.close();
+        self.bindings.wait().await;
+    }
+
     pub(crate) fn extend(&mut self, previous: &Self) {
         for (address, (socket, endpoint)) in &previous.sockets {
             // A manually stopped instance may still be listed after another took its port.
@@ -67,6 +90,27 @@ impl SharedListeners {
 }
 
 impl<P: Send + 'static, S: SessionState> Server<P, S> {
+    pub(crate) fn with_admission(mut self, admission: Arc<Admission>) -> Self {
+        let server = Arc::get_mut(&mut self.inner).expect("newly built server");
+        server.connection_limit = ConnectionLimit::Hosted(admission);
+        self
+    }
+
+    pub(crate) fn retire(&self) {
+        // Serialize with serve_connection so it cannot register after wait_drained returns.
+        // Listener tasks already own tracker tokens until they finish spawning connections.
+        {
+            let _lifecycle = self.inner.info.lifecycle.lock().unwrap();
+            self.inner.tracker.close();
+        }
+
+        self.inner.info.accepting.cancel();
+    }
+
+    pub(crate) async fn wait_drained(&self) {
+        self.inner.tracker.wait().await;
+    }
+
     pub(crate) async fn start_hosted(
         &self,
         available: &mut SharedListeners,
@@ -80,7 +124,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                     bound.local_addr()?,
                     (Arc::downgrade(&bound), Arc::downgrade(endpoint)),
                 );
-                Ok(bound)
+                Ok(Binding {
+                    bound,
+                    _lease: listeners.bindings.token(),
+                })
             },
             Some(activate),
         )?;
@@ -94,9 +141,15 @@ mod tests {
     use std::time::Duration;
 
     use supersocket_proto::{LineFilter, TextPackage};
-    use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
+        net::TcpStream,
+        sync::{Notify, mpsc},
+        time::timeout,
+    };
 
     use super::*;
+    use crate::{CloseReason, ConnectionInfo, ServerStatus};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -111,6 +164,169 @@ mod tests {
     async fn greeting(address: std::net::SocketAddr) -> u8 {
         let mut client = TcpStream::connect(address).await.unwrap();
         timeout(WAIT, client.read_u8()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retirement_drains_handshakes_idle_sessions_and_close_callbacks() {
+        let finish = Arc::new(Notify::new());
+        let resume = finish.clone();
+        let (closed, mut reasons) = mpsc::unbounded_channel();
+        let old = Server::builder(LineFilter::default)
+            .configure(|options| {
+                options.idle_session_timeout = Some(Duration::from_millis(40));
+                options.clear_idle_session_interval = Duration::from_millis(10);
+            })
+            .require_handshake()
+            .on_package(async |session, _| {
+                session.complete_handshake();
+                Ok(())
+            })
+            .on_connected(async |session| session.send(b"ok").await.unwrap())
+            .on_closed(move |_, reason| {
+                closed.send(reason).unwrap();
+                let resume = resume.clone();
+                async move { resume.notified().await }
+            })
+            .build()
+            .unwrap();
+        old.start().unwrap();
+        old.stop_accepting();
+        let (mut peer, stream) = duplex(32);
+        old.serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        assert_eq!(old.info().session_count(), 0);
+
+        old.retire();
+
+        assert_eq!(old.status(), ServerStatus::Draining);
+        assert!(matches!(
+            old.serve_connection(duplex(32).0, ConnectionInfo::default()),
+            Err(Error::NotRunning)
+        ));
+        tokio::select! {
+            biased;
+            () = old.wait_drained() => panic!("handshake still pending"),
+            result = peer.write_all(b"hello\r\n") => result.unwrap(),
+        }
+
+        let mut reply = [0; 2];
+        timeout(WAIT, peer.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"ok");
+        assert_eq!(
+            timeout(WAIT, reasons.recv()).await.unwrap(),
+            Some(CloseReason::Timeout)
+        );
+        assert_eq!(old.info().session_count(), 0);
+        tokio::select! {
+            biased;
+            () = old.wait_drained() => panic!("close callback still running"),
+            () = std::future::ready(()) => {}
+        }
+
+        finish.notify_one();
+        timeout(WAIT, old.wait_drained()).await.unwrap();
+        timeout(WAIT, old.shutdown()).await.unwrap();
+        assert_eq!(old.status(), ServerStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn retirement_preserves_an_accepted_stream_waiting_for_a_slot() {
+        use supersocket_connection::BoxStream;
+
+        struct Incoming(mpsc::Receiver<BoxStream>);
+
+        impl crate::Listener for Incoming {
+            fn local_addr(&self) -> ListenAddr {
+                ListenAddr::Other("memory".into())
+            }
+
+            async fn accept(&mut self) -> std::io::Result<Option<(BoxStream, ConnectionInfo)>> {
+                Ok(self
+                    .0
+                    .recv()
+                    .await
+                    .map(|stream| (stream, ConnectionInfo::default())))
+            }
+        }
+
+        for raise_limit in [false, true] {
+            let (tx, rx) = mpsc::channel(1);
+            let admission = Arc::new(Admission::new(Some(1)));
+            let old = Server::builder(LineFilter::default)
+                .listen("127.0.0.1:0")
+                .listener(Incoming(rx))
+                .configure(|options| options.max_connections = Some(1))
+                .on_connected(async |session| session.send([42]).await.unwrap())
+                .build()
+                .unwrap()
+                .with_admission(admission.clone());
+            let slot = admission.try_acquire().unwrap();
+            let ready = CancellationToken::new();
+            ready.cancel();
+            let (addresses, listeners) = old
+                .start_hosted(&mut SharedListeners::default(), &ready)
+                .await
+                .unwrap();
+            let (mut peer, stream) = duplex(32);
+            tx.send(Box::new(stream)).await.unwrap();
+
+            // The one-slot channel has room again only after the listener accepted the stream.
+            drop(timeout(WAIT, tx.reserve()).await.unwrap().unwrap());
+
+            old.retire();
+            timeout(WAIT, tx.closed()).await.unwrap();
+            timeout(WAIT, listeners.released()).await.unwrap();
+            let rebound = std::net::TcpListener::bind(addresses[0].tcp().unwrap()).unwrap();
+            assert_eq!(rebound.local_addr().unwrap(), addresses[0].tcp().unwrap());
+            if raise_limit {
+                admission.set_max(Some(2));
+                assert_eq!(timeout(WAIT, peer.read_u8()).await.unwrap().unwrap(), 42);
+            }
+
+            timeout(WAIT, old.shutdown()).await.unwrap();
+            assert_eq!(
+                timeout(WAIT, peer.read(&mut [0])).await.unwrap().unwrap(),
+                0
+            );
+            drop(slot);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_connections_count_towards_the_replacement_limit() {
+        let admission = Arc::new(Admission::default());
+        let old = Server::builder(LineFilter::default)
+            .build()
+            .unwrap()
+            .with_admission(admission.clone());
+        let new = Server::builder(LineFilter::default)
+            .configure(|options| options.max_connections = Some(1))
+            .build()
+            .unwrap()
+            .with_admission(admission.clone());
+        old.start().unwrap();
+        let (peer, stream) = duplex(32);
+        old.serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+
+        old.retire();
+        admission.set_max(Some(1));
+        new.start().unwrap();
+
+        assert!(matches!(
+            new.serve_connection(duplex(32).0, ConnectionInfo::default()),
+            Err(Error::ConnectionLimit)
+        ));
+        drop(peer);
+        timeout(WAIT, old.wait_drained()).await.unwrap();
+        let (_peer, stream) = duplex(32);
+        new.serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        old.shutdown().await;
+        timeout(WAIT, new.shutdown()).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

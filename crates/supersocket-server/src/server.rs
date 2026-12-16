@@ -6,7 +6,7 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
@@ -29,6 +29,11 @@ use crate::{
     scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
 };
+
+mod admission;
+#[cfg(feature = "config")]
+pub(crate) use admission::Admission;
+pub(crate) use admission::Permit;
 
 #[cfg(feature = "config")]
 mod hosted;
@@ -733,11 +738,12 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 scheduler: self.scheduler,
                 session_factory: self.session_factory,
                 endpoints,
-                connection_limit,
+                connection_limit: ConnectionLimit::Standalone(connection_limit),
                 next_session_id: AtomicU64::new(1),
                 stopped: CancellationToken::new(),
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
+                idle_scan: OnceLock::new(),
             }),
         })
     }
@@ -799,6 +805,12 @@ enum Lifecycle {
     Stopped,
 }
 
+enum ConnectionLimit {
+    Standalone(Option<Arc<Semaphore>>),
+    #[cfg(feature = "config")]
+    Hosted(Arc<Admission>),
+}
+
 pub(crate) struct ServerInner<P, S> {
     pub(crate) info: Arc<ServerInfo<S>>,
     pub(crate) filter_factory: Box<dyn FilterFactory<P>>,
@@ -817,12 +829,15 @@ pub(crate) struct ServerInner<P, S> {
     pub(crate) session_factory: SessionFactory<S>,
     /// The listeners of the options: TCP and Unix sockets.
     endpoints: Vec<Arc<Endpoint>>,
-    connection_limit: Option<Arc<Semaphore>>,
-    pub(crate) next_session_id: AtomicU64,
+    connection_limit: ConnectionLimit,
+    next_session_id: AtomicU64,
     stopped: CancellationToken,
     ready: CancellationToken,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tracker: TaskTracker,
+    // The idle scanner must run while a replaced server drains, but cannot itself keep
+    // the drain open. Shutdown waits for it separately before finalizing middleware.
+    idle_scan: OnceLock<TaskTracker>,
 }
 
 impl<P, S> ServerInner<P, S> {
@@ -1330,7 +1345,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         if let Some(timeout) = server.info.options.idle_session_timeout {
             server
-                .tracker
+                .idle_scan
+                .get_or_init(TaskTracker::new)
                 .spawn(clear_idle_sessions(server.clone(), timeout));
         }
 
@@ -1379,10 +1395,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// a Unix socket, stdin and stdout joined with `tokio::io::join`, a connection an HTTP server
     /// upgraded, or an in-memory pipe in a test. The session is like any other: the accept hook
     /// and middleware see it, stream layers wrap it, it joins the session container, and shutting
-    /// down closes it. `connection` tells its addresses. Fails with [`Error::NotRunning`] until
-    /// [`start`](Self::start) succeeds and once [`shutdown`](Self::shutdown) begins, and with
-    /// [`Error::ConnectionLimit`] at [`max_connections`](ServerOptions::max_connections). Must be
-    /// called from within a Tokio runtime.
+    /// down closes it. `connection` tells its addresses. Must be called from a Tokio runtime.
+    /// Returns [`Error::NotRunning`] before [`start`](Self::start) succeeds, after a host replaces
+    /// this instance, or once [`shutdown`](Self::shutdown) begins. At the
+    /// [`max_connections`](ServerOptions::max_connections) limit, returns [`Error::ConnectionLimit`].
     pub fn serve_connection(
         &self,
         stream: impl Stream,
@@ -1429,18 +1445,22 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     ) -> Result<(), Error> {
         let server = &self.inner;
         let lifecycle = server.info.lifecycle.lock().unwrap();
-        if !matches!(*lifecycle, Lifecycle::Running) {
+        if !matches!(*lifecycle, Lifecycle::Running) || server.tracker.is_closed() {
             return Err(Error::NotRunning);
         }
 
         let permit = match &server.connection_limit {
-            Some(limit) => Some(
+            ConnectionLimit::Standalone(None) => None,
+            ConnectionLimit::Standalone(Some(limit)) => Some(Permit::standalone(
                 limit
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| Error::ConnectionLimit)?,
-            ),
-            None => None,
+            )),
+            #[cfg(feature = "config")]
+            ConnectionLimit::Hosted(admission) => {
+                Some(admission.try_acquire().ok_or(Error::ConnectionLimit)?)
+            }
         };
 
         // Register before shutdown can close the tracker. Spawn outside the lock.
@@ -1493,6 +1513,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         // Drop any listeners of an idle server outside the lock, before other waiters finish.
         drop(previous);
         server.tracker.wait().await;
+        if let Some(scan) = server.idle_scan.get() {
+            scan.close();
+            scan.wait().await;
+        }
 
         // Any waiter can finish shutdown if an earlier waiter was cancelled.
         let finalize = {
@@ -1520,7 +1544,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             let owner = self.clone();
             tokio::spawn(async move {
                 let server = &owner.inner;
-                run_hooks(server.on_shutdown.iter().rev(), &server.info).await;
+                server.run_shutdown_hooks().await;
                 owner.finish_shutdown();
             });
             server.stopped.cancelled().await;
@@ -1575,7 +1599,8 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
     bound: impl Borrow<Bound>,
     endpoint: Arc<Endpoint>,
 ) {
-    loop {
+    let mut listener = Some(bound);
+    while let Some(bound) = listener.as_ref() {
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => break,
@@ -1591,7 +1616,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
                 continue;
             }
         };
-        let Some(permit) = acquire_permit(&server).await else {
+        let Some(permit) = acquire_permit(&server, &mut listener).await else {
             break;
         };
         // The TLS handshake and session setup run in the connection's own task, so a slow
@@ -1641,10 +1666,11 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
 /// accepting.
 async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
-    mut listener: Box<dyn DynListener>,
+    listener: Box<dyn DynListener>,
     setup: Option<Arc<ListenerSetup>>,
 ) {
-    loop {
+    let mut incoming = Some(listener);
+    while let Some(listener) = incoming.as_mut() {
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => return,
@@ -1663,7 +1689,7 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
                 continue;
             }
         };
-        let Some(permit) = acquire_permit(&server).await else {
+        let Some(permit) = acquire_permit(&server, &mut incoming).await else {
             return;
         };
         server.tracker.spawn(connection::serve_stream(
@@ -1679,24 +1705,57 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
 
 /// Waits for a connection slot when there is a connection limit. Idle listeners must not reserve
 /// capacity: each one holds at most one accepted connection while waiting, and accepts no more
-/// until a session ends. `None` means the server stopped accepting meanwhile, which drops the
-/// connection too.
-async fn acquire_permit<P, S>(
+/// until a session ends. A replaced server gives up the listener but keeps an accepted stream.
+async fn acquire_permit<P, S, L>(
     server: &ServerInner<P, S>,
-) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
-    let Some(limit) = &server.connection_limit else {
-        // The listener can finish an accept while cancellation is already in progress.
-        return (!server.info.accepting.is_cancelled() && !server.shutdown.is_cancelled())
-            .then_some(None);
+    listener: &mut Option<L>,
+) -> Option<Option<Permit>> {
+    let permit = match &server.connection_limit {
+        ConnectionLimit::Standalone(None) => {
+            // The listener can finish an accept while cancellation is already in progress.
+            return (!server.info.accepting.is_cancelled() && !server.shutdown.is_cancelled())
+                .then_some(None);
+        }
+        ConnectionLimit::Standalone(Some(limit)) => {
+            wait_for_permit(server, listener, async {
+                let permit = limit.clone().acquire_owned().await;
+                Permit::standalone(permit.expect("the connection limit is never closed"))
+            })
+            .await
+        }
+        #[cfg(feature = "config")]
+        ConnectionLimit::Hosted(admission) => {
+            wait_for_permit(server, listener, admission.acquire()).await
+        }
     };
 
+    permit.map(Some)
+}
+
+async fn wait_for_permit<P, S, L>(
+    server: &ServerInner<P, S>,
+    listener: &mut Option<L>,
+    acquire: impl Future<Output = Permit>,
+) -> Option<Permit> {
+    tokio::pin!(acquire);
+    tokio::select! {
+        biased;
+        _ = server.shutdown.cancelled() => return None,
+        _ = server.info.accepting.cancelled() => {}
+        permit = &mut acquire => return Some(permit),
+    }
+
+    // Ordinary stop_accepting leaves the tracker open. A replacement retires the old
+    // tracker first, so its accepted connection can still take a shared slot later.
+    if !server.tracker.is_closed() {
+        return None;
+    }
+
+    drop(listener.take());
     tokio::select! {
         biased;
         _ = server.shutdown.cancelled() => None,
-        _ = server.info.accepting.cancelled() => None,
-        permit = limit.clone().acquire_owned() => {
-            Some(Some(permit.expect("the connection limit is never closed")))
-        }
+        permit = acquire => Some(permit),
     }
 }
 

@@ -8,6 +8,7 @@
 //!
 //! Connect a client to port 4040, then type `send "first" hello` in the server console.
 //! Try `update "first" max_connections 200` or `update "first" address 127.0.0.1:5050`.
+//! Existing clients keep their connections. Use the current name to send to both old and new clients.
 
 use std::io;
 
@@ -138,16 +139,22 @@ async fn execute(host: &ServerHost, line: &str) -> Result<(), BootstrapError> {
                 return Ok(());
             };
 
-            let echo = server
-                .as_server::<TextPackage, ()>()
-                .expect("registered echo");
             let message = format!("{text}\r\n");
-            let sessions = echo.info().sessions().all();
-            let queued = sessions
-                .iter()
-                .filter(|s| s.try_send(&message).is_ok())
-                .count();
-            println!("Queued for {queued}/{} sessions", sessions.len());
+            let mut queued = 0;
+            let mut total = 0;
+            for instance in std::iter::once(&server).chain(&server.draining()) {
+                let echo = instance
+                    .as_server::<TextPackage, ()>()
+                    .expect("registered echo");
+                let sessions = echo.info().sessions().all();
+                total += sessions.len();
+                queued += sessions
+                    .iter()
+                    .filter(|s| s.try_send(&message).is_ok())
+                    .count();
+            }
+
+            println!("Queued for {queued}/{total} sessions");
             return Ok(());
         }
         "drain" | "stop" => {
@@ -233,6 +240,66 @@ impl Update<'_> {
             Self::Name(name) => options.name = name.into(),
         }
     }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_reaches_current_and_draining_connections_once_after_rename() {
+    use std::{fs, time::Duration};
+
+    use tokio::time::timeout;
+
+    async fn connect(host: &ServerHost, name: &str) -> common::Client {
+        let server = host.get(name).unwrap();
+        let mut client = common::Client::connect(server.addresses()[0].tcp().unwrap()).await;
+        assert_eq!(client.line().await, "ready");
+        client
+    }
+
+    let path = std::env::temp_dir().join(format!("ss-console-{}.json", std::process::id()));
+    fs::write(&path, r#"{"servers":[]}"#).unwrap();
+    let host = Bootstrap::load_with_env(&path, "APP", [])
+        .unwrap()
+        .reload_interval(Duration::ZERO)
+        .register("echo", || {
+            Server::builder(LineFilter::default)
+                .on_connected(async |session| session.send("ready\r\n").await.unwrap())
+        })
+        .start()
+        .await
+        .unwrap();
+    let run = async |line: &str| {
+        timeout(common::WAIT, execute(&host, line))
+            .await
+            .unwrap()
+            .unwrap();
+    };
+
+    run(r#"add "first" 127.0.0.1:0"#).await;
+    let first = connect(&host, "first").await;
+    run(r#"update "first" max_connections 3"#).await;
+    let second = connect(&host, "first").await;
+    run(r#"update "first" name "first team""#).await;
+    fs::remove_file(path).unwrap();
+    let third = connect(&host, "first team").await;
+    let mut clients = [first, second, third];
+
+    run(r#"send "first team" hello"#).await;
+
+    assert_eq!(host.get("first team").unwrap().session_count(), 3);
+    for client in &mut clients {
+        assert_eq!(client.line().await, "hello");
+    }
+
+    run("stop first team").await;
+    for client in &mut clients {
+        client.expect_closed().await;
+    }
+
+    host.shutdown().await;
 }
 
 #[test]

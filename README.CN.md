@@ -888,8 +888,12 @@ signal?;
 用 `.reload_interval(Duration::from_secs(5))` 调整间隔，或用 `.reload_interval(Duration::ZERO)`
 只保留手动重载。编辑 `servers` 数组即可增加、修改或删除实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
 
-- 按名称匹配实例。仅调整顺序会保留连接，修改类型或选项会替换该实例并关闭它的旧会话。
-  用 `host.get(name)` 取得当前句柄，旧句柄始终指向原实例。
+- 文件重载按名称匹配实例。修改同名服务的选项或类型后，新连接使用新配置，已有连接继续沿用原来的协议、
+  处理逻辑和超时设置。旧实例停止接收新连接，最后一条连接结束后自动关闭。仅调整顺序不会替换实例。
+- 在文件里删除服务会关闭它的所有连接。直接修改文件中的名称会被视为删除旧服务并新增服务。
+  需要保留连接时，请用 `host.update` 重命名。
+- 新旧连接共用 `max_connections` 额度。调低上限不会踢掉已有客户端。连接数降到新上限以下后，
+  等待名额的连接才会开始处理。
 - 新服务全部就绪后才接收连接。启动回调应避免等待新监听端口响应。文件无效、类型未注册或端口被占用时，
   保持原服务运行。修正文件即可恢复，也可调用 `host.reload().await?` 重试同一份配置。
 - 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog` 或 TCP 套接字缓冲区大小需要先释放再绑定。
@@ -905,8 +909,7 @@ signal?;
 
 `host.update` 按当前名称查找实例，把生效配置的副本交给闭包。可在一次调用中修改多个选项，也可通过
 `config.options.name` 重命名，或通过 `config.server_type` 切换到另一个已注册的类型。
-有实际变化时会替换该实例并关闭它的旧连接，其他实例不受影响。配置不变时，直接返回原句柄并跳过文件写入。
-更新会等待旧会话退出。如果从该服务的会话回调发起更新，请将请求交给独立管理任务并让回调返回，避免相互等待。
+更新不会等待旧连接断开。配置不变时，直接返回原句柄并跳过文件写入。
 
 ```rust
 let first = host.update("first", |config| {
@@ -915,6 +918,12 @@ let first = host.update("first", |config| {
 }).await?;
 assert_eq!(first.options().max_connections, Some(200));
 ```
+
+用 `host.get(name)` 取得当前实例。`first.session_count()` 统计新旧实例的所有在线会话。
+`first.as_server::<TextPackage, ()>()` 只访问当前实例，`first.draining()` 可列出仍在处理旧连接或执行关闭回调的实例。
+如果需要立即停用旧协议或旧安全设置，可以逐个调用旧实例的 `shutdown().await`。
+对当前实例调用 `shutdown().await` 或删除该服务会关闭它的新旧连接。请在独立管理任务中执行这些操作，
+避免会话回调等待自身退出。
 
 也可以在运行时添加和删除实例。
 
@@ -942,6 +951,7 @@ update "first" max_connections none
 update "first" name primary
 ```
 
+`send "primary" hello` 会同时推送给改名前后连接的客户端。
 `drain`、`stop` 和 `quit` 只影响运行状态，不会删除文件中的配置。
 
 ```sh

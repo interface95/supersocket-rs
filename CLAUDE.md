@@ -203,6 +203,11 @@ deserializers that accept numbers as strings and durations as `"30s"`. `TlsOptio
 accepts an explicit TOML or JSON file. `bootstrap/host.rs` reconciles named servers, keeping
 unchanged instances alive. `server/hosted.rs` hands bound TCP and Unix listeners to replacements.
 Only the active generation accepts connections until replacement startup hooks finish.
+On replacement, old instances stop accepting and serve existing connections until they drain.
+`server/admission.rs` shares connection counts and session IDs across replacements. The connection
+tracker includes handshakes and close callbacks. The idle scanner runs separately until shutdown.
+Wait for obsolete listening sockets to be released, without waiting for established connections.
+Explicit removal and shutdown include every draining instance of that service.
 For runtime additions, edits and removals, `config/edit.rs` edits the original entries before
 environment overrides. `ServerHost::update` compares the effective options before and after the
 callback and applies only changed fields to the raw entry, including nested listener fields.

@@ -1,6 +1,12 @@
 mod host;
 
-use std::{any::Any, fmt, path::Path, time::Duration};
+use std::{
+    any::Any,
+    fmt,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -8,7 +14,7 @@ use crate::{
     BoxFuture, ConfigError, Error, ListenAddr, Server, ServerBuilder, ServerOptions, ServerStatus,
     SessionState,
     config::{ConfigSource, ServerConfig, utf8_env_vars},
-    server::SharedListeners,
+    server::{Admission, SharedListeners},
 };
 
 pub use host::ServerHost;
@@ -91,7 +97,8 @@ pub enum BootstrapError {
     },
 }
 
-type Factory = Box<dyn Fn(ServerOptions) -> Result<Box<dyn DynServer>, Error> + Send + Sync>;
+type Factory =
+    Box<dyn Fn(ServerOptions, Arc<Admission>) -> Result<Box<dyn DynServer>, Error> + Send + Sync>;
 
 /// Starts named servers from one TOML or JSON file. The application registers the available
 /// server types and the file selects a type and supplies [`ServerOptions`] for each instance.
@@ -200,7 +207,10 @@ impl Bootstrap {
     ) -> Self {
         self.factories.push((
             server_type.into(),
-            Box::new(move |options| Ok(Box::new(factory().options(options).build()?))),
+            Box::new(move |options, admission| {
+                let server = factory().options(options).build()?;
+                Ok(Box::new(server.with_admission(admission)))
+            }),
         ));
         self
     }
@@ -216,13 +226,17 @@ impl Bootstrap {
     }
 }
 
-/// A named server in a [`ServerHost`]. Operations affect only this instance.
+/// A named server in a [`ServerHost`]. A replacement accepts new connections while its
+/// [`draining`](Self::draining) predecessors serve their existing connections.
 #[derive(Debug)]
 pub struct HostedServer {
     server_type: String,
     addresses: Vec<ListenAddr>,
     listeners: SharedListeners,
     inner: Box<dyn DynServer>,
+    admission: Arc<Admission>,
+    // Only the current instance owns this index. Drain tasks keep their own instances alive.
+    draining: Mutex<Vec<Weak<HostedServer>>>,
 }
 
 impl HostedServer {
@@ -258,13 +272,31 @@ impl HostedServer {
         self.inner.status()
     }
 
-    /// The current number of connected sessions.
+    /// Connected sessions, including those still served by older instances.
     pub fn session_count(&self) -> usize {
         self.inner.session_count()
+            + self
+                .draining()
+                .iter()
+                .map(|server| server.inner.session_count())
+                .sum::<usize>()
+    }
+
+    /// Older instances still finishing their connections or shutdown hooks. The list is flat,
+    /// including across multiple updates or a rename. Stopped instances are omitted.
+    pub fn draining(&self) -> Vec<Arc<HostedServer>> {
+        self.draining
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|server| server.status() != ServerStatus::Stopped)
+            .collect()
     }
 
     /// Borrows the underlying server if both package type `P` and session state `S` match.
-    /// Use [`Server::info`] on the result to access typed sessions and application services.
+    /// [`Server::info`] exposes only this instance's typed sessions and application services.
+    /// Use [`draining`](Self::draining) to access the sessions of earlier instances.
     pub fn as_server<P: 'static, S: 'static>(&self) -> Option<&Server<P, S>> {
         self.inner.as_any().downcast_ref()
     }
@@ -274,9 +306,9 @@ impl HostedServer {
         self.inner.stop_accepting();
     }
 
-    /// Closes sessions and waits for shutdown to finish.
+    /// Closes sessions and waits for shutdown, including older instances still draining.
     pub async fn shutdown(&self) {
-        self.inner.shutdown().await;
+        host::shutdown_all([self]).await;
     }
 }
 
@@ -292,6 +324,8 @@ trait DynServer: fmt::Debug + Send + Sync {
         activate: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<(Vec<ListenAddr>, SharedListeners), Error>>;
     fn stop_accepting(&self);
+    fn retire(&self);
+    fn wait_drained(&self) -> BoxFuture<'_, ()>;
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
 
@@ -322,6 +356,14 @@ impl<P: Send + 'static, S: SessionState> DynServer for Server<P, S> {
 
     fn stop_accepting(&self) {
         Server::stop_accepting(self);
+    }
+
+    fn retire(&self) {
+        Server::retire(self);
+    }
+
+    fn wait_drained(&self) -> BoxFuture<'_, ()> {
+        Box::pin(Server::wait_drained(self))
     }
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {

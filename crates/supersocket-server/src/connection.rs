@@ -1,7 +1,7 @@
 use std::{
     future::{Future, poll_fn},
     pin::pin,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     task::Poll,
 };
 
@@ -13,7 +13,6 @@ use supersocket_proto::BoxFilter;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::OwnedSemaphorePermit,
     task::JoinSet,
     time::Instant,
 };
@@ -25,7 +24,9 @@ use crate::{
     options::{PackageHandling, checked_deadline},
     proxy_protocol,
     scheduler::DynPackageHandlingScheduler,
-    server::{Endpoint, ErrorAction, ErrorHandler, PackageError, ServerInner, handle_with_limit},
+    server::{
+        Endpoint, ErrorAction, ErrorHandler, PackageError, Permit, ServerInner, handle_with_limit,
+    },
     session::{CloseReason, ConnectionInfo, Session, SessionState},
 };
 
@@ -51,7 +52,7 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     stream: TcpStream,
     listener: Arc<Endpoint>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 ) {
     let Some((id, span, connection, deadline)) = accept(&server, &stream, &listener) else {
         return;
@@ -103,7 +104,7 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     stream: TcpStream,
     listener: Arc<Endpoint>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 ) {
     let Some((id, span, connection, deadline)) = accept(&server, &stream, &listener) else {
         return;
@@ -168,7 +169,7 @@ pub(crate) async fn serve_layered_tcp<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     stream: TcpStream,
     listener: Arc<Endpoint>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 ) {
     let Some((id, span, connection, deadline)) = accept(&server, &stream, &listener) else {
         return;
@@ -188,9 +189,9 @@ pub(crate) async fn serve_unix<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     stream: tokio::net::UnixStream,
     listener: Arc<Endpoint>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 ) {
-    let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let id = server.next_session_id();
     let span = tracing::debug_span!("session", id, remote = tracing::field::Empty);
     let Some(deadline) = handshake_deadline(&server) else {
         return;
@@ -282,9 +283,9 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
     connection: ConnectionInfo,
     setup: Option<Arc<ListenerSetup>>,
     initial: InitialInput<P>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 ) {
-    let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let id = server.next_session_id();
     let span = tracing::debug_span!("session", id, remote = %connection.remote_addr);
     let Some(deadline) = handshake_deadline(&server) else {
         return;
@@ -435,7 +436,7 @@ fn accept<P, S>(
             return None;
         }
     }
-    let id = server.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let id = server.next_session_id();
     let span = tracing::debug_span!("session", id, remote = %remote_addr);
     let deadline = handshake_deadline(server)?;
     Some((

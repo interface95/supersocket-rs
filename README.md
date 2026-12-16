@@ -995,9 +995,14 @@ to change the interval or `.reload_interval(Duration::ZERO)` for manual reloads 
 Edit the `servers` array to add, update or remove instances. Use `servers = []` or `{"servers":[]}`
 to stop all instances while continuing to watch the file.
 
-- Instances match by name. Reordering keeps sessions alive. Changing the type or options replaces
-  the instance and closes its old sessions. Call `host.get(name)` for the current instance.
-  Older handles still refer to their original instance.
+- Reloads match instances by name. After a change of options or type, new connections use
+  the new configuration. Existing connections keep their protocol, handlers and timeouts.
+  The old instance stops accepting and shuts down after its last connection finishes.
+  Reordering entries keeps the same instances.
+- Removing a name from the file closes all its connections. Editing a name in the file counts as
+  removing the old service and adding a new one. Use `host.update` to rename without disconnecting.
+- Old and new connections share the same `max_connections` limit. Lowering it lets existing
+  connections continue. Waiting peers are admitted once the count falls below the new limit.
 - New listeners accept after all replacements are ready. Startup hooks should avoid waiting
   for a reply from a new listener. Invalid files, unknown types and bind failures leave the
   old servers running. Edit the file or call `host.reload().await?` to retry a rejected update.
@@ -1018,12 +1023,8 @@ rejected. On `BootstrapError::Busy`, retry when the current update finishes. Bot
 
 `host.update` finds the instance by its current name and passes a copy of its effective settings
 to the closure. Change multiple options at once, rename it with `config.options.name` or switch
-to another registered type with `config.server_type`. An actual change replaces that instance and
-closes its old connections. Other instances keep running. A no-op returns the same handle and
-skips writing the file.
-
-An update waits for old sessions to finish. A session callback that needs to update its own
-server should send the request to a separate management task and return without waiting.
+to another registered type with `config.server_type`. The update returns without waiting for
+old clients to disconnect. A no-op returns the same handle and skips writing the file.
 
 ```rust
 let first = host.update("first", |config| {
@@ -1032,6 +1033,14 @@ let first = host.update("first", |config| {
 }).await?;
 assert_eq!(first.options().max_connections, Some(200));
 ```
+
+Use `host.get(name)` for the current instance. Its `session_count()` includes all connected
+sessions. `first.as_server::<TextPackage, ()>()` accesses only the current instance. Use
+`first.draining()` to find older instances still serving clients or running shutdown hooks.
+To retire an old protocol or security setting immediately, call `shutdown().await` on each
+older instance. Shutting down the current instance or removing the service closes all its
+connections. Dispatch those operations to a management task so a session callback never waits
+for its own session to close.
 
 You can also add and remove instances at runtime.
 
@@ -1061,6 +1070,7 @@ update "first" max_connections none
 update "first" name primary
 ```
 
+`send "primary" hello` reaches clients that connected both before and after the rename.
 `drain`, `stop` and `quit` affect running instances only and leave their file entries intact.
 
 ```sh
