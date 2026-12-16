@@ -24,7 +24,7 @@ use tokio::{
 use super::*;
 use crate::{
     Detached, Detaching, SessionStatus,
-    worker_pool::{TestHooks, WorkerFault, WorkerPool},
+    worker_pool::{TestHooks, WorkerFault, WorkerPool, WorkerPoolError},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1540,4 +1540,213 @@ async fn hot_reload_generations_share_worker_pool() {
 
     let exited = expect_all_exits(&mut exit_rx, 2).await;
     assert_eq!(exited, HashSet::from([0, 1]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_task_awaiting_shutdown_resumes_after_the_last_pool_handle_is_dropped() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    server.start().expect("server starts");
+
+    let (go_tx, go_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel();
+    let waiter = server.clone();
+    pool.spawn_on(0, async move {
+        let _ = go_rx.await;
+        waiter.shutdown().await;
+        let _ = done_tx.send(waiter.status());
+    })
+    .expect("spawn_on succeeds");
+
+    // From here on the server holds the only pool handle and the only lease, so finishing the
+    // shutdown is what lets the workers stop.
+    drop(pool);
+    drop(server);
+    go_tx.send(()).expect("the waiter is alive");
+
+    let status = timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the waiter never resumed")
+        .expect("the worker dropped the task that awaited shutdown");
+    assert_eq!(status, ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_failure_finishes_a_shutdown_whose_only_waiter_was_cancelled() {
+    let (fault_tx, fault_rx) = oneshot::channel();
+    let mut faults = HashMap::new();
+    faults.insert(1, WorkerFault::EarlyReturn(fault_rx));
+    let (pool, _exit_rx) = build_tracked_pool(
+        2,
+        TestHooks {
+            faults: Mutex::new(faults),
+            ..Default::default()
+        },
+    );
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    server.start().expect("server starts");
+
+    // The only caller of shutdown gives up while the server drains. The token keeps the drain
+    // open for the first poll, whatever the accept loop does meanwhile.
+    let draining = server.inner.tracker.token();
+    {
+        let mut shutdown = pin!(server.shutdown());
+        let first = poll_fn(|cx| Poll::Ready(shutdown.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "shutdown finished on its first poll");
+    }
+
+    drop(draining);
+    timeout(TIMEOUT, server.inner.tracker.wait())
+        .await
+        .expect("the server did not drain");
+    assert_eq!(server.status(), ServerStatus::Stopping);
+
+    fault_tx.send(()).expect("worker 1 waits for its fault");
+    timeout(TIMEOUT, pool.failed())
+        .await
+        .expect("the pool did not report the failure");
+
+    timeout(TIMEOUT, server.inner.stopped.cancelled())
+        .await
+        .expect("nobody finished the shutdown after the worker failed");
+    assert_eq!(server.status(), ServerStatus::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_start_runtime_closes_sessions_on_workers() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let starter = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .on_package(|session, package: TextPackage| async move {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+        .build()
+        .expect("server builds");
+    let addr = {
+        let _starter = starter.enter();
+        server.start().expect("server starts")[0]
+            .tcp()
+            .expect("tcp addr")
+    };
+    let mut client = timeout(TIMEOUT, TcpStream::connect(addr))
+        .await
+        .expect("connect timeout")
+        .expect("connect");
+    assert_eq!(send_and_read_line(&mut client, "hello\r\n").await, "hello");
+
+    // The application loses the runtime that started the server, and its handle to the server.
+    drop(server);
+    starter.shutdown_background();
+
+    let mut rest = Vec::new();
+    let _ = timeout(TIMEOUT, client.read_to_end(&mut rest))
+        .await
+        .expect("the session on the worker was left open");
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("an idle session kept the pool alive")
+        .expect("pool shutdown succeeds");
+}
+
+struct ClosePoolOnStart {
+    pool: WorkerPool,
+    shut_down: Arc<AtomicBool>,
+}
+
+impl Middleware for ClosePoolOnStart {
+    fn start(&self, _server: &ServerInfo) -> HandlerResult {
+        self.pool.close();
+        Ok(())
+    }
+
+    fn shutdown(&self, _server: &ServerInfo) {
+        self.shut_down.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_pool_during_startup_fails_start_and_rolls_back() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let shut_down = Arc::new(AtomicBool::new(false));
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .middleware(ClosePoolOnStart {
+            pool: pool.clone(),
+            shut_down: Arc::clone(&shut_down),
+        })
+        .build()
+        .expect("server builds");
+
+    let started = server.start();
+
+    assert!(
+        matches!(started, Err(Error::WorkerPool(WorkerPoolError::Closed))),
+        "a pool closed during startup must fail start, got {started:?}"
+    );
+    assert_eq!(server.status(), ServerStatus::Idle);
+    assert!(
+        shut_down.load(Ordering::SeqCst),
+        "the middleware that had started was not rolled back"
+    );
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("the failed start kept a lease")
+        .expect("pool shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_still_finishes_after_the_start_runtime_is_gone() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let starter = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    let addr = {
+        let _starter = starter.enter();
+        server.start().expect("server starts")[0]
+            .tcp()
+            .expect("tcp addr")
+    };
+    let mut client = timeout(TIMEOUT, TcpStream::connect(addr))
+        .await
+        .expect("connect timeout")
+        .expect("connect");
+
+    starter.shutdown_background();
+    let mut rest = Vec::new();
+    let _ = timeout(TIMEOUT, client.read_to_end(&mut rest))
+        .await
+        .expect("the session on the worker was left open");
+    timeout(TIMEOUT, server.shutdown())
+        .await
+        .expect("shutdown waited for the runtime that is gone");
+
+    assert_eq!(server.status(), ServerStatus::Stopped);
+    assert_eq!(server.info().session_count(), 0);
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("the stopped server kept the pool alive")
+        .expect("pool shutdown succeeds");
 }

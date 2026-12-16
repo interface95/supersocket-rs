@@ -42,25 +42,17 @@ fn poll_accept_tcp_on(
 /// Accepts one connection on `listener`, which stays registered with the runtime polling this
 /// future, and registers the accepted stream with the next worker's I/O driver in `pool`.
 ///
-/// The worker index is read before each poll and the round-robin position advances only when a
-/// connection is accepted. The [`Handle::enter`] guard lives strictly inside the synchronous
-/// [`poll_fn`] closure and can never be held across an `.await`.
+/// The pool offers its next worker to each poll and gives the turn away only when a connection
+/// is accepted, both under one lock ([`WorkerPool::poll_next_worker`]): listeners polled at the
+/// same time never put two connections on the same turn. The [`Handle::enter`] guard lives
+/// strictly inside the synchronous [`poll_fn`] closure and can never be held across an `.await`.
 pub(crate) async fn accept_tcp_on_pool(
     listener: &TcpListener,
     pool: &WorkerPool,
 ) -> io::Result<(TcpStream, SocketAddr, usize)> {
-    poll_fn(|cx| {
-        let worker = pool.peek_worker();
-        match poll_accept_tcp_on(listener, pool.handle(worker), cx) {
-            Poll::Ready(Ok((stream, addr))) => {
-                pool.advance_worker();
-                Poll::Ready(Ok((stream, addr, worker)))
-            }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await
+    poll_fn(|cx| pool.poll_next_worker(|_, worker| poll_accept_tcp_on(listener, worker, cx)))
+        .await
+        .map(|((stream, addr), worker)| (stream, addr, worker))
 }
 
 /// Accepts one connection on `listener`, which stays registered with the runtime polling this
@@ -137,26 +129,18 @@ fn poll_accept_unix_on(
 /// runtime polling this future, and registers the accepted stream with the next worker's I/O
 /// driver in `pool`.
 ///
-/// The worker index is read before each poll and the round-robin position advances only when a
-/// connection is accepted. The [`Handle::enter`] guard lives strictly inside the synchronous
-/// [`poll_fn`] closure and can never be held across an `.await`.
+/// The pool offers its next worker to each poll and gives the turn away only when a connection
+/// is accepted, both under one lock ([`WorkerPool::poll_next_worker`]): listeners polled at the
+/// same time never put two connections on the same turn. The [`Handle::enter`] guard lives
+/// strictly inside the synchronous [`poll_fn`] closure and can never be held across an `.await`.
 #[cfg(unix)]
 pub(crate) async fn accept_unix_on_pool(
     listener: &UnixListener,
     pool: &WorkerPool,
 ) -> io::Result<(UnixStream, UnixSocketAddr, usize)> {
-    poll_fn(|cx| {
-        let worker = pool.peek_worker();
-        match poll_accept_unix_on(listener, pool.handle(worker), cx) {
-            Poll::Ready(Ok((stream, addr))) => {
-                pool.advance_worker();
-                Poll::Ready(Ok((stream, addr, worker)))
-            }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await
+    poll_fn(|cx| pool.poll_next_worker(|_, worker| poll_accept_unix_on(listener, worker, cx)))
+        .await
+        .map(|((stream, addr), worker)| (stream, addr, worker))
 }
 
 /// Accepts one Unix domain socket connection on `listener`, which stays registered with the

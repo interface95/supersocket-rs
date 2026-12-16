@@ -7,10 +7,11 @@ use std::{
     io,
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    task::Poll,
     thread,
 };
 
@@ -44,6 +45,8 @@ thread_local! {
 ///   `tokio::task::block_in_place`; calling it from a worker task will panic.
 /// - **Extra OS threads:** the pool spawns its own dedicated OS threads in addition to whatever
 ///   threads the caller's own Tokio runtime already runs.
+/// - **Tasks started by handlers stay on the worker:** `tokio::spawn` inside a handler starts the
+///   task on that worker's runtime, and the task is dropped when the workers stop.
 ///
 /// # Lifetime and shutdown
 ///
@@ -128,18 +131,46 @@ impl WorkerPool {
         self.inner.shared.failed.cancelled().await;
     }
 
+    /// Takes the next worker in round-robin order.
     pub(crate) fn next_worker(&self) -> usize {
-        self.inner.next_worker.fetch_add(1, Ordering::Relaxed) % self.inner.handles.len()
+        let mut next = self.lock_next_worker();
+        let worker = *next;
+        *next = (worker + 1) % self.inner.handles.len();
+        worker
     }
 
-    pub(crate) fn peek_worker(&self) -> usize {
-        self.inner.next_worker.load(Ordering::Relaxed) % self.inner.handles.len()
+    /// Offers the next worker in round-robin order to `poll` and takes it only if `poll`
+    /// accepted a connection.
+    ///
+    /// A socket accepted inside a worker's runtime context belongs to that worker from then
+    /// on, so the choice and the accept must be one step: `poll` runs under the lock that
+    /// orders the workers. Listeners polled at the same time therefore never give two
+    /// connections the same turn. `poll` must not block: it is one non-blocking accept.
+    pub(crate) fn poll_next_worker<T>(
+        &self,
+        poll: impl FnOnce(usize, &Handle) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<(T, usize)>> {
+        let mut next = self.lock_next_worker();
+        let worker = *next;
+        match poll(worker, &self.inner.handles[worker]) {
+            Poll::Ready(Ok(value)) => {
+                *next = (worker + 1) % self.inner.handles.len();
+                Poll::Ready(Ok((value, worker)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    pub(crate) fn advance_worker(&self) {
-        self.inner.next_worker.fetch_add(1, Ordering::Relaxed);
+    fn lock_next_worker(&self) -> MutexGuard<'_, usize> {
+        // The guarded index is always a valid worker, even if `poll` panicked under the lock.
+        self.inner
+            .next_worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub(crate) fn handle(&self, worker: usize) -> &Handle {
         &self.inner.handles[worker]
     }
@@ -153,25 +184,10 @@ impl WorkerPool {
         F: Future<Output = ()> + Send + 'static,
     {
         let handle = &self.inner.handles[worker];
-        let admission = {
-            let state = self
-                .inner
-                .shared
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                Err(WorkerPoolError::Closed)
-            } else if state.failed {
-                Err(WorkerPoolError::Failed)
-            } else {
-                Ok(())
-            }
-        };
 
         // Drop `task` only after releasing `lifecycle` so a task holding a `WorkerPool` or `Lease`
         // cannot re-enter the mutex on rejection or on a closed runtime handle.
-        if let Err(err) = admission {
+        if let Err(err) = self.check_usable() {
             drop(task);
             return Err(err);
         }
@@ -182,6 +198,25 @@ impl WorkerPool {
 
     pub(crate) fn lease(&self) -> Result<Lease, WorkerPoolError> {
         Lease::try_acquire(Arc::clone(&self.inner.shared))
+    }
+
+    /// Whether [`spawn_on`](Self::spawn_on) would accept a task right now.
+    pub(crate) fn check_usable(&self) -> Result<(), WorkerPoolError> {
+        let state = self
+            .inner
+            .shared
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(WorkerPoolError::Closed);
+        }
+
+        if state.failed {
+            return Err(WorkerPoolError::Failed);
+        }
+
+        Ok(())
     }
 
     pub(crate) fn current_worker(&self) -> Option<usize> {
@@ -400,7 +435,7 @@ impl WorkerPoolBuilder {
             inner: Arc::new(Inner {
                 shared,
                 handles: handles.into_boxed_slice(),
-                next_worker: AtomicUsize::new(0),
+                next_worker: Mutex::new(0),
             }),
         })
     }
@@ -509,7 +544,7 @@ impl Drop for Lease {
 struct Inner {
     shared: Arc<Shared>,
     handles: Box<[Handle]>,
-    next_worker: AtomicUsize,
+    next_worker: Mutex<usize>,
 }
 
 impl Drop for Inner {

@@ -3,7 +3,7 @@ use std::{
     future::poll_fn,
     pin::pin,
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -1165,4 +1165,75 @@ async fn poll_fn_sanity_check_for_failed_and_shutdown_futures() {
         .await
         .expect("timed out shutting down pool")
         .expect("shutdown succeeds");
+}
+
+#[test]
+fn a_worker_is_taken_only_when_a_connection_was_accepted() {
+    let pool = WorkerPool::new(3).expect("pool builds");
+
+    let waiting = pool.poll_next_worker(|worker, _| {
+        assert_eq!(worker, 0);
+        Poll::<io::Result<()>>::Pending
+    });
+    let failed = pool.poll_next_worker(|worker, _| {
+        assert_eq!(worker, 0);
+        Poll::Ready(Err::<(), _>(io::Error::other("accept failed")))
+    });
+    let accepted = pool.poll_next_worker(|_, _| Poll::Ready(Ok(())));
+
+    assert!(waiting.is_pending());
+    assert!(matches!(failed, Poll::Ready(Err(_))));
+    assert!(matches!(accepted, Poll::Ready(Ok(((), 0)))));
+    assert_eq!(pool.next_worker(), 1);
+    assert!(matches!(
+        pool.poll_next_worker(|_, _| Poll::Ready(Ok(()))),
+        Poll::Ready(Ok(((), 2)))
+    ));
+    assert_eq!(pool.next_worker(), 0);
+}
+
+#[test]
+fn listeners_accepting_at_the_same_time_take_each_worker_equally_often() {
+    const WORKERS: usize = 4;
+    const LISTENERS: usize = 8;
+    const CONNECTIONS: usize = 20_000;
+
+    let pool = WorkerPool::new(WORKERS).expect("pool builds");
+    let start = Arc::new(Barrier::new(LISTENERS));
+    let listeners: Vec<_> = (0..LISTENERS)
+        .map(|listener| {
+            let pool = pool.clone();
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                let mut taken = [0usize; WORKERS];
+                start.wait();
+                for connection in 0..CONNECTIONS {
+                    // Half of the listeners use the hand-off that takes a worker directly.
+                    let worker = if listener % 2 == 0 {
+                        let Poll::Ready(Ok(((), worker))) =
+                            pool.poll_next_worker(|_, _| Poll::Ready(Ok(())))
+                        else {
+                            panic!("connection {connection} was not accepted");
+                        };
+                        worker
+                    } else {
+                        pool.next_worker()
+                    };
+                    taken[worker] += 1;
+                }
+
+                taken
+            })
+        })
+        .collect();
+
+    let mut taken = [0usize; WORKERS];
+    for listener in listeners {
+        let counts = listener.join().expect("listener thread panicked");
+        for (total, count) in taken.iter_mut().zip(counts) {
+            *total += count;
+        }
+    }
+
+    assert_eq!(taken, [LISTENERS * CONNECTIONS / WORKERS; WORKERS]);
 }

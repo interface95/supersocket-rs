@@ -36,7 +36,7 @@ use crate::{
     options::{ListenOptions, ServerOptions, checked_deadline},
     scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
-    worker_pool::{Lease, WorkerPool, WorkerPoolError},
+    worker_pool::{Lease, WorkerPool},
 };
 
 mod admission;
@@ -630,6 +630,14 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// removed from the container, but their tasks are dropped rather than finished, so
     /// [`Middleware::unregister_session`], [`SessionState::on_closed`] and
     /// [`on_closed`](Self::on_closed) do not run for them.
+    ///
+    /// The runtime that calls [`Server::start`] runs the accept loops and finishes the shutdown,
+    /// so it must outlive the server. If it is dropped while the server runs, the server closes
+    /// its sessions, and [`Middleware::shutdown`] and [`on_shutdown`](Self::on_shutdown) may not
+    /// run.
+    ///
+    /// Do not pause Tokio's clock on that runtime (`tokio::time::pause` in tests): the workers
+    /// keep the real clock, so the deadlines computed for their connections no longer match.
     pub fn worker_pool(mut self, pool: WorkerPool) -> Self {
         self.worker_pool = Some(pool);
         self
@@ -1092,29 +1100,28 @@ enum Accepted {
 }
 
 impl Bound {
-    async fn accept(&self) -> io::Result<Accepted> {
-        match self {
-            Self::Tcp(listener) => listener
+    /// Accepts a connection. With `enter`, the accepted stream registers with the next worker
+    /// of that pool instead of the runtime that polls this future, and that worker is returned.
+    async fn accept(&self, enter: Option<&WorkerPool>) -> io::Result<(Accepted, Option<usize>)> {
+        match (self, enter) {
+            (Self::Tcp(listener), None) => listener
                 .accept()
                 .await
-                .map(|(stream, _)| Accepted::Tcp(stream)),
+                .map(|(stream, _)| (Accepted::Tcp(stream), None)),
+            (Self::Tcp(listener), Some(pool)) => handoff::accept_tcp_on_pool(listener, pool)
+                .await
+                .map(|(stream, _, worker)| (Accepted::Tcp(stream), Some(worker))),
             #[cfg(unix)]
-            Self::Unix { listener, .. } => listener
+            (Self::Unix { listener, .. }, None) => listener
                 .accept()
                 .await
-                .map(|(stream, _)| Accepted::Unix(stream)),
-        }
-    }
-
-    async fn accept_on_pool(&self, pool: &WorkerPool) -> io::Result<(Accepted, usize)> {
-        match self {
-            Self::Tcp(listener) => handoff::accept_tcp_on_pool(listener, pool)
-                .await
-                .map(|(stream, _, worker)| (Accepted::Tcp(stream), worker)),
+                .map(|(stream, _)| (Accepted::Unix(stream), None)),
             #[cfg(unix)]
-            Self::Unix { listener, .. } => handoff::accept_unix_on_pool(listener, pool)
-                .await
-                .map(|(stream, _, worker)| (Accepted::Unix(stream), worker)),
+            (Self::Unix { listener, .. }, Some(pool)) => {
+                handoff::accept_unix_on_pool(listener, pool)
+                    .await
+                    .map(|(stream, _, worker)| (Accepted::Unix(stream), Some(worker)))
+            }
         }
     }
 
@@ -1475,13 +1482,16 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 addresses.push(address);
             }
 
+            // A callback above may have closed the pool, and a worker may have failed since the
+            // lease was taken.
             if let Some(pool) = &pool {
-                if pool.is_failed() {
-                    return Err(WorkerPoolError::Failed.into());
-                }
+                pool.check_usable()?;
             }
 
-            let supervisor_stop = pool.as_ref().map(|_| server.shutdown.child_token());
+            // The supervisor must outlive the start of a shutdown, so that a worker failing
+            // while the server drains still finishes it. Only `finish_shutdown`, or dropping
+            // the server, stops the supervisor.
+            let supervisor_stop = pool.as_ref().map(|_| CancellationToken::new());
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
             if !matches!(*lifecycle, Lifecycle::Starting) {
                 return Err(Error::NotRunning);
@@ -1720,12 +1730,17 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// Stops accepting connections, closes every session with [`CloseReason::ServerShutdown`] and
     /// waits for them to finish. During startup this waits for the current synchronous
     /// callback and rolls back middleware that already started.
+    ///
+    /// The shutdown waits for handlers that are running, so a handler or another session
+    /// callback of this server must not await it: it would wait for itself. Start a task for it
+    /// instead, with `tokio::spawn`. Such a task may run anywhere, a worker of the server's
+    /// [`WorkerPool`] included: it is resumed before the workers stop.
     pub async fn shutdown(&self) {
         let server = &self.inner;
         tracing::info!(server = server.info.name(), "shutting down");
-        let previous = {
+        let (previous, _pool) = {
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
-            match *lifecycle {
+            let previous = match *lifecycle {
                 Lifecycle::Stopped => return,
                 Lifecycle::Stopping { .. } | Lifecycle::Finalizing => None,
                 _ => {
@@ -1733,7 +1748,13 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                     let state = std::mem::replace(&mut *lifecycle, Lifecycle::Stopping { started });
                     Some((state, server.tracker.token()))
                 }
-            }
+            };
+
+            // Finishing the shutdown releases the server's lease, which may stop the workers.
+            // A task on a worker that awaits this future must still be resumed, so it holds a
+            // lease of its own until it returns. `finish_shutdown` takes the server's lease
+            // under this lock: a caller that has to wait for a started server gets a lease.
+            (previous, server.clone_pool_lease())
         };
 
         server.cancel_shutdown();
@@ -1811,9 +1832,15 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
     fn finish_shutdown(&self) {
         let server = &self.inner;
-        let active = server.active_runtime.lock().unwrap().take();
-        let pool = server.worker_pool.lock().unwrap().take();
-        *server.info.lifecycle.lock().unwrap() = Lifecycle::Stopped;
+        let (active, pool) = {
+            let mut lifecycle = server.info.lifecycle.lock().unwrap();
+            let active = server.active_runtime.lock().unwrap().take();
+            let pool = server.worker_pool.lock().unwrap().take();
+            *lifecycle = Lifecycle::Stopped;
+            (active, pool)
+        };
+
+        // Outside the lock: releasing the lease may stop the workers.
         drop(active);
         drop(pool);
         server.stopped.cancel();
@@ -1865,20 +1892,53 @@ impl<P: Send + 'static, S: SessionState> Drop for FinalizeGuard<P, S> {
     }
 }
 
+/// Closes the sessions of a server whose supervisor is dropped while the server still runs:
+/// the runtime that started the server is gone, and with it every task that could shut the
+/// server down. Sessions on the workers would otherwise keep the server and its pool alive.
+struct Orphaned<P, S> {
+    server: Option<Weak<ServerInner<P, S>>>,
+    stop: CancellationToken,
+}
+
+impl<P, S> Drop for Orphaned<P, S> {
+    fn drop(&mut self) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+
+        let Some(server) = self.server.take().and_then(|server| server.upgrade()) else {
+            return;
+        };
+
+        tracing::warn!(
+            server = server.info.name(),
+            "the runtime that started the server is gone, closing its sessions"
+        );
+        server.cancel_shutdown();
+    }
+}
+
 /// Watches a server's worker pool for unexpected worker exits without holding the pool, any
 /// lease or a strong server reference alive, and triggers a normal server shutdown on failure.
+/// It runs until the server has stopped, so a worker that fails during a shutdown whose
+/// callers gave up still finishes that shutdown.
 async fn supervise_worker_pool<P: Send + 'static, S: SessionState>(
     server: Weak<ServerInner<P, S>>,
     failed: CancellationToken,
     stop: CancellationToken,
 ) {
+    let mut orphaned = Orphaned {
+        server: Some(server),
+        stop: stop.clone(),
+    };
     tokio::select! {
         biased;
         () = stop.cancelled() => return,
         () = failed.cancelled() => {}
     }
 
-    let Some(inner) = server.upgrade() else {
+    // From here on `shutdown` itself closes the sessions, in its first poll.
+    let Some(inner) = orphaned.server.take().and_then(|server| server.upgrade()) else {
         return;
     };
 
@@ -1896,21 +1956,17 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
     endpoint: Arc<Endpoint>,
     pool: Option<WorkerPool>,
 ) {
+    // With `Enter` the socket registers with its worker while it is accepted.
+    let enter = pool
+        .as_ref()
+        .filter(|_| server.worker_handoff == WorkerHandoff::Enter);
     let mut listener = Some(bound);
     while let Some(bound) = listener.as_ref() {
-        let accepted = match (&pool, server.worker_handoff) {
-            (Some(pool), WorkerHandoff::Enter) => tokio::select! {
-                biased;
-                _ = server.shutdown.cancelled() => break,
-                _ = server.info.accepting.cancelled() => break,
-                accepted = bound.borrow().accept_on_pool(pool) => accepted.map(|(stream, worker)| (stream, Some(worker))),
-            },
-            _ => tokio::select! {
-                biased;
-                _ = server.shutdown.cancelled() => break,
-                _ = server.info.accepting.cancelled() => break,
-                accepted = bound.borrow().accept() => accepted.map(|stream| (stream, None)),
-            },
+        let accepted = tokio::select! {
+            biased;
+            _ = server.shutdown.cancelled() => break,
+            _ = server.info.accepting.cancelled() => break,
+            accepted = bound.borrow().accept(enter) => accepted,
         };
         let (accepted, enter_worker) = match accepted {
             Ok(accepted) => accepted,
@@ -1926,6 +1982,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
                 continue;
             }
         };
+
         let Some(permit) = acquire_permit(&server, &mut listener).await else {
             break;
         };
