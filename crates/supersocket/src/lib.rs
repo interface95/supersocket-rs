@@ -33,6 +33,8 @@
 //! - `gzip`: gzip compression of connections, `GzipLayer` for the server and, with `client`,
 //!   `GzipConnector` for the client.
 //! - `codec`: `CodecFilter`, which runs a `tokio_util::codec::Decoder` as a pipeline filter.
+//! - `command-discovery`: automatic command registration with `#[command]` and
+//!   `Commands::discover` (plus `WebSocketCommands::discover` with `websocket`).
 //! - `json`: commands whose package body is JSON: `JsonCommand`, and with `websocket`
 //!   `JsonWebSocketCommand`.
 //! - `udp`: the UDP listener in the `udp` module, which serves datagrams as sessions.
@@ -49,6 +51,8 @@ pub use supersocket_connection::send_fmt;
 pub use supersocket_http as http;
 #[cfg(feature = "kcp")]
 pub use supersocket_kcp as kcp;
+#[cfg(feature = "command-discovery")]
+pub use supersocket_macros::command;
 pub use supersocket_proto as proto;
 #[cfg(feature = "codec")]
 pub use supersocket_proto::CodecFilter;
@@ -90,6 +94,13 @@ pub use supersocket_udp as udp;
 #[cfg(feature = "websocket")]
 pub use supersocket_websocket as websocket;
 
+#[cfg(feature = "command-discovery")]
+#[doc(hidden)]
+pub mod __private {
+    pub use inventory;
+    pub use supersocket_server::Registration;
+}
+
 /// The items most applications need.
 pub mod prelude {
     pub use supersocket_proto::{
@@ -105,6 +116,8 @@ pub mod prelude {
     pub use supersocket_client::{ClientSender, EasyClient};
     #[cfg(feature = "kcp")]
     pub use supersocket_kcp::KcpServerBuilderExt;
+    #[cfg(feature = "command-discovery")]
+    pub use supersocket_macros::command;
     #[cfg(feature = "quic")]
     pub use supersocket_quic::QuicServerBuilderExt;
     #[cfg(feature = "config")]

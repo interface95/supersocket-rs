@@ -416,6 +416,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -971,6 +980,7 @@ name = "supersocket"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "inventory",
  "rcgen",
  "serde",
  "socket2",
@@ -978,6 +988,7 @@ dependencies = [
  "supersocket-connection",
  "supersocket-http",
  "supersocket-kcp",
+ "supersocket-macros",
  "supersocket-proto",
  "supersocket-quic",
  "supersocket-server",
@@ -1050,6 +1061,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "supersocket-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "supersocket-proto"
 version = "0.1.0"
 dependencies = [
@@ -1079,6 +1099,7 @@ version = "0.1.0"
 dependencies = [
  "awhile",
  "bytes",
+ "inventory",
  "serde",
  "serde_json",
  "socket2",

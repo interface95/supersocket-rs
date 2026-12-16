@@ -14,6 +14,8 @@ The first release.
 - Register asynchronous startup and shutdown callbacks. `start_async` waits for startup
   callbacks and concurrent shutdown callers share the same cleanup.
 - `listener_factory_with` supplies final server options and listener-specific I/O settings.
+- The optional `command-discovery` feature adds `#[command]`, `discover()` and `discover_group()`
+  for typed command registration at startup, including JSON and WebSocket commands.
 - Command filters can pair per-invocation context with a result. Multi-stage filters can
   share a partial package across reads and advance through bounded decoding steps.
 - `FilterFactory` and `Server::builder_with_context` can select a filter using connection

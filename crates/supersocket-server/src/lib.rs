@@ -55,6 +55,9 @@ pub use command::{
     AsyncCommand, AsyncCommandExt, CommandContext, CommandContextFilter, CommandFilter, Commands,
     ContextFiltered, Filtered, FnContextFilter, KeyedPackage,
 };
+#[cfg(feature = "command-discovery")]
+#[doc(hidden)]
+pub use command::{Registration, discover_commands};
 #[cfg(feature = "config")]
 pub use config::{ConfigError, ServerConfig};
 pub use connection_factory::{ConnectionFactory, ConnectionParts, ListenerSetup};

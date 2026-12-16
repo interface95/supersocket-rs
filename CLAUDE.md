@@ -91,11 +91,12 @@ Bottom-up dependency order. Each crate's `lib.rs` doc comment is the best short 
 | `supersocket-kcp` | KCP over UDP: `KcpListener` / `KcpListenerFactory` (standard KCP and the .NET SuperSocket.Kcp hello handshake) and optional `KcpConnector` on `supersocket-client`. |
 | `supersocket-quic` | QUIC over UDP (`quinn` + `rustls`): `QuicListener` / `QuicListenerFactory` serving each bidirectional stream as a session with `QuicInfoExt`, and optional `QuicConnector` / `QuicConnection` stream multiplexing on `supersocket-client`. |
 | `supersocket-http` | HTTP/1.1: `HttpFilter`, `HttpResponse`, keep-alive, Server-Sent Events. |
+| `supersocket-macros` | The `#[command]` attribute generates typed registrations for optional command discovery. |
 | `supersocket` | Facade: re-exports, `prelude`, feature forwarding. **All examples and integration tests live here.** |
 | `tools/bench` | Load generator, `publish = false`. |
 
 Features (`tls`, `config`, `client`, `proxy`, `websocket`, `gzip`, `codec`, `deflate`, `json`,
-`udp`, `kcp`, `quic`, `http`) are forwarded by `crates/supersocket/Cargo.toml` with `?/` syntax. A
+`command-discovery`, `udp`, `kcp`, `quic`, `http`) are forwarded by `crates/supersocket/Cargo.toml` with `?/` syntax. A
 new optional feature needs an entry there and in the feature list in `crates/supersocket/src/lib.rs`.
 
 ## Architecture

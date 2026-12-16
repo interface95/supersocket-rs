@@ -76,7 +76,7 @@ Until the first release, depend on the repository:
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # optional features: "tls", "config", "client", "proxy", "websocket", "deflate", "gzip", "codec", "json", "udp", "kcp", "quic", "http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # optional features: "tls", "config", "client", "proxy", "websocket", "deflate", "gzip", "codec", "command-discovery", "json", "udp", "kcp", "quic", "http"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -85,6 +85,7 @@ Run the examples in `crates/supersocket/examples`:
 ```sh
 cargo run --example echo_server        # nc 127.0.0.1 4040
 cargo run --example command_server
+cargo run --example discovery_server --features command-discovery
 cargo run --example session_server    # custom sessions, commands and middleware together
 cargo run --example custom_protocol
 cargo run --example live_chat
@@ -246,6 +247,39 @@ Server::builder(LineFilter::default).commands_with(
     },
 )
 ```
+
+### Command discovery
+
+Enable `command-discovery` and annotate the `Add` and `Secret` structs from the example above.
+Keep their `AsyncCommand` implementations. The server can now register commands by group at startup.
+
+```rust
+use supersocket::prelude::*;
+
+#[command]
+struct Add;
+
+#[command(group = "admin", filter = RequireLogin)]
+struct Secret;
+
+Server::builder(CommandLineFilter::default).commands(|commands| {
+    commands.discover().discover_group("admin").filter(Timing);
+})
+```
+
+`discover()` loads only ungrouped commands. `discover_group("admin")` loads only that group.
+Groups select commands and provide no authorization. Use `add` in the same closure for commands
+that need dependencies. Duplicate keys panic during configuration. Discovery sees only modules
+compiled and linked into the program, so declare new modules with `mod` as usual.
+If commands live in a separate crate that the binary does not otherwise reference,
+bring it into the build with `use my_commands as _;`.
+See the [runnable example](crates/supersocket/examples/discovery_server.rs).
+
+The defaults are `CommandPackage` and session state `()`. Set other types with
+`#[command(package = MyPacket, state = MyState)]`. Both types must match for registration.
+Commands with fields need `Default`. Set `key = "SUM"` to override the registration key.
+With the corresponding features enabled, use `#[command(json)]` for `JsonCommand`,
+`#[command(websocket)]` for `WebSocketCommand` or both flags for `JsonWebSocketCommand`.
 
 ### Sessions
 
@@ -1201,7 +1235,6 @@ must not be compared directly with the Linux echo results above to infer pipelin
 ## Roadmap
 
 - A run of the Autobahn test suite
-- Derive-style command registration
 
 ## License
 

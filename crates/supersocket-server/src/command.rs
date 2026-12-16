@@ -1,6 +1,6 @@
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt::{self, Debug},
     future::Future,
     hash::Hash,
@@ -571,6 +571,30 @@ impl<P: KeyedPackage, S: SessionState, F: CommandContextFilter<P, S>> DynCommand
 type UnknownHandler<P, S> =
     Arc<dyn Fn(Session<S>, P) -> BoxFuture<'static, HandlerResult> + Send + Sync>;
 
+/// Static registration entry submitted by `#[command]` for runtime command discovery.
+#[cfg(feature = "command-discovery")]
+#[doc(hidden)]
+pub struct Registration {
+    /// Optional group name selected with [`Commands::discover_group`].
+    pub group: Option<&'static str>,
+    /// Callback that downcasts the target registry before constructing and registering commands.
+    pub register: fn(&mut dyn Any),
+}
+
+#[cfg(feature = "command-discovery")]
+inventory::collect!(Registration);
+
+/// Runs all collected [`Registration`] callbacks matching `group` against `target`.
+#[cfg(feature = "command-discovery")]
+#[doc(hidden)]
+pub fn discover_commands(target: &mut dyn Any, group: Option<&str>) {
+    for registration in inventory::iter::<Registration> {
+        if registration.group == group {
+            (registration.register)(target);
+        }
+    }
+}
+
 /// The commands of a server, set up in [`ServerBuilder::commands`].
 pub struct Commands<P: KeyedPackage, S = ()> {
     commands: HashMap<P::Key, Box<dyn DynCommand<P, S>>>,
@@ -592,6 +616,19 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
         }
     }
 
+    fn insert_command(&mut self, key: P::Key, command: impl AsyncCommand<P, S>) -> &mut Self {
+        match self.commands.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(Box::new(command));
+            }
+            Entry::Occupied(entry) => {
+                panic!("a command with key {:?} is already registered", entry.key());
+            }
+        }
+
+        self
+    }
+
     /// Adds a command.
     ///
     /// # Panics
@@ -599,14 +636,71 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
     /// Panics if a command with the same key was already added.
     pub fn add(&mut self, command: impl AsyncCommand<P, S>) -> &mut Self {
         let key = command.key();
-        if self
-            .commands
-            .insert(key.clone(), Box::new(command))
-            .is_some()
-        {
-            panic!("a command with key {key:?} is already registered");
-        }
+        self.insert_command(key, command)
+    }
+
+    /// Registers every ungrouped command discovered for this exact `(P, S)` pair.
+    ///
+    /// Commands annotated with a `group` are skipped; use [`discover_group`](Self::discover_group)
+    /// to load a named group.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a discovered command collides with a key that is already registered.
+    #[cfg(feature = "command-discovery")]
+    pub fn discover(&mut self) -> &mut Self {
+        discover_commands(self, None);
         self
+    }
+
+    /// Registers every command in `group` discovered for this exact `(P, S)` pair.
+    ///
+    /// Ungrouped commands and commands in other groups are skipped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a discovered command collides with a key that is already registered.
+    #[cfg(feature = "command-discovery")]
+    pub fn discover_group(&mut self, group: &str) -> &mut Self {
+        discover_commands(self, Some(group));
+        self
+    }
+
+    /// Adds a command wrapped in a per-command `filter`.
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn add_filtered(
+        &mut self,
+        command: impl AsyncCommand<P, S>,
+        filter: impl CommandFilter<P, S>,
+    ) -> &mut Self {
+        self.add(command.with_filter(filter))
+    }
+
+    /// Adds a command under an explicit registration `key` instead of [`AsyncCommand::key`].
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn add_with_key(&mut self, command: impl AsyncCommand<P, S>, key: P::Key) -> &mut Self {
+        self.insert_command(key, command)
+    }
+
+    /// Adds a command wrapped in a per-command `filter` under an explicit registration `key`.
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn add_filtered_with_key(
+        &mut self,
+        command: impl AsyncCommand<P, S>,
+        filter: impl CommandFilter<P, S>,
+        key: P::Key,
+    ) -> &mut Self {
+        self.insert_command(
+            key.clone(),
+            Filtered {
+                command,
+                filter,
+                key,
+            },
+        )
     }
 
     /// Adds a filter that runs around every command. Filters run in the order they were added
@@ -1192,6 +1286,31 @@ mod tests {
         assert!(
             recorded.contains(&"global-post:r4:TRACE:v1:ok=true".to_owned()),
             "{recorded:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_key_keeps_the_first_command() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let command = |tag| TraceCommand {
+            tag,
+            hold_r1: Arc::default(),
+            r1_entered: Arc::default(),
+        };
+        let mut commands = super::Commands::new();
+        commands.add(command("first"));
+
+        let duplicate = catch_unwind(AssertUnwindSafe(|| {
+            commands.add(command("second"));
+        }));
+
+        assert!(duplicate.is_err());
+        let registered = &commands.commands[&CaseFoldKey("trace".into())];
+        let (instance, _, _) = registered.command_identity();
+        assert_eq!(
+            instance.downcast_ref::<TraceCommand>().unwrap().tag,
+            "first"
         );
     }
 }

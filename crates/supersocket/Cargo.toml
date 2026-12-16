@@ -28,6 +28,13 @@ websocket = ["dep:supersocket-websocket"]
 gzip = ["supersocket-server/gzip", "supersocket-client?/gzip"]
 ## `CodecFilter`, which runs a `tokio_util::codec::Decoder` as a pipeline filter.
 codec = ["supersocket-proto/codec"]
+## Automatic command registration with `#[command]` and `Commands::discover` (plus `WebSocketCommands::discover` with `websocket`).
+command-discovery = [
+    "dep:inventory",
+    "dep:supersocket-macros",
+    "supersocket-server/command-discovery",
+    "supersocket-websocket?/command-discovery",
+]
 ## WebSocket per-message compression (`permessage-deflate`), with `websocket`.
 deflate = ["websocket", "supersocket-websocket/deflate"]
 ## Commands whose package body is JSON: `JsonCommand`, and with `websocket` `JsonWebSocketCommand`.
@@ -45,7 +52,9 @@ http = ["dep:supersocket-http"]
 supersocket-connection.workspace = true
 supersocket-proto.workspace = true
 supersocket-server.workspace = true
+inventory = { workspace = true, optional = true }
 supersocket-client = { workspace = true, optional = true }
+supersocket-macros = { workspace = true, optional = true }
 supersocket-websocket = { workspace = true, optional = true }
 supersocket-udp = { workspace = true, optional = true }
 supersocket-kcp = { workspace = true, optional = true }
@@ -62,6 +71,10 @@ tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[[example]]
+name = "discovery_server"
+required-features = ["command-discovery"]
 
 [[example]]
 name = "tls_echo_server"
@@ -155,6 +168,10 @@ required-features = ["websocket", "client", "tls"]
 [[test]]
 name = "json"
 required-features = ["json"]
+
+[[test]]
+name = "command_discovery"
+required-features = ["command-discovery"]
 
 [[test]]
 name = "udp"

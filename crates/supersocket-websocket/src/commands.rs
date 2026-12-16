@@ -120,6 +120,57 @@ impl<P: KeyedPackage, S: Send + Sync + 'static> WebSocketCommands<P, S> {
         self
     }
 
+    /// Registers every ungrouped WebSocket command discovered for this exact `(P, S)` pair.
+    ///
+    /// Commands annotated with a `group` are skipped; use [`discover_group`](Self::discover_group)
+    /// to load a named group.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a discovered command collides with a key that is already registered.
+    #[cfg(feature = "command-discovery")]
+    pub fn discover(&mut self) -> &mut Self {
+        supersocket_server::discover_commands(self, None);
+        self
+    }
+
+    /// Registers every WebSocket command in `group` discovered for this exact `(P, S)` pair.
+    ///
+    /// Ungrouped commands and commands in other groups are skipped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a discovered command collides with a key that is already registered.
+    #[cfg(feature = "command-discovery")]
+    pub fn discover_group(&mut self, group: &str) -> &mut Self {
+        supersocket_server::discover_commands(self, Some(group));
+        self
+    }
+
+    /// Adds a WebSocket command under an explicit registration `key` instead of
+    /// [`WebSocketCommand::key`].
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn add_with_key(&mut self, command: impl WebSocketCommand<P, S>, key: P::Key) -> &mut Self {
+        self.commands.add_with_key(Adapted(command), key);
+        self
+    }
+
+    /// Adds a WebSocket command wrapped in a per-command `filter` under an explicit registration
+    /// `key`.
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn add_filtered_with_key(
+        &mut self,
+        command: impl WebSocketCommand<P, S>,
+        filter: impl CommandFilter<P, WebSocketState<S>>,
+        key: P::Key,
+    ) -> &mut Self {
+        self.commands
+            .add_filtered_with_key(Adapted(command), filter, key);
+        self
+    }
+
     /// Adds a filter that runs around every command; see [`Commands::filter`]. A filter sees the
     /// underlying session; `WebSocketSession::from(session.clone())` gives the WebSocket one.
     pub fn filter(&mut self, filter: impl CommandFilter<P, WebSocketState<S>>) -> &mut Self {
