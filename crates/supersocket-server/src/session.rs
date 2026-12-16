@@ -543,15 +543,10 @@ impl<S> Session<S> {
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut appended = false;
         self.inner
             .send_queue
-            .send_with(Self::track_write(write, &mut appended))
-            .await?;
-        if appended {
-            self.touch_sent();
-        }
-        Ok(())
+            .send_with(self.track_write(write))
+            .await
     }
 
     /// Formats `args` straight into the send buffer and queues it like [`send`](Self::send).
@@ -592,14 +587,7 @@ impl<S> Session<S> {
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut appended = false;
-        self.inner
-            .send_queue
-            .try_send_with(Self::track_write(write, &mut appended))?;
-        if appended {
-            self.touch_sent();
-        }
-        Ok(())
+        self.inner.send_queue.try_send_with(self.track_write(write))
     }
 
     /// The first recorded reason for closing this session, including registration rollback.
@@ -730,15 +718,26 @@ impl<S> Session<S> {
             .store(elapsed, Ordering::Relaxed);
     }
 
-    /// A successful encoder can append nothing, even to a batch that already has data.
+    /// Publish activity under the queue lock so an idle check in the next encoder sees it.
+    /// A datagram is encoded in isolation and the queue rejects it if it exceeds the limit.
     fn track_write<E>(
+        &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
-        appended: &mut bool,
     ) -> impl FnOnce(&mut BytesMut) -> Result<(), E> {
         move |buf| {
             let before = buf.len();
             write(buf)?;
-            *appended = buf.len() > before;
+            let appended = buf.len().saturating_sub(before);
+            if appended > 0
+                && self
+                    .inner
+                    .connection
+                    .datagram_limit
+                    .is_none_or(|limit| appended <= limit.get() as usize)
+            {
+                self.touch_sent();
+            }
+
             Ok(())
         }
     }
@@ -847,6 +846,8 @@ impl fmt::Debug for Detaching {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use supersocket_proto::LineFilter;
 
     use super::*;
@@ -956,5 +957,93 @@ mod tests {
         assert!(!added);
         assert_eq!(container.count(), 0);
         assert!(!session.inner.connected.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn encoded_activity_is_visible_before_the_queue_unlocks() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(LineFilter::default)
+            .on_started(move |info| {
+                tx.send(info).unwrap();
+                std::future::ready(())
+            })
+            .build()
+            .unwrap();
+        server.start_async().await.unwrap();
+        let info = rx.recv().await.unwrap();
+
+        for connection in [
+            ConnectionInfo::default(),
+            ConnectionInfo::default().with_datagram_limit(3),
+        ] {
+            let datagram = connection.datagram_limit.is_some();
+            let session = Session::new(
+                1,
+                connection,
+                (),
+                true,
+                CancellationToken::new(),
+                info.clone(),
+            );
+            let clock = &session.inner.last_sent_ms;
+            // A sentinel distinguishes a write in the first millisecond from no write.
+            clock.store(u64::MAX, Ordering::Relaxed);
+            let mut batch = BytesMut::new();
+            session.track_write::<io::Error>(|buf| {
+                buf.extend_from_slice(b"one");
+                Ok(())
+            })(&mut batch)
+            .unwrap();
+            assert_ne!(clock.load(Ordering::Relaxed), u64::MAX);
+
+            session.try_send(b"ok").unwrap();
+            clock.store(u64::MAX, Ordering::Relaxed);
+            session.try_send_with::<io::Error>(|_| Ok(())).unwrap();
+            let failed = session
+                .send_with(|buf| {
+                    buf.extend_from_slice(b"x");
+                    Err(io::Error::other("encoding failed"))
+                })
+                .await;
+            assert!(failed.is_err());
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                session.try_send_with::<io::Error>(|buf| {
+                    buf.extend_from_slice(b"x");
+                    panic!("encoding panicked");
+                })
+            }));
+            assert!(panicked.is_err());
+            if datagram {
+                let oversized = |buf: &mut BytesMut| {
+                    buf.extend_from_slice(b"over");
+                    Ok::<_, io::Error>(())
+                };
+                let error = session.try_send_with(oversized).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                let error = session.send_with(oversized).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+            assert_eq!(clock.load(Ordering::Relaxed), u64::MAX);
+
+            let encode = |buf: &mut BytesMut| {
+                buf.extend_from_slice(b"abc");
+                Ok::<_, io::Error>(())
+            };
+            session.try_send_with(encode).unwrap();
+            assert_ne!(clock.load(Ordering::Relaxed), u64::MAX);
+            clock.store(u64::MAX, Ordering::Relaxed);
+            session.send_with(encode).await.unwrap();
+            assert_ne!(clock.load(Ordering::Relaxed), u64::MAX);
+            session.close_send_queue();
+            let mut written = Vec::new();
+            session
+                .inner
+                .send_queue
+                .run_writer(&mut written, None)
+                .await
+                .unwrap();
+            assert_eq!(written, b"okabcabc");
+        }
+        server.shutdown().await;
     }
 }
