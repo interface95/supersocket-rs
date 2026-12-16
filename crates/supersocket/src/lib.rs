@@ -89,6 +89,7 @@ pub use supersocket_server::{
 pub use supersocket_server::{Json, JsonCommand};
 #[cfg(feature = "tls")]
 pub use supersocket_server::{TlsInfo, rustls};
+pub use supersocket_server::{WorkerPool, WorkerPoolBuilder, WorkerPoolError};
 #[cfg(feature = "udp")]
 pub use supersocket_udp as udp;
 #[cfg(feature = "websocket")]

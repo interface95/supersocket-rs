@@ -49,6 +49,7 @@ mod server;
 mod session;
 #[cfg(feature = "tls")]
 mod tls;
+mod worker_pool;
 
 #[cfg(feature = "config")]
 pub use bootstrap::{Bootstrap, BootstrapError, HostedServer, ServerHost};
@@ -93,3 +94,5 @@ pub use tls::TlsInfo;
 pub use tokio_rustls::rustls;
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub use worker_pool::{WorkerPool, WorkerPoolBuilder, WorkerPoolError};
