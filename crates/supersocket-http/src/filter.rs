@@ -412,6 +412,20 @@ mod tests {
     }
 
     #[test]
+    fn event_stream_negotiation_checks_every_accept_field() {
+        let requests = feed(&[
+            b"GET / HTTP/1.1\r\nAccept: application/json\r\naCCePt: text/html, TEXT/EVENT-STREAM; charset=utf-8\r\n\r\n",
+            b"GET / HTTP/1.1\r\nAccept: text/plain\r\nAccept: */*\r\n\r\n",
+            b"GET / HTTP/1.1\r\nAccept: text/plain\r\nAccept: text/html\r\n\r\n",
+        ]);
+
+        assert_eq!(requests[0].header("Accept"), Some("application/json"));
+        assert!(requests[0].accepts_event_stream());
+        assert!(requests[1].accepts_event_stream());
+        assert!(!requests[2].accepts_event_stream());
+    }
+
+    #[test]
     fn padded_headers_have_the_same_semantics_as_unpadded_headers() {
         let padding = "\t ".repeat(2048);
         let padded = format!("GET / HTTP/1.1\r\nX: {padding}ok{padding}\r\n\r\n");

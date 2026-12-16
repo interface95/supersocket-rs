@@ -27,7 +27,7 @@ use crate::{
 pub struct ClientOptions {
     /// Largest package the filter may buffer before it is an error. Default: 1 MiB.
     pub max_package_length: usize,
-    /// How much to read at a time while a package is incomplete. Default: 4 KiB.
+    /// How much to read at a time while a package is incomplete. Zero selects the default of 4 KiB.
     pub receive_buffer_size: usize,
     /// Once this much data is waiting to be sent, `send` waits for it to drain. Default: 64 KiB.
     pub send_buffer_limit: usize,
@@ -508,8 +508,9 @@ impl ClientSender {
 
     /// Queues what `write` appends to the send buffer, like [`send`](Self::send) without a buffer
     /// in between. `write` runs while the send queue is locked, so it must be quick and must not
-    /// wait. Nothing is queued when it fails, and its error is returned; the connection's own
-    /// errors are I/O errors.
+    /// wait. It can check [`is_closed`](Self::is_closed) or call [`start_close`](Self::start_close).
+    /// Nothing is queued when it fails, and its error is returned; the connection's own errors
+    /// are I/O errors.
     pub async fn send_with<E: From<io::Error>>(
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
@@ -557,7 +558,7 @@ impl ClientSender {
 
     /// Whether the connection is closed or closing.
     pub fn is_closed(&self) -> bool {
-        self.inner.shared.closed.is_cancelled() || self.inner.shared.queue.is_closed()
+        self.inner.shared.queue.is_closed()
     }
 
     /// Completes once the send queue is closed and the writer has finished.
@@ -600,5 +601,64 @@ impl fmt::Debug for ClientSender {
             .field("peer_addr", &self.inner.peer_addr)
             .field("closed", &self.is_closed())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use supersocket_proto::LineFilter;
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[test]
+    fn an_encoder_can_inspect_and_start_closing_its_connection() {
+        // A reentrant lock would also block the runtime timer.
+        let (done, outcome) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (stream, mut peer) = tokio::io::duplex(32);
+                let client = EasyClient::from_connection(
+                    Connection::new(stream),
+                    Box::new(LineFilter::default()),
+                    &ClientOptions::default(),
+                );
+                let sender = client.sender();
+
+                sender
+                    .try_send_with::<io::Error>(|buf| {
+                        assert!(!sender.is_closed());
+                        buf.extend_from_slice(b"first");
+                        Ok(())
+                    })
+                    .unwrap();
+                sender
+                    .send_with::<io::Error>(|buf| {
+                        sender.start_close();
+                        assert!(sender.is_closed());
+                        buf.extend_from_slice(b"last");
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+
+                assert_eq!(
+                    sender.try_send(b"late").unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                sender.closed().await;
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                done.send(bytes).unwrap();
+            });
+        });
+
+        let received = outcome.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(received, b"firstlast");
     }
 }

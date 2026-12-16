@@ -169,7 +169,7 @@ impl HttpRequest {
 
     /// Whether the client accepts a Server-Sent Events stream, `text/event-stream`.
     pub fn accepts_event_stream(&self) -> bool {
-        self.header("Accept").is_some_and(|accept| {
+        self.values("Accept").any(|accept| {
             accept.split(',').any(|media| {
                 let media = media.split(';').next().unwrap_or("").trim();
                 media.eq_ignore_ascii_case("text/event-stream") || media == "*/*"

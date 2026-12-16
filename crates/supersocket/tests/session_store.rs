@@ -161,6 +161,13 @@ async fn visitors_propagate_panics_and_store_failures_do_not_return_partial_snap
         let session = timeout(WAIT, sessions.recv()).await.unwrap().unwrap();
         let container = server.info().sessions();
 
+        let found = container.find(|current| {
+            // Check before get() so a lock regression fails instead of deadlocking the test.
+            assert!(store.0.try_lock().is_ok(), "predicate held the store lock");
+            container.get(current.id()).is_some()
+        });
+        assert_eq!(found, std::slice::from_ref(&session));
+
         let panic = catch_unwind(AssertUnwindSafe(|| {
             container.for_each(|_| panic!("visitor"));
         }))

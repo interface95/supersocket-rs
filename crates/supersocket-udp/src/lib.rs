@@ -326,13 +326,23 @@ impl<K: SessionKey> UdpListener<K> {
     fn take_receiver(&mut self) -> Receiving<K> {
         let (opened, receiver) = mpsc::channel(OPENED_CAPACITY);
         self.opened = Some(receiver);
+
+        // Winsock reports WSAEMSGSIZE instead of returning a truncated datagram.
+        // Keep the sender address by receiving the whole packet, then limit it below.
+        let buffer_size = if cfg!(windows) {
+            self.max_datagram_size.max(MAX_DATAGRAM_SIZE)
+        } else {
+            self.max_datagram_size
+        };
+
         Receiving {
             socket: self.socket.clone(),
             local_addr: self.local_addr,
             keying: self.keying.take().expect("the receive task starts once"),
             moving_peers: self.moving_peers,
             sessions: self.sessions.clone(),
-            buf: vec![0; self.max_datagram_size],
+            buf: vec![0; buffer_size],
+            max_datagram_size: self.max_datagram_size,
             queue_capacity: self.queue_capacity,
             send_size: self.send_size,
             next_generation: 0,
@@ -380,6 +390,7 @@ struct Receiving<K: SessionKey> {
     moving_peers: bool,
     sessions: Arc<Sessions<K::Key>>,
     buf: Vec<u8>,
+    max_datagram_size: usize,
     queue_capacity: usize,
     send_size: usize,
     /// Tells sessions with the same key apart, so that a session that ends removes only its own
@@ -395,11 +406,20 @@ impl<K: SessionKey> Drop for Receiving<K> {
     }
 }
 
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
+
 // A UDP receive can report a failure of an earlier send to a single peer. It does
 // not mean the shared socket or any of the other sessions have failed.
-fn retryable_receive_error(kind: io::ErrorKind) -> bool {
+fn retryable_receive_error(error: &io::Error) -> bool {
+    // If Winsock still drops a datagram, no sender address is available to route it.
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(WSAEMSGSIZE) {
+        return true;
+    }
+
     matches!(
-        kind,
+        error.kind(),
         io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
             | io::ErrorKind::TimedOut
@@ -420,7 +440,7 @@ impl<K: SessionKey> Receiving<K> {
         loop {
             let (length, remote) = match recv_from(&self.socket, &mut self.buf).await {
                 Ok(received) => received,
-                Err(error) if retryable_receive_error(error.kind()) => {
+                Err(error) if retryable_receive_error(&error) => {
                     // Retry a single error immediately. A persistent failure must not
                     // spin or log on every attempt, even when the socket stays ready.
                     if retry_ms == 0 {
@@ -445,7 +465,7 @@ impl<K: SessionKey> Receiving<K> {
                 continue;
             }
 
-            let datagram = &self.buf[..length];
+            let datagram = &self.buf[..length.min(self.max_datagram_size)];
             let key = match catch_panic_sync(|| self.keying.key(remote, datagram)) {
                 Ok(key) => key,
                 Err(_) => {
@@ -806,6 +826,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_larger_socket_buffer_does_not_change_the_session_key_or_payload() {
+        struct BySize;
+
+        impl SessionKey for BySize {
+            type Key = usize;
+
+            fn key(&self, _remote: SocketAddr, datagram: &[u8]) -> usize {
+                datagram.len()
+            }
+        }
+
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .max_datagram_size(4)
+            .keyed_by(BySize)
+            .expose_key();
+        let peer = listener.local_addr();
+        let mut receiver = listener.take_receiver();
+        receiver.buf.resize(8, 0);
+        let mut input = [b"abcdefgh".as_slice(), b"ijkl"].into_iter();
+
+        receiver
+            .run(async |_, buf| {
+                let bytes = input.next().ok_or(io::ErrorKind::InvalidInput)?;
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok((bytes.len(), peer))
+            })
+            .await;
+
+        let (mut stream, info) = listener.accept().await.unwrap().unwrap();
+        assert_eq!(info.transport_key::<usize>(), Some(&4));
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"abcdijkl");
+        assert!(listener.accept().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_datagrams_keep_the_listener_and_existing_streams_alive() {
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .max_datagram_size(4);
+        let addr = listener.local_addr();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            first.send_to(b"one", addr).await.unwrap();
+            let (mut old, _) = listener.accept().await.unwrap().unwrap();
+            first.send_to(b"abcdefgh", addr).await.unwrap();
+            first.send_to(b"two", addr).await.unwrap();
+            let mut bytes = [0; 10];
+            old.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"oneabcdtwo");
+
+            other.send_to(b"new peer", addr).await.unwrap();
+            let (mut new, _) = listener.accept().await.unwrap().unwrap();
+            new.read_exact(&mut bytes[..4]).await.unwrap();
+            assert_eq!(&bytes[..4], b"new ");
+            assert_eq!(listener.session_count(), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn transient_receive_errors_keep_existing_routes_and_accept_new_peers() {
         use io::ErrorKind;
 
@@ -814,12 +900,14 @@ mod tests {
         let second = SocketAddr::from(([127, 0, 0, 1], 9002));
         let mut input = [
             Ok((first, b'a')),
-            Err(ErrorKind::Interrupted),
-            Err(ErrorKind::ConnectionReset),
-            Err(ErrorKind::ConnectionRefused),
+            Err(io::Error::from(ErrorKind::Interrupted)),
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::ConnectionRefused.into()),
+            #[cfg(windows)]
+            Err(io::Error::from_raw_os_error(10040)),
             Ok((first, b'b')),
             Ok((second, b'c')),
-            Err(ErrorKind::InvalidInput),
+            Err(ErrorKind::InvalidInput.into()),
         ]
         .into_iter();
 

@@ -75,23 +75,12 @@ impl TlsListener {
         })
     }
 
-    /// Performs the handshake, giving up at `deadline`.
-    pub(crate) async fn accept<IO>(
-        &self,
-        stream: IO,
-        deadline: tokio::time::Instant,
-    ) -> io::Result<TlsStream<IO>>
+    /// Performs the handshake under the caller's connection setup deadline.
+    pub(crate) async fn accept<IO>(&self, stream: IO) -> io::Result<TlsStream<IO>>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
-        tokio::time::timeout_at(deadline, self.acceptor.accept(stream))
-            .await
-            .unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "TLS handshake timed out",
-                ))
-            })
+        self.acceptor.accept(stream).await
     }
 }
 
