@@ -1,0 +1,33 @@
+[package]
+name = "supersocket-quic"
+description = "Multiplexed QUIC streams over UDP for supersocket-rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+client = ["dep:supersocket-client", "dep:webpki-roots"]
+
+[dependencies]
+supersocket-server.workspace = true
+supersocket-client = { workspace = true, optional = true }
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
