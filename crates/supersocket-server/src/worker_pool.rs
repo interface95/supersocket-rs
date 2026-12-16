@@ -175,6 +175,16 @@ impl WorkerPool {
         &self.inner.handles[worker]
     }
 
+    #[cfg(test)]
+    pub(crate) fn lease_count(&self) -> usize {
+        self.inner
+            .shared
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leases
+    }
+
     pub(crate) fn failed_token(&self) -> CancellationToken {
         self.inner.shared.failed.clone()
     }
@@ -198,6 +208,17 @@ impl WorkerPool {
 
     pub(crate) fn lease(&self) -> Result<Lease, WorkerPoolError> {
         Lease::try_acquire(Arc::clone(&self.inner.shared))
+    }
+
+    /// A lease for code that runs on one of this pool's workers: `None` on any other thread,
+    /// and once the workers have been told to stop.
+    ///
+    /// Unlike [`lease`](Self::lease) this also works on a closed or failed pool. Workers that
+    /// have not been told to stop keep running for as long as a lease remains, and the caller
+    /// is on one of them.
+    pub(crate) fn lease_on_worker(&self) -> Option<Lease> {
+        self.current_worker()?;
+        Lease::acquire_unless_stopping(Arc::clone(&self.inner.shared))
     }
 
     /// Whether [`spawn_on`](Self::spawn_on) would accept a task right now.
@@ -509,14 +530,23 @@ impl Lease {
 
         Ok(Self { shared })
     }
-}
 
-impl Lease {
-    /// Whether the current thread is a worker of the pool this lease keeps alive.
-    pub(crate) fn on_worker(&self) -> bool {
-        CURRENT_WORKER
-            .try_with(|cell| cell.get().is_some_and(|(pool, _)| pool == self.shared.id))
-            .unwrap_or(false)
+    fn acquire_unless_stopping(shared: Arc<Shared>) -> Option<Self> {
+        let mut state = shared
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.stop_signaled {
+            return None;
+        }
+
+        state.leases = state
+            .leases
+            .checked_add(1)
+            .expect("worker pool lease count overflow");
+        drop(state);
+
+        Some(Self { shared })
     }
 }
 

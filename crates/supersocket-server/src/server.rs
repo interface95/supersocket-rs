@@ -983,10 +983,13 @@ impl<P, S> ServerInner<P, S> {
     /// a task on one of them that awaits the shutdown is polled again, so such a caller holds a
     /// lease of its own in `held`. A caller anywhere else must hold none: it does not depend on
     /// the workers, and a future that is kept but no longer polled must not keep them alive.
-    /// `finish_shutdown` takes the server's lease and publishes `Stopped` under the lifecycle
-    /// lock held here, so a caller on a worker either gets a lease or learns that the server
-    /// has stopped. This runs before every poll, because a future can be handed from one task
-    /// to another between two polls.
+    ///
+    /// The lease comes from the pool, not from the server's own lease, so it does not depend on
+    /// what the server is doing: a server that is idle or starting has no lease to share, and
+    /// may be running by the time this caller shuts it down. `finish_shutdown` takes the pool
+    /// handle and publishes `Stopped` under the lifecycle lock held here, so a caller on a
+    /// worker either asks the pool or learns that the server has stopped. This runs before
+    /// every poll, because a future can be handed from one task to another between two polls.
     fn follow_shutdown_caller(&self, held: &mut Option<Lease>) -> bool {
         let released = {
             let lifecycle = self.info.lifecycle.lock().unwrap();
@@ -994,18 +997,14 @@ impl<P, S> ServerInner<P, S> {
                 return true;
             }
 
-            let active = self.active_runtime.lock().unwrap();
-            let on_worker = active
-                .as_ref()
-                .and_then(|active| active.lease.as_ref())
-                .filter(|lease| lease.on_worker());
-            match (on_worker, held.is_some()) {
-                (Some(lease), false) => {
-                    *held = Some(lease.clone());
+            let pool = self.worker_pool.lock().unwrap();
+            match pool.as_ref().filter(|pool| pool.current_worker().is_some()) {
+                Some(pool) if held.is_none() => {
+                    *held = pool.lease_on_worker();
                     None
                 }
-                (None, true) => held.take(),
-                _ => None,
+                Some(_) => None,
+                None => held.take(),
             }
         };
 

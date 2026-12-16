@@ -4,7 +4,7 @@ use std::{
     io,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Barrier, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
@@ -1856,6 +1856,12 @@ async fn a_shutdown_future_moved_onto_a_worker_is_resumed_before_the_workers_sto
         .expect("the worker never polled the future")
         .expect("the worker dropped the future");
 
+    assert_eq!(
+        pool.lease_count(),
+        2,
+        "the future polled on a worker holds no lease besides the server's"
+    );
+
     // From here on the server holds the only pool handle and the only lease of its own.
     drop(pool);
     drop(draining);
@@ -1894,10 +1900,20 @@ async fn a_shutdown_future_moved_off_a_worker_does_not_keep_the_pool_alive() {
         .await
         .expect("the worker never handed the future over")
         .expect("the worker dropped the future");
+    assert_eq!(
+        pool.lease_count(),
+        2,
+        "the future polled on a worker holds no lease besides the server's"
+    );
 
     // Polled once where it lives now, outside the pool, and then only kept.
     let again = poll_fn(|cx| Poll::Ready(moved.as_mut().poll(cx))).await;
     assert!(again.is_pending(), "shutdown finished while it drained");
+    assert_eq!(
+        pool.lease_count(),
+        1,
+        "the future kept its lease after it was polled outside the pool"
+    );
     drop(draining);
     timeout(TIMEOUT, server.shutdown())
         .await
@@ -1909,4 +1925,72 @@ async fn a_shutdown_future_moved_off_a_worker_does_not_keep_the_pool_alive() {
         .expect("a shutdown future that left its worker kept the pool alive")
         .expect("pool shutdown succeeds");
     drop(moved);
+}
+
+/// Holds `Server::start` inside a middleware until the test lets it go on.
+struct PausedStart {
+    entered: Arc<Barrier>,
+    leave: Arc<Barrier>,
+}
+
+impl Middleware for PausedStart {
+    fn start(&self, _server: &ServerInfo) -> HandlerResult {
+        self.entered.wait();
+        self.leave.wait();
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_task_awaiting_the_shutdown_of_a_starting_server_survives_the_rollback() {
+    let pool = WorkerPool::new(1).expect("pool builds");
+    let entered = Arc::new(Barrier::new(2));
+    let leave = Arc::new(Barrier::new(2));
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .middleware(PausedStart {
+            entered: Arc::clone(&entered),
+            leave: Arc::clone(&leave),
+        })
+        .build()
+        .expect("server builds");
+    let starting = server.clone();
+    let start = tokio::task::spawn_blocking(move || starting.start());
+    tokio::task::spawn_blocking(move || entered.wait())
+        .await
+        .expect("the start never reached the middleware");
+
+    // The server is still starting when a task on a worker asks for its shutdown.
+    let waiter = server.clone();
+    let (polled_tx, polled_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    pool.spawn_on(0, async move {
+        await_after_registered(waiter.shutdown(), polled_tx).await;
+        let _ = done_tx.send(waiter.status());
+    })
+    .expect("spawn_on succeeds");
+    timeout(TIMEOUT, polled_rx)
+        .await
+        .expect("the worker never polled the shutdown")
+        .expect("the worker dropped the shutdown");
+
+    // The start rolls back, and from then on only the waiter can keep the workers alive.
+    pool.close();
+    tokio::task::spawn_blocking(move || leave.wait())
+        .await
+        .expect("the middleware never returned");
+    let started = timeout(TIMEOUT, start)
+        .await
+        .expect("start did not return")
+        .expect("start panicked");
+
+    assert!(
+        started.is_err(),
+        "a shutdown during startup must fail the start, got {started:?}"
+    );
+    let status = timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the shutdown on the worker never finished")
+        .expect("the workers stopped before the shutdown caller on one of them resumed");
+    assert_eq!(status, ServerStatus::Stopped);
 }

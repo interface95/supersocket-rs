@@ -1154,6 +1154,77 @@ async fn lease_fails_when_pool_is_closed_stopped_or_failed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_taken_on_a_worker_works_on_a_closed_pool_until_the_workers_are_told_to_stop() {
+    let (pool, mut exit_rx) =
+        build_tracked_pool(WorkerPool::builder().workers(1), TestHooks::default());
+    let other = WorkerPool::new(1).expect("pool builds");
+    let probe = pool.clone();
+    let (foreign_tx, foreign_rx) = oneshot::channel();
+    other
+        .spawn_on(0, async move {
+            let _ = foreign_tx.send(probe.lease_on_worker().is_some());
+        })
+        .expect("spawn_on succeeds");
+    let foreign = timeout(TIMEOUT, foreign_rx)
+        .await
+        .expect("the other pool never ran the task")
+        .expect("the other pool dropped the task");
+
+    assert!(
+        pool.lease_on_worker().is_none(),
+        "a thread outside the pool got a worker's lease"
+    );
+    assert!(!foreign, "a worker of another pool got a worker's lease");
+
+    // Closed, and kept running by one lease: `lease` refuses, a worker still gets one.
+    let keep = pool.lease().expect("lease succeeds while the pool is open");
+    pool.close();
+    let probe = pool.clone();
+    let (held_tx, held_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (after_tx, after_rx) = oneshot::channel();
+    pool.handle(0).spawn(async move {
+        let lease = probe.lease_on_worker();
+        let _ = held_tx.send(lease.is_some());
+        let _ = release_rx.await;
+        drop(lease);
+
+        // That was the last lease of a closed pool, so the workers have been told to stop.
+        let _ = after_tx.send(probe.lease_on_worker().is_some());
+    });
+    let held = timeout(TIMEOUT, held_rx)
+        .await
+        .expect("the worker never ran the task")
+        .expect("the worker dropped the task");
+
+    assert!(
+        matches!(pool.lease(), Err(WorkerPoolError::Closed)),
+        "lease must fail after close while workers still run"
+    );
+    assert!(
+        held,
+        "a worker of a closed pool that still runs got no lease"
+    );
+
+    // The lease taken on the worker is now the only one, and the task there still resumes.
+    drop(keep);
+    assert_eq!(pool.lease_count(), 1);
+    release_tx.send(()).expect("the task on the worker is gone");
+    let after = timeout(TIMEOUT, after_rx)
+        .await
+        .expect("the task on the worker never resumed")
+        .expect("the workers stopped while a lease taken on one of them remained");
+
+    assert!(!after, "a worker that was told to stop got a lease");
+    let exited = expect_all_exits(&mut exit_rx, 1).await;
+    assert_eq!(exited, HashSet::from([0]));
+    timeout(TIMEOUT, other.shutdown())
+        .await
+        .expect("timed out shutting down the other pool")
+        .expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poll_fn_sanity_check_for_failed_and_shutdown_futures() {
     // Ensure polling `failed()` and `shutdown()` futures does not rely on any implicit sleep.
     let pool = WorkerPool::new(1).expect("pool builds");
