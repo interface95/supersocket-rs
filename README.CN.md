@@ -222,7 +222,7 @@ Listener / accept（max_connections 名额）
 |---|---|
 | `supersocket` | 门面 crate，统一 re-export 核心类型、可选协议模块与 `prelude` |
 | `supersocket-proto` | 协议分包层（`PipelineFilter`、内置过滤器、`PackagePartsFilter`、`PackageEncoder`、`TextPackage`、`CommandPackage`、`ProtocolError`）——**默认不依赖 `tokio`**（仅可选 `codec` feature 引入 `tokio-util`） |
-| `supersocket-connection` | 底层连接读写器（`PackageReader`）、单任务内联批量 `SendQueue`、`Rewind`、可选 `gzip` 流、`send_fmt!` 与 panic 隔离 |
+| `supersocket-connection` | 底层连接读写器（`PackageReader`）、单任务内联批量 `SendQueue` / `QueueWriter`、`Rewind`、可选 `gzip` 流、`send_fmt!` 与 panic 隔离 |
 | `supersocket-server` | 核心服务端、会话、命令、中间件、调度器、TLS、PROXY protocol、配置与 `Bootstrap` / `ServerHost` |
 | `supersocket-client` | `EasyClient`、`UdpClient`、`TypedClientSender`、`Connector` / `ConnectorChain` 与代理连接器 |
 | `supersocket-macros` | `#[command]` 过程宏，用于启动期命令自动发现（`command-discovery` feature） |
@@ -672,6 +672,39 @@ tokio::spawn(async move {
 
 `detach()` 成功后，新发送以及仍在等待队列空间的发送会立即返回 `BrokenPipe`；写任务会在 `close_timeout` 内排空已入队数据，跳过 `PackageHandler::closing` 钩子，并以 `CloseReason::Detached` 关闭会话。实际移交在当前包处理器返回后发生，请务必在另一个任务中等待 `detaching.await`，否则会在处理器内死等。成功时返回包含读写半部与预读字节的 `Detached`（可调用 `into_stream()` 合并回单个流），移交失败时返回 `None`。若必须在当前包的精确边界切换协议，请使用串行处理或将 `max_in_flight` 设为 `1`；更高的并发上限允许框架提前分派后续包，交接时仅保留尚未消费的字节。
 
+`session.detach()` 底层基于 `supersocket::connection`（`supersocket-connection`）提供的连接移交原语实现，编写自定义连接循环或支持协议切换的客户端时也可以直接使用：
+
+- `SendQueue::seal()` 拒绝新的发送并唤醒正在等待缓冲空间的发送方，允许已进入的编码器完成写入，且在调用 `close()` 或 `detach()` 前写端继续运行。
+- `SendQueue::detach()` 与 `close()` 一样停止接收新数据并唤醒写端和等待中的发送方，排空已入队批次，但**保持底层 `AsyncWrite` 传输打开**（跳过 `poll_shutdown`）。
+- 通过 `SendQueue::writer(write_half, send_timeout)` 创建 `QueueWriter` 并调用 `poll_drain` 或 `finish().await` 排空队列，随后调用 `QueueWriter::into_inner()` 取回 `Option<W>`（若之前发生写入、刷新、超时或关闭错误导致传输已丢弃，则返回 `None`）。需要取回写端时请使用 `writer(...)`，不要使用会消耗写端的 `run_writer(...)`。
+- `PackageReader::into_parts()` 返回 `(reader, buffered)`，分别给出底层 `AsyncRead` 以及已从套接字读出但尚未被过滤器消费的字节。
+- `Rewind::new(buffered.freeze(), stream)` 将尚未消费的预读字节放回流前端（前缀为空或读完后立即释放缓冲区），同时写入操作直接透传到底层流。
+
+```rust
+use supersocket::{
+    connection::{PackageReader, ReadOptions, Rewind, SendQueue},
+    prelude::*,
+};
+
+let (read_half, write_half) = tokio::io::split(stream);
+let reader = PackageReader::new(
+    read_half,
+    Box::new(LineFilter::default()),
+    ReadOptions::default(),
+);
+let queue = SendQueue::new(64 * 1024);
+let mut writer = queue.writer(write_half, None);
+
+// 排空已入队回复但不关闭底层传输，随后取回读写两端。
+queue.detach();
+writer.finish().await?;
+let (read_half, buffered) = reader.into_parts();
+let Some(write_half) = writer.into_inner() else {
+    return Ok(());
+};
+let stream = Rewind::new(buffered.freeze(), read_half.unsplit(write_half));
+```
+
 #### 流包装层与单监听器定制
 
 `StreamLayer`（对应 SuperSocket `IConnectionStreamInitializer`）在 TLS 握手之后包装连接。开启 `gzip` feature 后，内置的 `GzipLayer` 提供双向 gzip 压缩，客户端配合 `GzipConnector` 使用：
@@ -967,7 +1000,7 @@ EasyClient::builder(LineFilter::default)
 
 `ConnectorChain` 把一串连接器组合成单个 `Connector`（对应 SuperSocket 的 `ConnectorBase` / `NextConnector` / `BuildConnectors`），例如 `ConnectorChain::new(TcpConnector::new()).then(TlsConnector::new())` 可用于连接 HTTPS 代理。
 
-代理连接器架构参照 `SuperSocket.Client.Proxy`。自定义代理可实现 `ProxyConnector`（对应 `ProxyConnectorBase`）：先用 `validate_target` 校验目标、用 `create_default_connector`（默认 `TcpConnector`）连接代理，再在 `connect_proxy` 中借助 `ProxyConnection` 完成握手——通过 `send` 发送请求，用 `PipelineFilter`（含 `next_filter` 多步切换）和 `receive_step` / `receive` 读取回复，最后调用 `detach()` 交出连接，代理在最后回复后已提前发来的目标数据也会完整保留。
+代理连接器架构参照 `SuperSocket.Client.Proxy`。自定义代理可实现 `ProxyConnector`（对应 `ProxyConnectorBase`）：先用 `validate_target` 校验目标、用 `create_default_connector`（默认 `TcpConnector`）连接代理，再在 `connect_proxy` 中借助 `ProxyConnection` 完成握手——通过 `send` 发送请求，用 `PipelineFilter`（含 `next_filter` 多步切换）和 `receive_step` / `receive` 读取回复，最后调用 `detach()` 交出连接（内部基于 `supersocket::connection` 的 `PackageReader::into_parts()` 与 `Rewind`，完整保留代理在最后回复后已提前发来的目标数据）。`EasyClient` 本身不暴露 `detach()` 方法；若客户端在代理握手之外也需要连接移交，可直接使用[外部连接接入与协议移交](#外部连接接入与协议移交)中介绍的 `supersocket::connection` 移交原语。
 
 `ClientBuilder` 可长期保留并克隆，用于断线重连或连接池；每次建连都会重新创建协议过滤器。
 
