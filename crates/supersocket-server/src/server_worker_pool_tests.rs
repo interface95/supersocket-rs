@@ -202,7 +202,13 @@ async fn start_fails_on_closed_or_failed_pool_and_starts_nothing() {
         .build()
         .expect("server builds");
 
-    assert!(server.start().is_err(), "closed pool must reject start");
+    assert!(
+        matches!(
+            server.start(),
+            Err(Error::WorkerPool(WorkerPoolError::Closed))
+        ),
+        "closed pool must reject start"
+    );
     assert_eq!(server.status(), ServerStatus::Idle);
     assert!(!factory_called.load(Ordering::SeqCst));
     assert!(!middleware_started.load(Ordering::SeqCst));
@@ -232,7 +238,10 @@ async fn start_fails_on_closed_or_failed_pool_and_starts_nothing() {
         .expect("second server builds");
 
     assert!(
-        second_server.start().is_err(),
+        matches!(
+            second_server.start(),
+            Err(Error::WorkerPool(WorkerPoolError::Closed))
+        ),
         "closed pool with active lease must reject new start"
     );
     assert_eq!(second_server.status(), ServerStatus::Idle);
@@ -275,7 +284,10 @@ async fn start_fails_on_closed_or_failed_pool_and_starts_nothing() {
         .expect("server builds");
 
     assert!(
-        server_on_failed.start().is_err(),
+        matches!(
+            server_on_failed.start(),
+            Err(Error::WorkerPool(WorkerPoolError::Failed))
+        ),
         "failed pool must reject start"
     );
     assert_eq!(server_on_failed.status(), ServerStatus::Idle);

@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::ListenAddr;
+use crate::{ListenAddr, WorkerPoolError};
 
 /// A boxed error. Any `std::error::Error + Send + Sync` converts into it with `?`.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -65,6 +65,12 @@ pub enum Error {
     /// [`max_connections`](crate::ServerOptions::max_connections) sessions are being served.
     #[error("the connection limit is reached")]
     ConnectionLimit,
+
+    /// The pool given to [`ServerBuilder::worker_pool`](crate::ServerBuilder::worker_pool) is
+    /// closed or one of its workers has failed, so [`Server::start`](crate::Server::start)
+    /// started nothing.
+    #[error("the worker pool cannot be used: {0}")]
+    WorkerPool(#[from] WorkerPoolError),
 
     /// Any other I/O error.
     #[error(transparent)]

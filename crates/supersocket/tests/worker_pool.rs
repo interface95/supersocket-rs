@@ -16,7 +16,8 @@ use common::{Client, WAIT, next_reason, start, track_close_reasons};
 use supersocket::{
     BoxError, BoxStream, ConnectionInfo, ConnectionParts, Detached, Error, ListenAddr,
     ListenOptions, Listener, PackageHandling, ServerBuilder, ServerInfo, ServerStatus,
-    SessionStore, StreamLayer, WorkerHandoff, WorkerPool, bytes::BytesMut, prelude::*,
+    SessionStore, StreamLayer, WorkerHandoff, WorkerPool, WorkerPoolError, bytes::BytesMut,
+    prelude::*,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1037,7 +1038,10 @@ async fn closed_pool_prevents_server_start() {
     let first_attempt = server.start();
 
     assert!(
-        first_attempt.is_err(),
+        matches!(
+            first_attempt,
+            Err(Error::WorkerPool(WorkerPoolError::Closed))
+        ),
         "starting a server on a closed pool must fail, got {first_attempt:?}"
     );
     assert_eq!(server.status(), ServerStatus::Idle);
@@ -1053,7 +1057,10 @@ async fn closed_pool_prevents_server_start() {
     let second_attempt = server.start();
 
     assert!(
-        second_attempt.is_err(),
+        matches!(
+            second_attempt,
+            Err(Error::WorkerPool(WorkerPoolError::Closed))
+        ),
         "starting a server on a shut-down pool must still fail, got {second_attempt:?}"
     );
     assert_eq!(server.status(), ServerStatus::Idle);
@@ -2004,7 +2011,7 @@ async fn concurrent_package_handling_overlaps_on_same_worker_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn three_hundred_concurrent_connections_echo_and_drain_to_zero() {
+async fn bursts_of_concurrent_connections_echo_and_drain_to_zero() {
     let pool = WorkerPool::new(4).unwrap();
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
     let (server, address) = start(
@@ -2016,32 +2023,37 @@ async fn three_hundred_concurrent_connections_echo_and_drain_to_zero() {
         }),
     );
 
-    let total = 300;
-    let mut tasks = Vec::with_capacity(total);
-    for index in 0..total {
-        tasks.push(tokio::spawn(async move {
-            let mut client = Client::connect(address).await;
-            client.send(format!("echo-{index}\r\n")).await;
-            let reply = client.line().await;
-            let (payload, worker) = split_tagged_reply(&reply);
-            assert_eq!(payload, format!("echo-{index}"));
-            worker.to_owned()
-        }));
-    }
+    // A burst stays below the smallest default listen backlog (128 on macOS). A larger one can
+    // overflow the accept queue before the server is scheduled, and the kernel then resets
+    // connections for a reason that has nothing to do with the server.
+    let bursts = 3;
+    let per_burst = 100;
+    let mut workers = Vec::with_capacity(bursts * per_burst);
+    for burst in 0..bursts {
+        let mut tasks = Vec::with_capacity(per_burst);
+        for index in 0..per_burst {
+            tasks.push(tokio::spawn(async move {
+                let mut client = Client::connect(address).await;
+                client.send(format!("echo-{burst}-{index}\r\n")).await;
+                let reply = client.line().await;
+                let (payload, worker) = split_tagged_reply(&reply);
+                assert_eq!(payload, format!("echo-{burst}-{index}"));
+                worker.to_owned()
+            }));
+        }
 
-    let mut workers = Vec::with_capacity(total);
-    for task in tasks {
-        let worker = timeout(WAIT, task).await.unwrap().unwrap();
-        workers.push(worker);
+        for task in tasks {
+            workers.push(timeout(WAIT, task).await.unwrap().unwrap());
+        }
     }
 
     timeout(WAIT, async {
-        for _ in 0..total {
+        for _ in 0..bursts * per_burst {
             closed_rx.recv().await.unwrap();
         }
     })
     .await
-    .expect("not all 300 sessions closed in time");
+    .expect("not every session closed in time");
 
     assert_eq!(server.info().session_count(), 0);
     for (index, worker) in workers.iter().enumerate() {

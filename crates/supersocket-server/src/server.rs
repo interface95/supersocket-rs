@@ -620,6 +620,16 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// [`Server::serve_connection`] keep running on the caller's runtime, which drives their
     /// I/O. See [`WorkerPool`] for what running on a worker means for handlers. Several servers
     /// may share a pool; a server never shuts it down.
+    ///
+    /// [`Server::start`] fails with [`Error::WorkerPool`] and starts nothing if the pool is
+    /// closed or has failed. A started server keeps the pool's threads alive until its shutdown
+    /// has finished, and so does each half of a connection taken over with
+    /// [`Session::detach`] until it is dropped.
+    ///
+    /// If a worker thread dies, the server shuts down. The sessions that ran on that worker are
+    /// removed from the container, but their tasks are dropped rather than finished, so
+    /// [`Middleware::unregister_session`], [`SessionState::on_closed`] and
+    /// [`on_closed`](Self::on_closed) do not run for them.
     pub fn worker_pool(mut self, pool: WorkerPool) -> Self {
         self.worker_pool = Some(pool);
         self
@@ -1392,11 +1402,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         activate: Option<&CancellationToken>,
     ) -> Result<Vec<ListenAddr>, Error> {
         let server = &self.inner;
-        let caller_runtime = if server.uses_worker_pool {
-            Some(Handle::current())
-        } else {
-            Handle::try_current().ok()
-        };
+        // Only a server with a worker pool needs to find its way back to this runtime.
+        let caller_runtime = server.uses_worker_pool.then(Handle::current);
 
         // Shutdown must wait for synchronous startup, including rollback and the registration
         // of listener tasks. Never hold the lifecycle lock while calling application code.
@@ -1414,10 +1421,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         let pool = server.worker_pool.lock().unwrap().clone();
         let mut started = 0;
         let mut prepare = || {
-            let lease = pool
-                .as_ref()
-                .map(|pool| pool.lease().map_err(|err| Error::Io(io::Error::other(err))))
-                .transpose()?;
+            let lease = pool.as_ref().map(WorkerPool::lease).transpose()?;
             let bound = server
                 .endpoints
                 .iter()
@@ -1473,7 +1477,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
             if let Some(pool) = &pool {
                 if pool.is_failed() {
-                    return Err(Error::Io(io::Error::other(WorkerPoolError::Failed)));
+                    return Err(WorkerPoolError::Failed.into());
                 }
             }
 
@@ -1483,13 +1487,16 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 return Err(Error::NotRunning);
             }
 
-            *server.active_runtime.lock().unwrap() = Some(ActiveRuntime {
-                handle: caller_runtime.clone(),
-                lease,
-                _supervisor_stop: supervisor_stop
-                    .as_ref()
-                    .map(|token| token.clone().drop_guard()),
-            });
+            if pool.is_some() {
+                *server.active_runtime.lock().unwrap() = Some(ActiveRuntime {
+                    handle: caller_runtime.clone(),
+                    lease,
+                    _supervisor_stop: supervisor_stop
+                        .as_ref()
+                        .map(|token| token.clone().drop_guard()),
+                });
+            }
+
             *lifecycle = Lifecycle::Running;
             Ok((bound, created, addresses, supervisor_stop))
         };
@@ -1755,11 +1762,12 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             return;
         };
 
-        if started && (server.uses_worker_pool || !server.on_shutdown.is_empty()) {
+        if started && server.uses_worker_pool {
             if let Some(runtime) = server.caller_runtime() {
-                // Finalization must outlive any one waiter and run on the caller's runtime,
-                // never on a worker runtime that may be stopping. Constructing the guard before
-                // spawning guarantees `finish_shutdown` runs even if the runtime rejects the task.
+                // With a worker pool, finalization runs on the runtime that started the server,
+                // never on a worker that may be stopping, and must outlive any one waiter.
+                // Constructing the guard before spawning guarantees `finish_shutdown` runs even
+                // if the runtime rejects the task.
                 let guard = FinalizeGuard {
                     owner: Some(self.clone()),
                 };
