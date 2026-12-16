@@ -59,7 +59,7 @@ async fn main() -> Result<(), supersocket::Error> {
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"json"、"udp"、"kcp"、"quic"、"http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"command-discovery"、"json"、"udp"、"kcp"、"quic"、"http"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -68,6 +68,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```sh
 cargo run --example echo_server        # nc 127.0.0.1 4040
 cargo run --example command_server
+cargo run --example discovery_server --features command-discovery
 cargo run --example session_server    # 自定义会话、命令与中间件配合使用
 cargo run --example custom_protocol
 cargo run --example live_chat
@@ -220,6 +221,37 @@ Server::builder(LineFilter::default).commands_with(
     },
 )
 ```
+
+### 自动发现命令
+
+开启 `command-discovery`，在上面的 `Add` 和 `Secret` 结构体上分别加上属性，保留原来的
+`AsyncCommand` 实现。启动时就可以按组注册命令，无需逐个调用 `add`。
+
+```rust
+use supersocket::prelude::*;
+
+#[command]
+struct Add;
+
+#[command(group = "admin", filter = RequireLogin)]
+struct Secret;
+
+Server::builder(CommandLineFilter::default).commands(|commands| {
+    commands.discover().discover_group("admin").filter(Timing);
+})
+```
+
+`discover()` 只加载未分组的命令。`discover_group("admin")` 只加载该组，分组本身不做鉴权。
+可以在同一闭包中用 `add` 注册需要传入依赖的命令。重复的 key 会在配置时触发 panic。
+只有编译并链接到程序中的模块才会参与发现，新文件仍需用 `mod` 引入。
+如果命令放在单独的 crate 中，启动程序没有直接使用其中的类型，可以用 `use my_commands as _;` 引入该 crate。
+见[可运行示例](crates/supersocket/examples/discovery_server.rs)。
+
+默认使用 `CommandPackage` 和会话状态 `()`。用 `#[command(package = MyPacket, state = MyState)]`
+指定其他类型，只有两者都匹配才会注册。带字段的命令需要实现 `Default`。
+`key = "SUM"` 可覆盖注册时的 key。开启对应 feature 后，`#[command(json)]` 适用于
+`JsonCommand`，`#[command(websocket)]` 适用于 `WebSocketCommand`，两者组合适用于
+`JsonWebSocketCommand`。
 
 ### 会话
 
@@ -1065,7 +1097,6 @@ cargo run --example bootstrap --features config -- servers.toml
 ## 路线图
 
 - 跑一遍 Autobahn 测试套件
-- 用派生宏注册命令
 
 ## 许可证
 

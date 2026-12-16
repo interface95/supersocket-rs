@@ -19,6 +19,8 @@ client = ["dep:supersocket-client"]
 tls = ["supersocket-client?/tls"]
 ## Per-message compression (RFC 7692 `permessage-deflate`) for the server and the client.
 deflate = ["dep:flate2"]
+## Automatic command discovery; see `WebSocketCommands::discover`.
+command-discovery = ["supersocket-server/command-discovery"]
 ## `JsonWebSocketCommand`, commands whose message body is JSON.
 json = ["supersocket-server/json", "dep:serde"]
 

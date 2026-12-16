@@ -19,6 +19,8 @@ tls = ["dep:tokio-rustls"]
 config = ["dep:serde_json", "dep:tempfile", "dep:toml", "dep:toml_edit"]
 ## `GzipLayer`, which compresses connections with gzip.
 gzip = ["supersocket-connection/gzip"]
+## Automatic command discovery; see `Commands::discover`.
+command-discovery = ["dep:inventory"]
 ## `JsonCommand`, commands whose package body is JSON.
 json = ["dep:serde_json"]
 
@@ -34,6 +36,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signa
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
+inventory = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
