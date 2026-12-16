@@ -3,13 +3,15 @@ use std::{
     borrow::Borrow,
     collections::HashMap,
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::SocketAddr,
+    pin::pin,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -973,17 +975,43 @@ impl<P, S> ServerInner<P, S> {
             .and_then(|active| active.lease.clone())
     }
 
-    /// A lease for a caller that runs on a worker of the server's pool, so that the workers
-    /// outlive what the caller still has to do. A caller anywhere else gets none: it does not
-    /// depend on the workers and must not keep them alive.
-    fn worker_caller_lease(&self) -> Option<Lease> {
-        self.active_runtime
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|active| active.lease.as_ref())
-            .filter(|lease| lease.on_worker())
-            .cloned()
+    /// Keeps the workers alive for a `shutdown` caller while it is polled on one of them, and
+    /// stops doing so once it is polled anywhere else. Returns `true` if the server has
+    /// stopped, in which case nothing is left to wait for.
+    ///
+    /// Finishing a shutdown releases the server's own lease, which may stop the workers before
+    /// a task on one of them that awaits the shutdown is polled again, so such a caller holds a
+    /// lease of its own in `held`. A caller anywhere else must hold none: it does not depend on
+    /// the workers, and a future that is kept but no longer polled must not keep them alive.
+    /// `finish_shutdown` takes the server's lease and publishes `Stopped` under the lifecycle
+    /// lock held here, so a caller on a worker either gets a lease or learns that the server
+    /// has stopped. This runs before every poll, because a future can be handed from one task
+    /// to another between two polls.
+    fn follow_shutdown_caller(&self, held: &mut Option<Lease>) -> bool {
+        let released = {
+            let lifecycle = self.info.lifecycle.lock().unwrap();
+            if matches!(*lifecycle, Lifecycle::Stopped) {
+                return true;
+            }
+
+            let active = self.active_runtime.lock().unwrap();
+            let on_worker = active
+                .as_ref()
+                .and_then(|active| active.lease.as_ref())
+                .filter(|lease| lease.on_worker());
+            match (on_worker, held.is_some()) {
+                (Some(lease), false) => {
+                    *held = Some(lease.clone());
+                    None
+                }
+                (None, true) => held.take(),
+                _ => None,
+            }
+        };
+
+        // Outside the locks: releasing a lease may stop the workers.
+        drop(released);
+        false
     }
 
     fn caller_runtime(&self) -> Option<Handle> {
@@ -1750,13 +1778,32 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// The shutdown waits for handlers that are running, so a handler or another session
     /// callback of this server must not await it: it would wait for itself. Start a task for it
     /// instead, with `tokio::spawn`. Such a task may run anywhere, a worker of the server's
-    /// [`WorkerPool`] included: it is resumed before the workers stop.
+    /// [`WorkerPool`] included: it is resumed before the workers stop. A future that was last
+    /// polled on a worker keeps the pool's threads alive until it completes or is dropped.
     pub async fn shutdown(&self) {
         let server = &self.inner;
+        if !server.uses_worker_pool {
+            return self.run_shutdown().await;
+        }
+
+        let mut shutdown = pin!(self.run_shutdown());
+        let mut lease = None;
+        poll_fn(|cx| {
+            if server.follow_shutdown_caller(&mut lease) {
+                return Poll::Ready(());
+            }
+
+            shutdown.as_mut().poll(cx)
+        })
+        .await;
+    }
+
+    async fn run_shutdown(&self) {
+        let server = &self.inner;
         tracing::info!(server = server.info.name(), "shutting down");
-        let (previous, _pool) = {
+        let previous = {
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
-            let previous = match *lifecycle {
+            match *lifecycle {
                 Lifecycle::Stopped => return,
                 Lifecycle::Stopping { .. } | Lifecycle::Finalizing => None,
                 _ => {
@@ -1764,14 +1811,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                     let state = std::mem::replace(&mut *lifecycle, Lifecycle::Stopping { started });
                     Some((state, server.tracker.token()))
                 }
-            };
-
-            // Finishing the shutdown releases the server's lease, which may stop the workers.
-            // A task on a worker that awaits this future must still be resumed, so it holds a
-            // lease of its own until this future completes or is dropped. `finish_shutdown`
-            // takes the server's lease under this lock, so such a caller either sees `Stopped`
-            // above or gets its lease here.
-            (previous, server.worker_caller_lease())
+            }
         };
 
         server.cancel_shutdown();

@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::{Future, poll_fn},
     io,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -1820,4 +1820,93 @@ async fn a_shutdown_future_that_is_no_longer_polled_does_not_keep_the_pool_alive
         .expect("a shutdown future that is no longer polled kept the pool alive")
         .expect("pool shutdown succeeds");
     drop(parked);
+}
+
+type MovedShutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_future_moved_onto_a_worker_is_resumed_before_the_workers_stop() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    server.start().expect("server starts");
+
+    // First polled outside the pool. The token keeps the drain open for that poll.
+    let draining = server.inner.tracker.token();
+    let waiter = server.clone();
+    let mut moved: MovedShutdown = Box::pin(async move { waiter.shutdown().await });
+    let first = poll_fn(|cx| Poll::Ready(moved.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "shutdown finished on its first poll");
+
+    let (polled_tx, polled_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    pool.spawn_on(0, async move {
+        let again = poll_fn(|cx| Poll::Ready(moved.as_mut().poll(cx))).await;
+        assert!(again.is_pending(), "shutdown finished while it drained");
+        let _ = polled_tx.send(());
+        moved.await;
+        let _ = done_tx.send(());
+    })
+    .expect("spawn_on succeeds");
+    timeout(TIMEOUT, polled_rx)
+        .await
+        .expect("the worker never polled the future")
+        .expect("the worker dropped the future");
+
+    // From here on the server holds the only pool handle and the only lease of its own.
+    drop(pool);
+    drop(draining);
+    timeout(TIMEOUT, server.shutdown())
+        .await
+        .expect("another caller could not finish the shutdown");
+
+    timeout(TIMEOUT, done_rx)
+        .await
+        .expect("the future on the worker never resumed")
+        .expect("the workers stopped before the shutdown future that was moved onto one resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_future_moved_off_a_worker_does_not_keep_the_pool_alive() {
+    let pool = WorkerPool::new(2).expect("pool builds");
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .listen("127.0.0.1:0")
+        .build()
+        .expect("server builds");
+    server.start().expect("server starts");
+
+    // First polled on a worker. The token keeps the drain open for that poll.
+    let draining = server.inner.tracker.token();
+    let waiter = server.clone();
+    let (handed_tx, handed_rx) = oneshot::channel::<MovedShutdown>();
+    pool.spawn_on(0, async move {
+        let mut moved: MovedShutdown = Box::pin(async move { waiter.shutdown().await });
+        let first = poll_fn(|cx| Poll::Ready(moved.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "shutdown finished on its first poll");
+        let _ = handed_tx.send(moved);
+    })
+    .expect("spawn_on succeeds");
+    let mut moved = timeout(TIMEOUT, handed_rx)
+        .await
+        .expect("the worker never handed the future over")
+        .expect("the worker dropped the future");
+
+    // Polled once where it lives now, outside the pool, and then only kept.
+    let again = poll_fn(|cx| Poll::Ready(moved.as_mut().poll(cx))).await;
+    assert!(again.is_pending(), "shutdown finished while it drained");
+    drop(draining);
+    timeout(TIMEOUT, server.shutdown())
+        .await
+        .expect("another caller could not finish the shutdown");
+
+    assert_eq!(server.status(), ServerStatus::Stopped);
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("a shutdown future that left its worker kept the pool alive")
+        .expect("pool shutdown succeeds");
+    drop(moved);
 }
