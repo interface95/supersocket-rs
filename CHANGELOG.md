@@ -118,6 +118,17 @@ The first release.
 - `handshake_timeout` now starts as soon as a connection is admitted and before its task is
   dispatched, so queue wait before the first poll counts toward the limit; expired deadlines
   never produce a session, with or without middleware.
+- `WorkerPool` (with `WorkerPoolBuilder` and `WorkerPoolError`) runs a configurable number of
+  dedicated OS threads, each driving its own `current_thread` Tokio runtime
+  (`supersocket-worker-<index>` by default), with `close`, `shutdown`, `is_failed` and `failed`
+  lifecycle management.
+- `ServerBuilder::worker_pool` assigns connections accepted by built-in TCP and Unix listeners
+  (including TLS, PROXY protocol, stream layers and connection factories) round-robin to the
+  pool's workers while keeping one `SessionContainer`, `max_connections`, session IDs and
+  shutdown per server; custom `Listener`s and `Server::serve_connection*` stay on the caller's
+  runtime. Several servers may share a pool; started servers and detached connections
+  (`Session::detach`) keep it alive without closing it, `Server::start` fails on a closed or
+  failed pool, and an unexpected worker exit shuts down every server using the pool.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
@@ -247,3 +258,10 @@ The first release.
   connections were served. Built with `--cfg tokio_unstable`, it can add the scheduler counters
   of its own runtime, and with the `schedule-latency` feature how long its tasks waited to be
   polled.
+- `bench_pipeline` adds `RELAY` and `BROADCAST` (`locked` and `snapshot`, with `NAME` binding
+  keys via `Session::bind_key`) and `BENCH_RUNTIME=dedicated`, which runs one server backed by a
+  `WorkerPool` and one shared `SessionContainer` (with `BENCH_HANDOFF=enter|reregister` and
+  worker-side `RT_EVENT_INTERVAL` / `RT_GLOBAL_QUEUE_INTERVAL`).
+- `pipeline` adds the `mixed` subcommand to measure local `ECHO`, cross-session `RELAY`,
+  `BROADCAST` fan-out (`locked` vs `snapshot`), local latency during broadcast bursts, connection
+  churn and per-connection fairness in one JSON report.

@@ -284,10 +284,12 @@ cargo build --release -p supersocket --example bench_pipeline
 cargo build --release -p supersocket-bench --bins
 ulimit -n 100000
 
-# One of the servers on CPUs 0-5: the default runtime, the smaller I/O batches or a thread per core.
+# One of the servers on CPUs 0-5: the default runtime, the smaller I/O batches, a thread per core,
+# or a dedicated worker pool.
 BENCH_THREADS=6 taskset -c 0-5 target/release/examples/bench_pipeline &
 # BENCH_THREADS=6 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 0-5 target/release/examples/bench_pipeline &
 # BENCH_THREADS=6 BENCH_RUNTIME=percore taskset -c 0-5 target/release/examples/bench_pipeline &
+# BENCH_THREADS=6 BENCH_RUNTIME=dedicated taskset -c 0-5 target/release/examples/bench_pipeline &
 server=$!
 
 # The client with 16 threads on 16 CPUs that share no core with the server's (here CPUs n and
@@ -301,8 +303,12 @@ Run every case three times, alternating the servers, and take the medians. For t
 start `dotnet tools/bench/dotnet/bin/Release/net11.0/PipelineBench.dll` the same way with
 `DOTNET_PROCESSOR_COUNT=6`. `bench_pipeline`, `raw_server` and `pipeline` all read the Tokio
 runtime settings `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
-`RT_MAX_IO_EVENTS_BUSY`; the comment at the top of `crates/supersocket/examples/bench_pipeline.rs`
-describes every variable.
+`RT_MAX_IO_EVENTS_BUSY` (in `BENCH_RUNTIME=dedicated`, only `RT_EVENT_INTERVAL` and
+`RT_GLOBAL_QUEUE_INTERVAL` apply to the workers' runtimes; `RT_MAX_IO_EVENTS`,
+`RT_MAX_IO_EVENTS_BUSY`, `RT_DISABLE_LIFO` and `RT_METRICS` are rejected, and
+`BENCH_HANDOFF=enter|reregister` selects the socket hand-off); the comment at the top of
+`crates/supersocket/examples/bench_pipeline.rs` describes every variable. The tables above do not
+include `BENCH_RUNTIME=dedicated`, which has not been measured yet.
 
 ### Scheduler metrics
 
@@ -317,7 +323,8 @@ cargo build --release -p supersocket-bench --bin pipeline --features schedule-la
 ```
 
 Then run them from `target/unstable/release` with `RT_METRICS=1`; this `bench_pipeline` build
-also takes `RT_DISABLE_LIFO=1`. Every 500 ms the server prints a `METRICS` line with the counters of all
+also takes `RT_DISABLE_LIFO=1` (both apply to `multithread` and `percore` modes and are rejected
+in `dedicated` mode). Every 500 ms the server prints a `METRICS` line with the counters of all
 its runtimes and workers added up:
 
 | Field | Meaning |
@@ -365,7 +372,8 @@ BENCH_THREADS=16 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 6-15,2
   target/release/pipeline run 127.0.0.1:4040 5000 10 32 1 $! raw-percore-5000
 ```
 
-`BENCH_PORT`, `BENCH_THREADS` and `BENCH_RUNTIME` work as for `bench_pipeline`, and so do the
+`BENCH_PORT`, `BENCH_THREADS` and `BENCH_RUNTIME` (`multithread` or `percore`) work as for
+`bench_pipeline`, and so do the
 runtime settings `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
 `RT_MAX_IO_EVENTS_BUSY`; `raw_server` ignores `RT_DISABLE_LIFO` and `RT_METRICS`. With
 `RAW_WRITER_TASK=1` the reading task queues the replies for a separate writer task per connection
@@ -385,8 +393,8 @@ where .NET slows down more, the two served 2.28 and 2.45 times as many.
 ## Mixed workload (local echo, cross-session relay, broadcasts and churn)
 
 The closed-loop `run` benchmark exercises almost no cross-thread wake-ups. In a server that spreads
-connections over dedicated `current_thread` runtimes while sharing one `SessionContainer` (reserved
-as `BENCH_RUNTIME=dedicated` at `run_dedicated` in `crates/supersocket/examples/bench_pipeline.rs`),
+connections over dedicated `current_thread` runtimes while sharing one `SessionContainer`
+(`BENCH_RUNTIME=dedicated` in `crates/supersocket/examples/bench_pipeline.rs`),
 new connections, cross-session sends and broadcasts all arrive through each worker runtime's
 external injection queue, which is checked only every `global_queue_interval` ticks while local
 work is ready. The `mixed` subcommand of `pipeline` runs all four workloads at once so runtime
@@ -410,15 +418,26 @@ spreads connections across listeners, relays to sessions on other servers return
 and broadcasts only cover one server's share (on macOS `SO_REUSEPORT` routes all connections to one
 listener). That makes `percore` the no-cross-thread baseline.
 
+In `BENCH_RUNTIME=dedicated` mode, `bench_pipeline` builds one `WorkerPool` with `BENCH_THREADS`
+dedicated `current_thread` worker threads (`supersocket-worker-<index>`) and one `Server` started
+from a small `current_thread` runtime that only accepts and coordinates. Accepted connections are
+assigned round-robin across the workers while sharing one `SessionContainer`, so `RELAY` and
+`BROADCAST` reach every connected session regardless of which worker runs it, unlike `percore`.
+`BENCH_HANDOFF=enter|reregister` (default `enter`) chooses how accepted sockets reach a worker,
+`RT_EVENT_INTERVAL` and `RT_GLOBAL_QUEUE_INTERVAL` apply to the workers' runtimes, and settings
+that cannot apply through the public `WorkerPool` API (`RT_MAX_IO_EVENTS`,
+`RT_MAX_IO_EVENTS_BUSY`, `RT_DISABLE_LIFO`, `RT_METRICS`) are rejected.
+
 ### Commands and configuration
 
 ```sh
 cargo build --release -p supersocket --example bench_pipeline
 cargo build --release -p supersocket-bench --bin pipeline
 
-# Start the server in default (multithread) mode or percore mode:
+# Start the server in default (multithread), percore or dedicated worker-pool mode:
 BENCH_PORT=4040 BENCH_THREADS=4 target/release/examples/bench_pipeline &
 # BENCH_PORT=4040 BENCH_THREADS=4 BENCH_RUNTIME=percore target/release/examples/bench_pipeline &
+# BENCH_PORT=4040 BENCH_THREADS=4 BENCH_RUNTIME=dedicated BENCH_HANDOFF=enter target/release/examples/bench_pipeline &
 server=$!
 
 # Run the mixed workload (200 connections, 3 s measurement, 32-byte payload):
