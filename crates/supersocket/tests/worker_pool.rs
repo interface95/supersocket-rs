@@ -1371,10 +1371,8 @@ struct TempSocketPath(std::path::PathBuf);
 #[cfg(unix)]
 impl TempSocketPath {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "supersocket-worker-pool-{}-{label}.sock",
-            std::process::id()
-        ));
+        // A socket path holds about 100 bytes and the temporary directory may use half of them.
+        let path = std::env::temp_dir().join(format!("ss-wp-{}-{label}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         Self(path)
     }
@@ -1453,7 +1451,7 @@ async fn unix_listener_sessions_run_on_workers_enter() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unix_listener_sessions_run_on_workers_reregister() {
-    check_unix_listener_runs_on_workers(WorkerHandoff::Reregister, "reregister").await;
+    check_unix_listener_runs_on_workers(WorkerHandoff::Reregister, "rereg").await;
 }
 
 struct RecordingBannerLayer {
@@ -2129,4 +2127,140 @@ async fn default_server_without_worker_pool_runs_off_worker_threads() {
     }
 
     timeout(WAIT, server.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_connection_from_another_runtime_runs_on_the_runtime_that_started_the_server() {
+    const OTHER: &str = "another-runtime";
+
+    let pool = WorkerPool::new(2).unwrap();
+    let (server, _address) = start(worker_echo_builder(pool.clone(), WorkerHandoff::Enter));
+    let other = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name(OTHER)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (peer, stream) = tokio::io::duplex(1024);
+    let (r, w) = tokio::io::split(peer);
+    let mut client = Client::new(r, w);
+
+    let handed = server.clone();
+    let caller = timeout(
+        WAIT,
+        other.spawn(async move {
+            handed
+                .serve_connection(stream, ConnectionInfo::default())
+                .map(|()| current_thread_name())
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    client.send(b"first\r\n").await;
+    let first = client.line().await;
+
+    // The connection must not depend on the runtime that handed it over.
+    other.shutdown_background();
+    client.send(b"second\r\n").await;
+    let second = client.line().await;
+
+    assert_eq!(caller, OTHER);
+    for (reply, expected) in [(&first, "first"), (&second, "second")] {
+        let (payload, thread) = split_tagged_reply(reply);
+        assert_eq!(payload, expected);
+        assert!(
+            !is_worker_thread(thread) && thread != OTHER,
+            "a handed-over connection runs on the runtime that started the server, got {thread:?}"
+        );
+    }
+
+    assert_eq!(server.info().session_count(), 1);
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    timeout(WAIT, pool.shutdown()).await.unwrap().unwrap();
+}
+
+async fn check_handshake_deadline_passes_while_worker_is_blocked(handoff: WorkerHandoff) {
+    let pool = WorkerPool::new(1).unwrap();
+    let limit = Duration::from_secs(1);
+    let (blocked_tx, mut blocked_rx) = mpsc::unbounded_channel();
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let (server, address) = start(
+        Server::builder(LineFilter::default)
+            .worker_pool(pool.clone())
+            .worker_handoff(handoff)
+            .require_handshake()
+            .configure(move |options| options.handshake_timeout = limit)
+            .on_connected(move |session| {
+                let connected_tx = connected_tx.clone();
+                async move {
+                    let _ = connected_tx.send(session.id());
+                }
+            })
+            .on_package(move |session, package: TextPackage| {
+                let blocked_tx = blocked_tx.clone();
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    if !session.is_handshake_complete() {
+                        session.complete_handshake();
+                        session.send("welcome\r\n").await?;
+                        return Ok(());
+                    }
+
+                    // Blocks the only worker thread, as a misbehaving handler would.
+                    let _ = blocked_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv_timeout(WAIT);
+                    session
+                        .send(format!("{}:released\r\n", package.text))
+                        .await?;
+                    Ok(())
+                }
+            }),
+    );
+    let mut blocker = Client::connect(address).await;
+    blocker.send(b"hello\r\n").await;
+    assert_eq!(blocker.line().await, "welcome");
+    timeout(WAIT, connected_rx.recv()).await.unwrap().unwrap();
+    blocker.send(b"block\r\n").await;
+    timeout(WAIT, blocked_rx.recv()).await.unwrap().unwrap();
+
+    // The server accepts this connection on the caller's runtime, where its deadline starts,
+    // and queues it on the blocked worker. The deadline passes while it waits there.
+    let mut silent = TcpStream::connect(address).await.unwrap();
+    tokio::time::sleep(limit + Duration::from_millis(300)).await;
+    let released = Instant::now();
+    release_tx.send(()).unwrap();
+    let mut rest = Vec::new();
+    let _ = timeout(WAIT, silent.read_to_end(&mut rest))
+        .await
+        .expect("the connection that waited on the blocked worker was not closed");
+    let closed_after = released.elapsed();
+
+    assert!(rest.is_empty());
+    assert!(
+        closed_after < limit / 2,
+        "the wait on the blocked worker must count against the handshake timeout, \
+         but the connection stayed open for {closed_after:?} after the worker resumed"
+    );
+    assert_eq!(blocker.line().await, "block:released");
+    assert!(
+        connected_rx.try_recv().is_err(),
+        "a connection past its handshake deadline must not connect"
+    );
+
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    timeout(WAIT, pool.shutdown()).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handshake_deadline_passes_while_the_connection_waits_for_a_blocked_worker_enter() {
+    check_handshake_deadline_passes_while_worker_is_blocked(WorkerHandoff::Enter).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handshake_deadline_passes_while_the_connection_waits_for_a_blocked_worker_reregister() {
+    check_handshake_deadline_passes_while_worker_is_blocked(WorkerHandoff::Reregister).await;
 }
