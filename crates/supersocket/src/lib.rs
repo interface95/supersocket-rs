@@ -23,7 +23,8 @@
 //! # Features
 //!
 //! - `tls`: TLS through rustls, for listeners and, with `client`, for the client.
-//! - `config`: loading [`ServerOptions`] from TOML or JSON files with environment overrides.
+//! - `config`: load [`ServerOptions`] or start named servers with `Bootstrap` from TOML or JSON
+//!   files with environment overrides.
 //! - `client`: the TCP and UDP clients, `EasyClient` and `UdpClient`, in the `client` module.
 //! - `proxy`: HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 //! - `websocket`: the WebSocket server in the `websocket` module, and with `client` the WebSocket
@@ -58,8 +59,6 @@ pub use supersocket_proto::{
     SwitchAfterPackage, TerminatorFilter, TextPackage, TransparentFilter, bytes,
 };
 pub use supersocket_server as server;
-#[cfg(feature = "config")]
-pub use supersocket_server::ConfigError;
 #[cfg(feature = "gzip")]
 pub use supersocket_server::GzipLayer;
 pub use supersocket_server::{
@@ -71,6 +70,8 @@ pub use supersocket_server::{
     ServerOptions, ServerStatus, Session, SessionContainer, SessionState, SessionStatus, Stream,
     StreamLayer, TlsOptions, shutdown_signal,
 };
+#[cfg(feature = "config")]
+pub use supersocket_server::{Bootstrap, BootstrapError, ConfigError, HostedServer, ServerHost};
 pub use supersocket_server::{
     ConnectionFactory, ConnectionParts, FilterContext, FilterFactory, ListenerSetup,
     PackageHandlingScheduler, PackageTask, SessionStore,
@@ -99,6 +100,8 @@ pub mod prelude {
     pub use supersocket_client::{ClientSender, EasyClient};
     #[cfg(feature = "kcp")]
     pub use supersocket_kcp::KcpServerBuilderExt;
+    #[cfg(feature = "config")]
+    pub use supersocket_server::Bootstrap;
     #[cfg(feature = "udp")]
     pub use supersocket_udp::UdpServerBuilderExt;
 }

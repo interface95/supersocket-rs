@@ -1,0 +1,16 @@
+# Both instances use the "echo" builder registered in bootstrap.rs.
+[[servers]]
+name = "first"
+server_type = "echo"
+max_connections = 100
+
+[[servers.listeners]]
+address = "127.0.0.1:4040"
+
+[[servers]]
+name = "second"
+server_type = "echo"
+idle_session_timeout = "5m"
+
+[[servers.listeners]]
+address = "127.0.0.1:4041"

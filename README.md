@@ -87,6 +87,7 @@ cargo run --example custom_protocol
 cargo run --example live_chat
 cargo run --example tls_echo_server --features tls
 cargo run --example config_server --features config
+cargo run --example bootstrap --features config         # manage several servers by name
 cargo run --example echo_client --features client     # with echo_server running
 cargo run --example proxy_client --features proxy -- 127.0.0.1:1080 example.com:80
 cargo run --example websocket_echo_server --features websocket
@@ -925,6 +926,69 @@ SUPERSOCKET__LISTENERS__0__ADDRESS=127.0.0.1:4041 SUPERSOCKET__SEND_TIMEOUT=30s 
 ```rust
 let options = ServerOptions::load("supersocket.toml")?;
 Server::builder(LineFilter::default).options(options)
+```
+
+#### Start and manage servers from a file
+
+With the `config` feature, `Bootstrap` starts one or more servers. Register protocols and
+handlers in the application and choose the instances in the file. This
+[servers.toml](crates/supersocket/examples/servers.toml) uses one `echo` factory twice.
+Each instance has its own port and sessions.
+
+```toml
+[[servers]]
+name = "first"
+server_type = "echo"
+listeners = [{ address = "127.0.0.1:4040" }]
+
+[[servers]]
+name = "second"
+server_type = "echo"
+listeners = [{ address = "127.0.0.1:4041" }]
+```
+
+```rust
+use supersocket::{prelude::*, shutdown_signal};
+
+let host = Bootstrap::load("servers.toml")?
+    .register("echo", || {
+        Server::builder(LineFilter::default).on_package(async |session, package| {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+    })
+    .start()
+    .await?;
+
+// Startup hooks have finished. The application can keep working.
+if let Some(first) = host.get("first") {
+    println!("{} {:?} sessions={}", first.status(), first.addresses(), first.session_count());
+}
+
+let signal = shutdown_signal().await;
+host.shutdown().await;
+signal?;
+```
+
+Each entry needs a unique `name` and a registered `server_type`. The other fields are
+`ServerOptions`. File options replace the builder's options, including TCP and Unix listeners.
+JSON uses the same `servers` array. Set `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050`
+to override the first address. All instances are built before any start, then started in file
+order. If startup fails, previously started instances shut down before the error returns.
+
+Keep `host` alive while serving. List instances with `host.servers()` or look one up by name
+with `host.get(name)`. Both an instance and the whole host support `stop_accepting()` to drain
+existing sessions and `shutdown().await` to wait for shutdown. For the echo server above,
+`first.as_server::<TextPackage, ()>()` gives you the typed server. Use `server.info().sessions()`
+to look up sessions, push messages or close connections. A type mismatch returns `None`.
+
+Run the [console example](crates/supersocket/examples/bootstrap.rs), connect a client to port 4040,
+then type `status`, `send "first" hello`, `drain first` and `stop first` in the server console.
+Port 4041 still accepts connections. Type `quit` to shut down all instances.
+
+```sh
+cargo run --example bootstrap --features config
+cargo run --example bootstrap --features config -- /path/to/servers.json
 ```
 
 ## Performance

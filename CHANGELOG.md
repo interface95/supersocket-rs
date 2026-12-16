@@ -41,6 +41,9 @@ The first release.
 - TLS listeners with client certificates and custom rustls configurations (feature `tls`);
   PROXY protocol v1 and v2; TCP keepalive and socket buffer sizes per listener.
 - Configuration from TOML or JSON files with environment overrides (feature `config`).
+  `Bootstrap` starts named instances from one file and returns a `ServerHost` for typed
+  session access, draining and shutdown of individual servers or the whole group. A failed
+  startup shuts down the instances already started.
 - Little work per package: the handling timeout only sets up a timer once a handler actually
   waits, serial handling does not touch the task set of concurrent handling, and a send batch
   starts with room for several small messages instead of growing a few bytes at a time.

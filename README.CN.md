@@ -72,6 +72,7 @@ cargo run --example custom_protocol
 cargo run --example live_chat
 cargo run --example tls_echo_server --features tls
 cargo run --example config_server --features config
+cargo run --example bootstrap --features config         # 按名称管理多个服务
 cargo run --example echo_client --features client     # 先运行 echo_server
 cargo run --example proxy_client --features proxy -- 127.0.0.1:1080 example.com:80
 cargo run --example websocket_echo_server --features websocket
@@ -823,6 +824,65 @@ SUPERSOCKET__LISTENERS__0__ADDRESS=127.0.0.1:4041 SUPERSOCKET__SEND_TIMEOUT=30s 
 ```rust
 let options = ServerOptions::load("supersocket.toml")?;
 Server::builder(LineFilter::default).options(options)
+```
+
+#### 从配置启动并管理服务
+
+启用 `config` 后，可以用 `Bootstrap` 一次启动一个或多个服务。程序注册协议和业务处理逻辑，
+配置文件决定创建哪些实例。下面的 [servers.toml](crates/supersocket/examples/servers.toml)
+让两个实例复用同一个 `echo` 工厂，各自有独立的端口和会话。
+
+```toml
+[[servers]]
+name = "first"
+server_type = "echo"
+listeners = [{ address = "127.0.0.1:4040" }]
+
+[[servers]]
+name = "second"
+server_type = "echo"
+listeners = [{ address = "127.0.0.1:4041" }]
+```
+
+```rust
+use supersocket::{prelude::*, shutdown_signal};
+
+let host = Bootstrap::load("servers.toml")?
+    .register("echo", || {
+        Server::builder(LineFilter::default).on_package(async |session, package| {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+    })
+    .start()
+    .await?;
+
+// 启动回调已执行完毕，主程序可以继续做其他工作。
+if let Some(first) = host.get("first") {
+    println!("{} {:?} sessions={}", first.status(), first.addresses(), first.session_count());
+}
+
+let signal = shutdown_signal().await;
+host.shutdown().await;
+signal?;
+```
+
+每项都要有唯一的 `name` 和已注册的 `server_type`，其余字段沿用 `ServerOptions`。
+文件中的选项会替换构建器上的选项，包括 TCP 和 Unix 监听地址。JSON 使用同样的 `servers` 数组。
+可以用 `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050` 覆盖第一个地址。
+所有实例先构建，再按配置顺序启动。如果启动失败，已启动的实例会在返回错误前关闭。
+
+服务运行期间请保留 `host`。用 `host.servers()` 枚举实例，或用 `host.get(name)` 按名称查询。
+单个实例和整个 `host` 都支持 `stop_accepting()`（保留现有会话）和 `shutdown().await`（等待关闭完成）。
+对上面的回显服务，`first.as_server::<TextPackage, ()>()` 返回原类型的服务引用，
+可以通过 `server.info().sessions()` 查找会话、主动发送消息或关闭连接。类型不匹配时返回 `None`。
+
+运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
+`status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
+
+```sh
+cargo run --example bootstrap --features config
+cargo run --example bootstrap --features config -- /path/to/servers.json
 ```
 
 ## 性能

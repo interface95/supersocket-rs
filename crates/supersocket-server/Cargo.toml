@@ -15,7 +15,7 @@ all-features = true
 [features]
 ## TLS listeners through rustls.
 tls = ["dep:tokio-rustls"]
-## Loading `ServerOptions` from TOML or JSON files with environment overrides.
+## Loading server options or starting named servers from TOML or JSON with environment overrides.
 config = ["dep:serde_json", "dep:toml"]
 ## `GzipLayer`, which compresses connections with gzip.
 gzip = ["supersocket-connection/gzip"]
