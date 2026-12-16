@@ -1,14 +1,22 @@
-use std::{any::Any, fmt, future::poll_fn, io, mem::MaybeUninit, pin::Pin, task::Poll};
+use std::{any::Any, cell::Cell, fmt, future::poll_fn, io, mem::MaybeUninit, pin::Pin, task::Poll};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use supersocket_proto::{BoxFilter, ProtocolError};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::catch_panic_sync;
 
-/// Bytes read per poll while nothing is buffered. They are read into the stack and only what
-/// arrived is copied to the heap, so a connection waiting for data holds no buffer.
+/// Bytes read per poll while nothing is buffered. A pooled scratch buffer of this size is
+/// borrowed only for the duration of each poll, so a connection waiting for data holds no buffer.
 const STACK_READ_SIZE: usize = 8 * 1024;
+
+/// Once a filter retains shared `Bytes` slices past a read cycle, small reads up to this size copy
+/// out a tight buffer so retained packages do not pin full [`STACK_READ_SIZE`] allocations.
+const SHARED_SLICE_COPY_LIMIT: usize = STACK_READ_SIZE / 4;
+
+thread_local! {
+    static READ_POOL: Cell<Option<BytesMut>> = const { Cell::new(None) };
+}
 
 /// Limits of a [`PackageReader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +104,10 @@ pub struct PackageReader<R, P> {
     consumed: usize,
     /// Do not retroactively shrink a package's budget once decoding has begun.
     partial_limit: usize,
+    /// Whether `buf` currently holds a [`STACK_READ_SIZE`] pooled buffer.
+    pooled_buf: bool,
+    /// Set once a filter keeps a refcounted `Bytes` slice alive across reads.
+    shared_slices: bool,
     end: End,
 }
 
@@ -133,6 +145,8 @@ where
             options: options.normalized(),
             consumed: 0,
             partial_limit: 0,
+            pooled_buf: false,
+            shared_slices: false,
             end: End::Reading,
         }
     }
@@ -184,6 +198,8 @@ where
         let read = read_some(
             &mut self.reader,
             &mut self.buf,
+            &mut self.pooled_buf,
+            &mut self.shared_slices,
             self.options.receive_buffer_size,
             room,
         )
@@ -195,6 +211,7 @@ where
     }
 
     /// Whether the stream has ended. The filter may still yield final packages.
+    #[inline]
     pub fn is_eof(&self) -> bool {
         self.end != End::Reading
     }
@@ -203,6 +220,7 @@ where
     /// streams that have stopped dispatching packages but must still observe EOF.
     pub async fn discard_until_eof(&mut self) -> io::Result<()> {
         self.buf = BytesMut::new();
+        self.pooled_buf = false;
         if !self.is_eof() {
             poll_fn(|cx| {
                 // Keep scratch space off the suspended session. Yield after a full poll
@@ -225,12 +243,14 @@ where
 
     /// Returns the next package if it has already been received, without reading. `Ok(None)`
     /// means more data is needed or all packages have been drained at EOF.
+    #[inline]
     pub fn try_next(&mut self) -> Result<Option<P>, ReadError> {
         self.try_next_with_context(None)
     }
 
     /// Like [`try_next`](Self::try_next), passing the state already installed on the
     /// initial filter to any new filters selected during this call.
+    #[inline]
     pub fn try_next_with_context(
         &mut self,
         state: Option<&dyn Any>,
@@ -325,6 +345,7 @@ enum Step<P> {
 }
 
 /// Runs the filter once: decodes a package if one is complete and applies a filter switch.
+#[inline]
 fn decode_step<P: Send + 'static>(
     filter: &mut BoxFilter<P>,
     buf: &mut BytesMut,
@@ -363,45 +384,114 @@ fn decode_step<P: Send + 'static>(
     })
 }
 
-/// Reads up to `room` more bytes into `buf`. While `buf` is empty, nothing is allocated until data
-/// arrives.
+struct ScratchGuard(Option<BytesMut>);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            if buf.is_empty() {
+                return_clean_read_buf(buf);
+            }
+        }
+    }
+}
+
+/// Reclaims `buf` if it is a uniquely owned [`STACK_READ_SIZE`] pool buffer, or borrows the
+/// thread-local read buffer. Leaves `*buf` empty so an idle or cancelled reader holds no buffer.
+#[inline]
+fn take_read_buf(buf: &mut BytesMut, was_pooled: bool, shared_slices: &mut bool) -> BytesMut {
+    let mut prev = std::mem::take(buf);
+    if was_pooled {
+        prev.clear();
+        if prev.capacity() == STACK_READ_SIZE {
+            prev.put_u8(0);
+            prev.advance(1);
+        }
+
+        if !prev.try_reclaim(STACK_READ_SIZE + 1) {
+            if prev.try_reclaim(STACK_READ_SIZE) {
+                if prev.capacity() == STACK_READ_SIZE {
+                    return prev;
+                }
+            } else {
+                *shared_slices = true;
+            }
+        }
+    }
+
+    drop(prev);
+    READ_POOL
+        .take()
+        .filter(|pooled| pooled.capacity() == STACK_READ_SIZE)
+        .unwrap_or_else(|| BytesMut::with_capacity(STACK_READ_SIZE))
+}
+
+/// Returns a fresh scratch buffer that no filter has touched back to the thread-local pool.
+#[inline]
+fn return_clean_read_buf(mut buf: BytesMut) {
+    buf.clear();
+    if buf.capacity() == STACK_READ_SIZE {
+        READ_POOL.set(Some(buf));
+    }
+}
+
+/// Reads up to `room` more bytes into `buf`. While `buf` is empty, nothing is held across a
+/// pending poll: a pooled scratch buffer is borrowed for the duration of the poll and either
+/// handed to `buf` once data arrives or returned to the pool.
 async fn read_some<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
+    pooled_buf: &mut bool,
+    shared_slices: &mut bool,
     chunk_size: usize,
     room: usize,
 ) -> io::Result<usize> {
     if !buf.is_empty() {
         let chunk = chunk_size.min(room);
-        buf.reserve(chunk);
-        return reader.read_buf(&mut (&mut *buf).limit(chunk)).await;
-    }
-    let size = STACK_READ_SIZE.min(room);
-    poll_fn(|cx| {
-        let mut stack = [MaybeUninit::<u8>::uninit(); STACK_READ_SIZE];
-        let mut read_buf = ReadBuf::uninit(&mut stack[..size]);
-        let data = match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) if !read_buf.filled().is_empty() => read_buf.filled(),
-            idle => {
-                // Release the previous allocation before yielding, including on cancellation.
-                *buf = BytesMut::new();
-                return idle.map_ok(|()| 0);
+        if *pooled_buf {
+            if buf.len() + chunk > STACK_READ_SIZE || !buf.try_reclaim(chunk) {
+                buf.reserve(chunk);
+                *pooled_buf = false;
             }
-        };
-
-        // After advance/split_to, capacity describes only the tail. Request one byte past it
-        // so a small read cannot pin a large allocation just because it fits in the tail.
-        let tail = buf.capacity();
-        if tail <= STACK_READ_SIZE
-            && buf.try_reclaim(data.len().max(tail + 1))
-            && buf.capacity() <= STACK_READ_SIZE
-        {
-            buf.extend_from_slice(data);
         } else {
-            *buf = BytesMut::from(data);
+            buf.reserve(chunk);
         }
 
-        Poll::Ready(Ok(data.len()))
+        return reader.read_buf(&mut (&mut *buf).limit(chunk)).await;
+    }
+
+    let was_pooled = std::mem::replace(pooled_buf, false);
+    let size = STACK_READ_SIZE.min(room);
+    let mut guard = ScratchGuard(Some(take_read_buf(buf, was_pooled, shared_slices)));
+    let copy_small = *shared_slices;
+    poll_fn(|cx| {
+        let scratch = guard
+            .0
+            .get_or_insert_with(|| take_read_buf(&mut BytesMut::new(), false, &mut false));
+        let mut limited = (&mut *scratch).limit(size);
+        let mut reading = std::pin::pin!(reader.read_buf(&mut limited));
+        match reading.as_mut().poll(cx) {
+            Poll::Ready(Ok(n)) if n > 0 => {
+                let arrived = guard.0.take().expect("scratch buffer is present");
+                if copy_small && n <= SHARED_SLICE_COPY_LIMIT {
+                    *buf = BytesMut::from(&arrived[..n]);
+                    *pooled_buf = false;
+                    return_clean_read_buf(arrived);
+                } else {
+                    *pooled_buf = arrived.capacity() == STACK_READ_SIZE;
+                    *buf = arrived;
+                }
+
+                Poll::Ready(Ok(n))
+            }
+            idle => {
+                if let Some(empty) = guard.0.take() {
+                    return_clean_read_buf(empty);
+                }
+
+                idle
+            }
+        }
     })
     .await
 }
@@ -886,5 +976,198 @@ mod tests {
         assert_eq!(reader.next().await.unwrap().unwrap().text, "first");
         let (_, rest) = reader.into_parts();
         assert_eq!(&rest[..], b"left over");
+    }
+
+    #[tokio::test]
+    async fn steady_state_reads_and_pending_polls_recycle_the_pooled_buffer() {
+        READ_POOL.set(None);
+        let (mut peer, stream) = tokio::io::duplex(256);
+        let mut reader = lines(stream, ReadOptions::default());
+
+        peer.write_all(b"first\r\n").await.unwrap();
+        assert_eq!(reader.fill().await.unwrap(), 7);
+        let ptr = reader.buf.as_ptr();
+        assert_eq!(reader.buf.capacity(), STACK_READ_SIZE);
+        assert_eq!(reader.try_next().unwrap().unwrap().text, "first");
+
+        // Poll once when idle (returning Pending) and resume later on the same future.
+        {
+            let mut filling = std::pin::pin!(reader.fill());
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(filling.as_mut().poll(&mut cx).is_pending());
+
+            let pooled = READ_POOL
+                .take()
+                .expect("buffer returned to pool while idle");
+            assert_eq!(pooled.as_ptr(), ptr);
+            assert_eq!(pooled.capacity(), STACK_READ_SIZE);
+            READ_POOL.set(Some(pooled));
+
+            peer.write_all(b"second\r\n").await.unwrap();
+            assert!(matches!(filling.as_mut().poll(&mut cx), Poll::Ready(Ok(8))));
+        }
+
+        assert_eq!(reader.buf.as_ptr(), ptr);
+        assert_eq!(reader.buf.capacity(), STACK_READ_SIZE);
+        assert_eq!(reader.try_next().unwrap().unwrap().text, "second");
+
+        // Cancelling a pending fill also leaves the reader at zero capacity and recycles the buffer.
+        tokio::select! {
+            biased;
+            result = reader.fill() => panic!("expected pending, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        assert_eq!(reader.buf.capacity(), 0);
+        drop(peer);
+        assert_eq!(reader.fill().await.unwrap(), 0);
+        assert_eq!(reader.buf.capacity(), 0);
+
+        let pooled = READ_POOL.take().expect("buffer returned to pool at EOF");
+        assert_eq!(pooled.as_ptr(), ptr);
+        assert_eq!(pooled.capacity(), STACK_READ_SIZE);
+    }
+
+    #[tokio::test]
+    async fn read_errors_release_the_buffer_back_to_the_pool() {
+        struct BrokenRead;
+
+        impl AsyncRead for BrokenRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+
+        READ_POOL.set(None);
+        let mut reader = lines(BrokenRead, ReadOptions::default());
+
+        let err = reader.fill().await.unwrap_err();
+
+        assert!(matches!(err, ReadError::Io(e) if e.kind() == io::ErrorKind::ConnectionReset));
+        assert_eq!(reader.buf.capacity(), 0);
+        assert_eq!(
+            READ_POOL.take().expect("pooled buffer").capacity(),
+            STACK_READ_SIZE
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_bytes_packages_do_not_exhaust_the_pool_or_pin_large_buffers() {
+        READ_POOL.set(None);
+        let (mut peer, stream) = tokio::io::duplex(256);
+        let mut reader = PackageReader::new(
+            stream,
+            Box::new(FixedSizeFilter::new(4, Ok)),
+            ReadOptions::default(),
+        );
+        let mut retained = Vec::new();
+
+        // First package is retained across the next read, tripping `shared_slices`.
+        peer.write_all(b"0001").await.unwrap();
+        retained.push(reader.next().await.unwrap().unwrap());
+
+        peer.write_all(b"0002").await.unwrap();
+        retained.push(reader.next().await.unwrap().unwrap());
+        assert!(reader.shared_slices);
+        let _ = READ_POOL
+            .take()
+            .expect("8 KiB scratch buffer recycled despite retained Bytes");
+        let restored = BytesMut::with_capacity(STACK_READ_SIZE);
+        let restored_ptr = restored.as_ptr();
+        READ_POOL.set(Some(restored));
+
+        peer.write_all(b"0003").await.unwrap();
+        let third = reader.next().await.unwrap().unwrap();
+        assert_ne!(third.as_ptr(), restored_ptr);
+        assert_eq!(
+            READ_POOL.take().expect("pool preserved").as_ptr(),
+            restored_ptr
+        );
+        retained.push(third);
+        assert_eq!(
+            retained.iter().map(|b| &b[..]).collect::<Vec<_>>(),
+            [b"0001", b"0002", b"0003"]
+        );
+    }
+
+    #[tokio::test]
+    async fn small_buffered_or_copied_reads_never_shrink_future_read_capacity() {
+        struct DatagramRead(Vec<Vec<u8>>);
+
+        impl AsyncRead for DatagramRead {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.0.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+
+                let dgram = self.0.remove(0);
+                // Like UdpStream::poll_read, assert the reader always offers room for the datagram.
+                assert!(
+                    buf.remaining() >= dgram.len(),
+                    "offered only {} bytes for {}-byte datagram",
+                    buf.remaining(),
+                    dgram.len()
+                );
+                buf.put_slice(&dgram);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        READ_POOL.set(None);
+        let big = vec![b'x'; 512];
+        let mut reader = PackageReader::with_buffered(
+            DatagramRead(vec![b" tiny".to_vec(), big.clone()]),
+            Box::new(supersocket_proto::TransparentFilter),
+            ReadOptions::default(),
+            BytesMut::from(&b"init"[..]),
+        );
+
+        assert_eq!(&reader.next().await.unwrap().unwrap()[..], b"init");
+        // Force `shared_slices` on the small read, then drop it before reading the 512-byte datagram.
+        reader.shared_slices = true;
+        let small = reader.next().await.unwrap().unwrap();
+        assert_eq!(&small[..], b" tiny");
+        drop(small);
+
+        let full = reader.next().await.unwrap().unwrap();
+        assert_eq!(&full[..], &big[..]);
+    }
+
+    #[tokio::test]
+    async fn oversized_partial_line_does_not_poison_shared_slices_or_pollute_read_pool() {
+        READ_POOL.set(None);
+        let first = format!("{}\r\n", "a".repeat(STACK_READ_SIZE));
+        let second = format!("{}\r\n", "b".repeat(100));
+        let payload = format!("{first}{second}").into_bytes();
+        let (mut peer, stream) = tokio::io::duplex(32 * 1024);
+        let mut reader = lines(stream, ReadOptions::default());
+
+        // Deliver the >8 KiB first line in two pieces along with part of the second line so
+        // `!buf.is_empty()` grows `buf` past `STACK_READ_SIZE` and leaves tail capacity == 8 KiB.
+        peer.write_all(&payload[..5000]).await.unwrap();
+        assert_eq!(reader.fill().await.unwrap(), 5000);
+        assert!(reader.try_next().unwrap().is_none());
+
+        peer.write_all(&payload[5000..]).await.unwrap();
+        let got_first = reader.next().await.unwrap().unwrap();
+        assert_eq!(got_first.text.len(), STACK_READ_SIZE);
+        let got_second = reader.next().await.unwrap().unwrap();
+        assert_eq!(got_second.text.len(), 100);
+
+        drop(peer);
+        assert_eq!(reader.next().await.unwrap(), None);
+        assert!(!reader.shared_slices);
+        if let Some(pooled) = READ_POOL.take() {
+            assert_eq!(pooled.capacity(), STACK_READ_SIZE);
+        }
     }
 }

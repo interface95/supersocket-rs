@@ -1,5 +1,3 @@
-use std::sync::LazyLock;
-
 use bytes::{Buf, Bytes, BytesMut};
 use memchr::memmem::Finder;
 
@@ -63,19 +61,33 @@ pub struct LineFilter {
     searched: usize,
 }
 
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(lf) = memchr::memchr(b'\n', &haystack[pos..]) {
+        let index = pos + lf;
+        if index > 0 && haystack[index - 1] == b'\r' {
+            return Some(index - 1);
+        }
+
+        pos = index + 1;
+    }
+
+    None
+}
+
 impl LineFilter {
     // Both line packages own their strings, so decode from the borrowed buffer without
     // splitting out a reference-counted Bytes for every line.
+    #[inline]
     fn decode<P>(
         &mut self,
         buf: &mut BytesMut,
         decode: impl FnOnce(&[u8]) -> Result<P, ProtocolError>,
     ) -> Result<Option<P>, ProtocolError> {
-        static CRLF: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\r\n"));
-
         // Include a possible trailing CR from the previous read.
         let start = self.searched.saturating_sub(1).min(buf.len());
-        let Some(offset) = CRLF.find(&buf[start..]) else {
+        let Some(offset) = find_crlf(&buf[start..]) else {
             self.searched = buf.len();
             return Ok(None);
         };
@@ -91,6 +103,7 @@ impl LineFilter {
 impl PipelineFilter for LineFilter {
     type Package = TextPackage;
 
+    #[inline]
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<TextPackage>, ProtocolError> {
         self.decode(buf, |bytes| TextPackage::from_vec(bytes.to_owned()))
     }
@@ -107,6 +120,7 @@ pub struct CommandLineFilter(LineFilter);
 impl PipelineFilter for CommandLineFilter {
     type Package = CommandPackage;
 
+    #[inline]
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<CommandPackage>, ProtocolError> {
         self.0.decode(buf, CommandPackage::from_slice)
     }

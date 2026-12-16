@@ -1,18 +1,34 @@
 //! One load generator for the Rust and C# session/command/middleware benchmarks.
-//! See tools/bench/README.md for the wire contract and measurement limitations.
+//! See tools/bench/README.md for the wire contract, the fields of the result and measurement
+//! limitations.
+//!
+//! ```sh
+//! pipeline run <address> <connections> <seconds> <payload> <depth> <server pid> <label>
+//! pipeline idle <address> <connections> <server pid> <label>
+//! ```
+//!
+//! `BENCH_THREADS` sets the number of worker threads (default 8) and `BENCH_WARMUP_SECONDS` the
+//! warmup (default 5). `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
+//! `RT_MAX_IO_EVENTS_BUSY` tune the client's Tokio runtime like the server's in
+//! `examples/bench_pipeline`. In a build with `RUSTFLAGS="--cfg tokio_unstable"`, `RT_METRICS=1`
+//! adds the client runtime's own scheduler counters to the result as `client_scheduler`, to tell
+//! its queueing apart from the server's. The `schedule-latency` feature adds how long the
+//! client's woken tasks waited to be polled.
 
 use std::{
     env, fs, io,
     net::SocketAddr,
     process::Command,
+    str::FromStr,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
+    runtime::{Builder, Runtime},
     sync::{Barrier, Semaphore, watch},
     time::timeout,
 };
@@ -140,9 +156,50 @@ async fn connections(addr: SocketAddr, count: usize) -> BenchResult<Vec<Connecti
     Ok(connected)
 }
 
+/// The index of the `percent` quantile in `len` sorted values, by the nearest-rank method.
+fn rank(len: usize, percent: f64) -> usize {
+    ((len as f64 * percent).ceil() as usize).clamp(1, len) - 1
+}
+
+/// The `percent` quantile of sorted nanoseconds, in microseconds.
 fn percentile(sorted: &[u64], percent: f64) -> f64 {
-    let index = ((sorted.len() as f64 * percent).ceil() as usize).clamp(1, sorted.len()) - 1;
-    sorted[index] as f64 / 1000.0
+    sorted[rank(sorted.len(), percent)] as f64 / 1000.0
+}
+
+/// Latencies in nanoseconds counted in 10 buckets: below 250 µs, below 500 µs, below 1 ms and
+/// so on, doubling up to below 64 ms, and the rest.
+fn latency_histogram(samples: &[u64]) -> [u64; 10] {
+    let mut histogram = [0; 10];
+    for &sample in samples {
+        let bucket = match sample / 250_000 {
+            0 => 0,
+            quarter_milliseconds => {
+                (quarter_milliseconds.ilog2() as usize + 1).min(histogram.len() - 1)
+            }
+        };
+        histogram[bucket] += 1;
+    }
+
+    histogram
+}
+
+/// How evenly the server served the connections: quantiles of the requests each connection
+/// completed in the measurement window, and their coefficient of variation (the standard
+/// deviation divided by the mean).
+fn fairness(mut requests: Vec<u64>) -> serde_json::Value {
+    requests.sort_unstable();
+    let count = requests.len() as f64;
+    let mean = requests.iter().sum::<u64>() as f64 / count;
+    let variance = requests
+        .iter()
+        .map(|&completed| (completed as f64 - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let at = |percent| requests[rank(requests.len(), percent)];
+    json!({
+        "min": requests[0], "p1": at(0.01), "p10": at(0.10), "p50": at(0.50), "p90": at(0.90),
+        "p99": at(0.99), "max": requests[requests.len() - 1], "cv": variance.sqrt() / mean,
+    })
 }
 
 struct Options {
@@ -212,6 +269,8 @@ async fn measure(options: Options) -> BenchResult<()> {
     .await?;
     let client_cpu_before = cpu_seconds(std::process::id());
     let server_cpu_before = cpu_seconds(options.pid);
+    let scheduler_before = SchedulerSnapshot::take();
+    let window_start_unix = unix_seconds();
     let started = Instant::now();
     start_tx.send(Some(started))?;
     let mut finished = Vec::with_capacity(options.connections);
@@ -220,6 +279,10 @@ async fn measure(options: Options) -> BenchResult<()> {
     }
     // Include the drain of every final in-flight batch in both elapsed time and request count.
     let elapsed = started.elapsed().as_secs_f64();
+    let window_end_unix = unix_seconds();
+    let client_scheduler = SchedulerSnapshot::take()
+        .zip(scheduler_before)
+        .map(|(after, before)| after.since(&before));
     let server_cpu = cpu_seconds(options.pid) - server_cpu_before;
     let client_cpu = cpu_seconds(std::process::id()) - client_cpu_before;
     let server_rss = rss_mib(options.pid);
@@ -227,7 +290,9 @@ async fn measure(options: Options) -> BenchResult<()> {
     let mut samples = Vec::new();
     let mut warmup_requests = 0;
     let mut requests = 0;
+    let mut per_connection = Vec::with_capacity(finished.len());
     for (mut connection, latencies, warmed, measured) in finished {
+        per_connection.push(measured as u64);
         let count = warmed + measured;
         let expected = format!("OK count={count}\r\n");
         connection
@@ -241,6 +306,7 @@ async fn measure(options: Options) -> BenchResult<()> {
         return Err(io::Error::other("empty measurement or unavailable CPU accounting").into());
     }
     samples.sort_unstable();
+    let mean_us = samples.iter().sum::<u64>() as f64 / samples.len() as f64 / 1000.0;
     println!(
         "{}",
         json!({
@@ -255,6 +321,14 @@ async fn measure(options: Options) -> BenchResult<()> {
             "requests_per_cpu_second": requests as f64 / server_cpu,
             "server_rss_mib": server_rss, "client_rss_mib": client_rss,
             "validated_echo_count": requests + warmup_requests,
+            "mean_us": mean_us,
+            "p10_us": percentile(&samples, 0.10), "p25_us": percentile(&samples, 0.25),
+            "p75_us": percentile(&samples, 0.75), "p90_us": percentile(&samples, 0.90),
+            "p95_us": percentile(&samples, 0.95),
+            "latency_histogram_250us_doubling": latency_histogram(&samples),
+            "per_connection_requests": fairness(per_connection),
+            "window_start_unix": window_start_unix, "window_end_unix": window_end_unix,
+            "client_scheduler": client_scheduler,
         })
     );
     Ok(())
@@ -319,13 +393,222 @@ async fn run() -> BenchResult<()> {
     }
 }
 
+/// The current time in seconds since the Unix epoch, to line the measurement window up with
+/// the server's `METRICS` lines.
+fn unix_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// The positive integer in the variable `name`, or `None` if it is not set.
+fn env_positive<T: FromStr + PartialEq + From<u8>>(name: &str) -> BenchResult<Option<T>> {
+    let value = match env::var(name) {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(format!("{name}: {error}").into()),
+    };
+    match value.parse::<T>() {
+        Ok(number) if number != T::from(0) => Ok(Some(number)),
+        _ => Err(format!("{name} must be a positive integer").into()),
+    }
+}
+
+/// Whether `RT_METRICS=1` asks for the scheduler counters of the client's runtime.
+fn metrics_requested() -> bool {
+    env::var("RT_METRICS").is_ok_and(|value| value == "1")
+}
+
+/// Scheduler counters of the client's own runtime, to tell its queueing apart from the
+/// server's. Only a build with `--cfg tokio_unstable` run with `RT_METRICS=1` has them.
+#[cfg(tokio_unstable)]
+struct SchedulerSnapshot {
+    overflow: u64,
+    steal: u64,
+    polls: u64,
+    latencies: ScheduleLatencies,
+}
+
+#[cfg(tokio_unstable)]
+impl SchedulerSnapshot {
+    /// The counters so far, or `None` without `RT_METRICS=1`.
+    fn take() -> Option<Self> {
+        if !metrics_requested() {
+            return None;
+        }
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let mut snapshot = Self {
+            overflow: 0,
+            steal: 0,
+            polls: 0,
+            latencies: ScheduleLatencies::take(&metrics),
+        };
+        for worker in 0..metrics.num_workers() {
+            snapshot.overflow += metrics.worker_overflow_count(worker);
+            snapshot.steal += metrics.worker_steal_count(worker);
+            snapshot.polls += metrics.worker_poll_count(worker);
+        }
+
+        Some(snapshot)
+    }
+
+    /// The counters since `before`, as the `client_scheduler` field of the result.
+    fn since(&self, before: &Self) -> serde_json::Value {
+        json!({
+            "overflow": self.overflow - before.overflow, "steal": self.steal - before.steal,
+            "polls": self.polls - before.polls,
+            "schedule_latency_us": self.latencies.since(&before.latencies),
+        })
+    }
+}
+
+/// Without `--cfg tokio_unstable` there are no scheduler counters, and `client_scheduler` is
+/// `null`.
+#[cfg(not(tokio_unstable))]
+enum SchedulerSnapshot {}
+
+#[cfg(not(tokio_unstable))]
+impl SchedulerSnapshot {
+    fn take() -> Option<Self> {
+        None
+    }
+
+    fn since(&self, _before: &Self) -> serde_json::Value {
+        match *self {}
+    }
+}
+
+/// How long the woken tasks of the client's runtime waited to be polled: the counts of the
+/// buckets of the runtime's schedule latency histogram, all workers summed.
+#[cfg(all(tokio_unstable, feature = "schedule-latency"))]
+struct ScheduleLatencies {
+    counts: Vec<u64>,
+    /// The upper bound of each bucket, in nanoseconds.
+    bounds_ns: Vec<u128>,
+}
+
+#[cfg(all(tokio_unstable, feature = "schedule-latency"))]
+impl ScheduleLatencies {
+    fn take(metrics: &tokio::runtime::RuntimeMetrics) -> Self {
+        let buckets = metrics.schedule_latency_histogram_num_buckets();
+        let mut counts = vec![0; buckets];
+        for worker in 0..metrics.num_workers() {
+            for (bucket, count) in counts.iter_mut().enumerate() {
+                *count += metrics.schedule_latency_histogram_bucket_count(worker, bucket);
+            }
+        }
+
+        let bounds_ns = (0..buckets)
+            .map(|bucket| {
+                metrics
+                    .schedule_latency_histogram_bucket_range(bucket)
+                    .end
+                    .as_nanos()
+            })
+            .collect();
+        Self { counts, bounds_ns }
+    }
+
+    /// The p50, p90, p99 and p99.9 since `before`, each as the upper bound, in microseconds, of
+    /// the bucket that holds it, or `null` for the last bucket, which has no upper bound.
+    fn since(&self, before: &Self) -> serde_json::Value {
+        let counts: Vec<u64> = self
+            .counts
+            .iter()
+            .zip(&before.counts)
+            .map(|(after, before)| after - before)
+            .collect();
+        let quantile_us = |percent| self.quantile_us(&counts, percent);
+        json!({
+            "p50": quantile_us(0.50), "p90": quantile_us(0.90), "p99": quantile_us(0.99),
+            "p999": quantile_us(0.999),
+        })
+    }
+
+    /// The upper bound, in microseconds, of the bucket of `counts` that holds the `percent`
+    /// quantile: 0 if there are no counts, `None` if it is the last bucket.
+    fn quantile_us(&self, counts: &[u64], percent: f64) -> Option<f64> {
+        let target = (counts.iter().sum::<u64>() as f64 * percent).ceil() as u64;
+        let last = self.bounds_ns.len().saturating_sub(1);
+        let mut seen = 0;
+        for (bucket, (count, bound)) in counts.iter().zip(&self.bounds_ns).enumerate() {
+            seen += count;
+            if seen >= target.max(1) {
+                return (bucket < last).then(|| *bound as f64 / 1000.0);
+            }
+        }
+
+        Some(0.0)
+    }
+}
+
+/// Without the `schedule-latency` feature the runtime records no schedule latencies, and
+/// `schedule_latency_us` is `null`.
+#[cfg(all(tokio_unstable, not(feature = "schedule-latency")))]
+struct ScheduleLatencies;
+
+#[cfg(all(tokio_unstable, not(feature = "schedule-latency")))]
+impl ScheduleLatencies {
+    fn take(_metrics: &tokio::runtime::RuntimeMetrics) -> Self {
+        Self
+    }
+
+    fn since(&self, _before: &Self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
+
+/// Builds a runtime with I/O, timers and the `RT_*` settings.
+fn build_runtime(builder: &mut Builder) -> BenchResult<Runtime> {
+    builder.enable_all();
+    if let Some(interval) = env_positive("RT_EVENT_INTERVAL")? {
+        builder.event_interval(interval);
+    }
+
+    if let Some(interval) = env_positive("RT_GLOBAL_QUEUE_INTERVAL")? {
+        builder.global_queue_interval(interval);
+    }
+
+    if let Some(events) = env_positive("RT_MAX_IO_EVENTS")? {
+        builder.max_io_events_per_tick(events);
+    }
+
+    if let Some(events) = env_positive("RT_MAX_IO_EVENTS_BUSY")? {
+        builder.max_io_events_per_busy_tick(events);
+    }
+
+    if metrics_requested() {
+        if cfg!(not(tokio_unstable)) {
+            return Err("RT_METRICS needs --cfg tokio_unstable".into());
+        }
+
+        #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
+        record_schedule_latency(builder);
+    }
+
+    Ok(builder.build()?)
+}
+
+/// Records how long woken tasks wait to be polled, in logarithmic buckets from 1 µs to 200 ms
+/// with at most 10% error.
+#[cfg(all(tokio_unstable, feature = "schedule-latency"))]
+fn record_schedule_latency(builder: &mut Builder) {
+    let buckets = tokio::runtime::LogHistogram::builder()
+        .min_value(Duration::from_micros(1))
+        .max_value(Duration::from_millis(200))
+        .max_error(0.1);
+    builder
+        .enable_metrics_schedule_latency_histogram()
+        .metrics_schedule_latency_histogram_configuration(
+            tokio::runtime::HistogramConfiguration::log(buckets),
+        );
+}
+
 fn main() -> BenchResult<()> {
     let threads = env::var("BENCH_THREADS")
         .unwrap_or_else(|_| "8".into())
         .parse()?;
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .enable_all()
-        .build()?
-        .block_on(run())
+    build_runtime(Builder::new_multi_thread().worker_threads(threads))?.block_on(run())
 }

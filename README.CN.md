@@ -653,6 +653,10 @@ ListenOptions {
 }
 ```
 
+`reuse_port: true` 会在绑定前设置 `SO_REUSEPORT`，这样多个服务端（比如每个单线程运行时各一个）可以监听同一个地址，
+由 Linux 把新连接分给它们。这个选项在 Solaris、illumos、Cygwin 和 NuttX 以外的 Unix 系统上生效，
+在其他系统上以及对 Unix 域套接字监听器都会被忽略。由于设置了它的套接字都能绑定这个端口，误启动的第二个服务端副本
+也会绑定成功，而不是以 `AddrInUse` 失败，内核还可能把新连接分给它。
 其他 socket 选项可以用 `ServerBuilder::configure_socket(|stream| ...)`，每个新连接都会调用。
 
 ### 其他传输层和流包装层
@@ -992,7 +996,7 @@ signal?;
   等待名额的连接才会开始处理。
 - 新服务全部就绪后才接收连接。启动回调应避免等待新监听端口响应。文件无效、类型未注册或端口被占用时，
   保持原服务运行。修正文件即可恢复，也可调用 `host.reload().await?` 重试同一份配置。
-- 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog` 或 TCP 套接字缓冲区大小需要先释放再绑定。
+- 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog`、`reuse_port` 或 TCP 套接字缓冲区大小需要先释放再绑定。
   端口写为 `0` 时，替换实例会重新分配端口。
 
 `host.add`、`host.update` 和 `host.remove` 成功返回时，已按原格式将变更保存到启动时读取的文件，重启后仍然生效。
@@ -1093,6 +1097,21 @@ cargo run --example bootstrap --features config -- servers.toml
 自定义 Session、连接中间件、命令分发和前后过滤器的完整链路也有
 [Rust / C# 对比报告](tools/bench/results/2026-11-01-macos-arm64/report.md)，附原始逐轮数据和复现脚本。
 该测试在 macOS / Apple M5 Max 上运行，与上面的 Linux 回显测试环境不同，不能直接计算两者的性能开销差。
+
+连接数上千且都很忙时，Tokio 多线程运行时会让一部分请求等上几毫秒，p99 延迟因此远高于中位数。
+忙碌的 worker 一次最多取 1024 个就绪的 I/O 事件，被唤醒的任务会挤满它只有 256 个位置的本地队列，溢出到全局队列，
+在那里排在几千个任务后面，而新唤醒的任务一直先运行。服务端用 6 个核时，默认运行时的 p99 在 1000 连接下好于
+.NET SuperSocket，1500 到 3000 连接时与它大致持平，5000 和 10000 连接时比它差 10–22%，吞吐是它的 1.7 到 2.3 倍。
+有两种办法能让等待变均匀，各有代价：
+
+- 在每个核心上各跑一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。各连接数下它的 p99
+  都是 .NET 的 1/2.2 到 1/2.8，但每个服务端只能看到自己的会话。
+- 用 `max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时（需要 Tokio 1.54 或更高版本）。
+  各连接数下它的 p99 都是 .NET 的 1/1.9 到 1/2.5，吞吐比默认低 8–32%。
+
+不要为此使用 `global_queue_interval(1)`：它的分位数看起来更好，但会让一部分连接饿上好几秒。
+
+原因、取舍、测量结果和复现方法见 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections)。
 
 ## 路线图
 

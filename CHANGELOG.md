@@ -104,6 +104,17 @@ The first release.
   prevents buffered handshake packages from reaching the handler.
 - Unix listener cleanup checks that the path still identifies its own socket. An extension
   callback panic leaves the session map usable. Formatting a busy send queue never waits.
+- `ListenOptions::reuse_port` sets `SO_REUSEPORT` on Unix (except Solaris, illumos, Cygwin and
+  NuttX), so several servers, such as one per current-thread runtime, can share a TCP port.
+- Fewer clock reads per request: a serially handled package's handling deadline reuses the
+  timestamp of the read that delivered it (and synchronous handler sends reuse it too), and the
+  writer starts the send timeout only when a write has to wait.
+- `SendQueue::writer` exposes `QueueWriter` and `InlineSendGuard` for draining outbound batches
+  inline on a connection's task. Server sessions now drive reads and writes on one monomorphic
+  task instead of spawning a separate writer task, recycle thread-local read and send buffers
+  while leaving idle connections at zero buffer capacity, check `Session::is_closed` and
+  `Session::status` without locking `CancellationToken`, scan lines and command keys directly with
+  `memchr`, and use flat slice lookup when at most eight commands are registered.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
@@ -219,3 +230,17 @@ The first release.
   the compression window scratch buffer only when needed.
 - Cancelling a client receive preserves a pending Pong. If a dropped fragment writer cannot
   enqueue its final frame, the client starts closing the transport.
+
+### Benchmarks (`tools/bench`, `examples/bench_pipeline`)
+
+- `bench_pipeline` has a thread-per-core mode, `BENCH_RUNTIME=percore`, with a current-thread
+  runtime and a server on each thread sharing the port, and takes Tokio runtime settings from
+  `RT_*` variables. Built with `--cfg tokio_unstable`, it can print the scheduler's counters.
+- `raw_server` serves the same protocol directly on Tokio, as a baseline without the framework.
+- `tools/bench/README.md` compares the default runtime, a thread per core and smaller I/O batches
+  with .NET SuperSocket from 1,000 to 10,000 connections, and shows that
+  `global_queue_interval(1)` starves connections.
+- `pipeline` reports a latency histogram, the mean and more percentiles, and how evenly the
+  connections were served. Built with `--cfg tokio_unstable`, it can add the scheduler counters
+  of its own runtime, and with the `schedule-latency` feature how long its tasks waited to be
+  polled.

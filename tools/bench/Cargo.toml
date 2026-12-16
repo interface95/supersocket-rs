@@ -8,10 +8,16 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+## Tokio's schedule latency histogram, which adds `schedule_latency_us` to the scheduler
+## counters of `pipeline`. Needs `RUSTFLAGS="--cfg tokio_unstable"` as well.
+schedule-latency = ["tokio/schedule-latency"]
+
 [dependencies]
 serde_json.workspace = true
 socket2.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+# The runtime settings that the benchmarks take need Tokio 1.54.
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

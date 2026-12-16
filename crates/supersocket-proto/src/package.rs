@@ -11,10 +11,12 @@ pub struct TextPackage {
 
 impl TextPackage {
     /// Decodes UTF-8 text.
+    #[inline]
     pub fn decode(buf: Bytes) -> Result<Self, ProtocolError> {
         Self::from_vec(buf.into())
     }
 
+    #[inline]
     pub(crate) fn from_vec(buf: Vec<u8>) -> Result<Self, ProtocolError> {
         String::from_utf8(buf)
             .map(|text| Self { text })
@@ -36,10 +38,12 @@ pub struct CommandPackage {
 
 impl CommandPackage {
     /// Decodes a UTF-8 command line.
+    #[inline]
     pub fn decode(buf: Bytes) -> Result<Self, ProtocolError> {
         Self::from_slice(&buf)
     }
 
+    #[inline]
     pub(crate) fn from_slice(buf: &[u8]) -> Result<Self, ProtocolError> {
         let text =
             std::str::from_utf8(buf).map_err(|_| ProtocolError::new("text is not valid UTF-8"))?;
@@ -56,8 +60,12 @@ impl CommandPackage {
     /// assert_eq!(command.key, "ECHO");
     /// assert_eq!(command.body, " 你好");
     /// ```
+    #[inline]
     pub fn from_line(text: &str) -> Self {
-        let (key, body) = text.split_once(' ').unwrap_or((text, ""));
+        let (key, body) = match memchr::memchr(b' ', text.as_bytes()) {
+            Some(at) => (&text[..at], &text[at + 1..]),
+            None => (text, ""),
+        };
         Self {
             key: key.to_owned(),
             body: body.to_owned(),
@@ -65,6 +73,7 @@ impl CommandPackage {
     }
 
     /// The arguments: the body split at whitespace.
+    #[inline]
     pub fn args(&self) -> impl Iterator<Item = &str> {
         self.body.split_whitespace()
     }
