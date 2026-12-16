@@ -431,7 +431,8 @@ pub struct SseOptions {
     /// the client's own.
     pub retry: Option<Duration>,
     /// Send a comment line this often while nothing else is sent, so that proxies and clients
-    /// do not take the stream for dead. Zero disables heartbeats. Default: none.
+    /// do not take the stream for dead. Zero disables heartbeats. Nonzero intervals below
+    /// the session clock's millisecond resolution use one millisecond. Default: none.
     pub keep_alive: Option<Duration>,
 }
 
@@ -449,9 +450,16 @@ impl SseOptions {
     }
 
     /// Sends a comment line every `interval` while nothing else is sent. Zero disables heartbeats.
+    /// The shortest nonzero interval is one millisecond.
     pub fn keep_alive(mut self, interval: Duration) -> Self {
         self.keep_alive = Some(interval);
         self
+    }
+
+    fn heartbeat_interval(&self) -> Option<Duration> {
+        self.keep_alive
+            .filter(|interval| !interval.is_zero())
+            .map(|interval| interval.max(Duration::from_millis(1)))
     }
 }
 
@@ -736,17 +744,16 @@ impl<S: SessionState> SseWriter<S> {
         }
 
         if spawn_keep_alive {
-            if let Some(interval) = self
-                .inner
-                .options
-                .keep_alive
-                .filter(|interval| !interval.is_zero())
-            {
+            if let Some(interval) = self.inner.options.heartbeat_interval() {
                 let writer = self.clone();
                 tokio::spawn(async move {
                     loop {
                         // A comment is due once nothing was sent for a whole interval.
-                        let due = writer.session.last_sent_time() + interval;
+                        let Some(due) = writer.session.last_sent_time().checked_add(interval)
+                        else {
+                            return;
+                        };
+
                         tokio::select! {
                             () = writer.session.closed() => return,
                             () = tokio::time::sleep_until(due.into()) => {}
@@ -754,10 +761,10 @@ impl<S: SessionState> SseWriter<S> {
                         if writer.is_closed() {
                             return;
                         }
-                        if writer.session.last_sent_time() + interval > std::time::Instant::now() {
+                        if writer.session.last_sent_time().elapsed() < interval {
                             continue;
                         }
-                        if writer.comment("keep-alive").await.is_err() {
+                        if writer.send_keep_alive(interval).await.is_err() {
                             return;
                         }
                     }
@@ -801,6 +808,21 @@ impl<S: SessionState> SseWriter<S> {
         send_on_open_session(&self.session, |buf| {
             self.ensure_open()?;
             SseEvent::write_data(data, buf);
+            Ok::<_, io::Error>(())
+        })
+        .await
+    }
+
+    async fn send_keep_alive(&self, interval: Duration) -> io::Result<()> {
+        self.ensure_open()?;
+        send_on_open_session(&self.session, |buf| {
+            self.ensure_open()?;
+
+            // A newer event may have won the queue lock while the timer waited for room.
+            if self.session.last_sent_time().elapsed() >= interval {
+                buf.extend_from_slice(b": keep-alive\n\n");
+            }
+
             Ok::<_, io::Error>(())
         })
         .await
@@ -925,6 +947,87 @@ mod tests {
         let mut buf = BytesMut::new();
         SseEvent::new("").id("a\nb").write_to(&mut buf);
         assert_eq!(&buf[..], &b"id: a b\ndata: \n\n"[..]);
+    }
+
+    #[test]
+    fn sse_heartbeats_respect_the_session_clock_resolution() {
+        let interval = |value| SseOptions::default().keep_alive(value).heartbeat_interval();
+        assert_eq!(SseOptions::default().heartbeat_interval(), None);
+        assert_eq!(interval(Duration::ZERO), None);
+        assert_eq!(
+            interval(Duration::from_nanos(1)),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(
+            interval(Duration::from_secs(5)),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_activity_supersedes_a_heartbeat_that_was_already_due() {
+        use supersocket_server::{ConnectionInfo, Server};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::builder(crate::HttpFilter::default)
+            .configure(|options| options.send_buffer_limit = 32)
+            .on_package(move |session, _| {
+                let tx = tx.clone();
+                async move {
+                    // Drive the heartbeat manually so the test controls the order of admission.
+                    tx.send(session.start_sse(SseOptions::default()).await?)
+                        .unwrap();
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+        let (mut peer, stream) = duplex(256);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let events = rx.recv().await.unwrap();
+            let interval = Duration::from_millis(80);
+            tokio::time::sleep(interval).await;
+            events.send_keep_alive(interval).await.unwrap();
+
+            // The unread manual comment exceeds both the pipe capacity and the queue limit.
+            let manual = "x".repeat(512);
+            events.comment(&manual).await.unwrap();
+            tokio::time::sleep(interval).await;
+            assert!(events.session().last_sent_time().elapsed() >= interval);
+
+            let mut heartbeat = pin!(events.send_keep_alive(interval));
+            let mut event = pin!(events.data("done"));
+            poll_fn(|cx| {
+                assert!(heartbeat.as_mut().poll(cx).is_pending());
+                assert!(event.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            // Drain the pipe, letting the event enter the queue before the overdue heartbeat.
+            let finish = async {
+                event.await.unwrap();
+                heartbeat.await.unwrap();
+                events.close();
+            };
+            let mut response = String::new();
+            let ((), read) = tokio::join!(finish, peer.read_to_string(&mut response));
+            read.unwrap();
+            assert_eq!(
+                response.split_once("\r\n\r\n").unwrap().1,
+                format!(": keep-alive\n\n: {manual}\n\ndata: done\n\n")
+            );
+        })
+        .await
+        .unwrap();
+        server.shutdown().await;
     }
 
     #[tokio::test]
