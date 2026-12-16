@@ -127,8 +127,9 @@ The first release.
   pool's workers while keeping one `SessionContainer`, `max_connections`, session IDs and
   shutdown per server; custom `Listener`s and `Server::serve_connection*` stay on the caller's
   runtime. Several servers may share a pool; started servers and detached connections
-  (`Session::detach`) keep it alive without closing it, `Server::start` fails on a closed or
-  failed pool, and an unexpected worker exit shuts down every server using the pool.
+  (`Session::detach`) keep it alive without closing it, `Server::start` fails with the new
+  `Error::WorkerPool` on a closed or failed pool, and an unexpected worker exit shuts down every
+  server using the pool.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 

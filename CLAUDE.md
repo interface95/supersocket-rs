@@ -152,34 +152,34 @@ new callbacks.
 
 ### Worker pool
 
-Without `ServerBuilder::worker_pool`, behaviour is unchanged: every connection task is dispatched
-through `ServerInner::spawn_connection` (`server.rs`) onto the caller's runtime via `tokio::spawn`.
+`ServerBuilder::worker_pool(pool)` runs the connections of the options' TCP and Unix listeners
+(with TLS, PROXY header, stream layers and connection factories) on the `current_thread` runtimes
+of a `WorkerPool`, one worker per connection for its whole life. Everything else stays on the
+runtime that called `Server::start`: accept loops, custom `Listener`s and `serve_connection*`,
+middleware `start`/`shutdown`, `on_started`/`on_shutdown`, the idle scan, the pool supervisor and
+shutdown finalization. The container, `max_connections`, session ids and shutdown stay one per
+server. Without a pool nothing changes: `ServerInner::spawn_connection` is the one place that
+starts a connection task, and its `ConnectionTarget::Caller` is then a plain `tokio::spawn`.
 
-With `worker_pool(pool)`:
-
-- **Dispatch**: `accept_loop`, `custom_accept_loop` and `Server::serve_stream`
-  (`serve_connection*`) funnel connection tasks through `ServerInner::spawn_connection`. Built-in
-  `Endpoint` connections (TCP and Unix, including TLS, PROXY, stream layers and connection
-  factories) are assigned round-robin (`WorkerPool::next_worker`) to a worker's `current_thread`
-  runtime and stay there for the whole session. Custom `Listener`s, `serve_connection*`, accept
-  loops, middleware `start`/`shutdown`, `on_started`/`on_shutdown` and the idle scan stay on the
-  caller's runtime. The `SessionContainer`, `max_connections`, session IDs and shutdown remain one
-  per server.
-- **Socket hand-off (`handoff.rs`)**: moves accepted TCP and Unix sockets onto a worker's I/O
-  driver via the hidden `WorkerHandoff`: `Enter` (`accept_tcp_on` / `accept_unix_on` enters the
-  worker `Handle` strictly inside a synchronous `poll_fn` closure around `poll_accept`, never
-  across an `.await`) or `Reregister` (`detach_tcp`/`attach_tcp`, `detach_unix`/`attach_unix` via
-  `into_std`/`from_std` on the worker).
-- **Lifetime (`worker_pool.rs`)**: public `WorkerPool` handles own `Arc<Inner>`; neither worker
-  threads nor `Lease`s hold `Arc<Inner>`, so dropping the last handle marks `handles_dropped`.
-  Started servers (until shutdown finishes) and `Session::detach`ed transports (until dropped)
-  hold `Lease`s referencing `Shared`. Workers exit only when (`closed` or `handles_dropped`) and
-  `leases == 0`, tearing down each runtime on its own thread with `shutdown_background()`. Only
-  the caller closes or shuts down the pool (`WorkerPool::close` from any thread;
-  `WorkerPool::shutdown` rejects calls from a pool worker with `CalledFromWorker`). Servers never
-  close the pool, several servers may share one, `Server::start` rejects a closed or failed pool,
-  and an unexpected worker exit marks the pool failed (`is_failed`/`failed`) and shuts down every
-  server using it.
+- Hand-off (`handoff.rs`, selected by the hidden `WorkerHandoff`): `Enter` accepts through
+  `accept_tcp_on_pool` / `accept_unix_on_pool`, which enter the next worker's `Handle` only inside
+  the synchronous `poll_fn` step around `poll_accept` (the guard never crosses an await) and
+  advance the round-robin position only when a connection was accepted. `Reregister` accepts
+  normally, takes the socket off the caller's driver with `into_std` and registers it on the
+  worker with `from_std` inside the connection task.
+- Lifetime (`worker_pool.rs`): workers stop when the pool is closed or its last handle is dropped
+  **and** no `Lease` is left. `Server::start` takes a lease before it binds or starts anything
+  (`Error::WorkerPool` if the pool is closed or failed) and `finish_shutdown` releases it together
+  with the server's pool handle. A session on a worker (`on_worker` in `connection.rs`) clones
+  that lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A server
+  never closes a pool.
+- Failure: `supervise_worker_pool` holds only a `Weak<ServerInner>` and the pool's failed token,
+  is not tracked by the server, and calls `shutdown` when a worker dies. The tasks of that worker
+  are dropped, so only the `Cleanup` guard runs for its sessions: they leave the container, but
+  `unregister_session` and the close callbacks do not run.
+- Shutdown of a server with a pool spawns finalization on the runtime that started it
+  (`ActiveRuntime`), never on a worker, so `shutdown().await` works from a worker task.
+  `FinalizeGuard` runs `finish_shutdown` even if that task is dropped.
 
 ### Trait pattern
 
