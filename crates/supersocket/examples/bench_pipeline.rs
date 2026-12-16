@@ -2,7 +2,7 @@
 //!
 //! Run with `cargo run --release --example bench_pipeline`; `tools/bench/README.md` has the
 //! load generator and how to measure. The listener is loopback-only. Commands use CRLF: NAME,
-//! WHOAMI, ECHO, STATS and QUIT. No per-request logging is enabled.
+//! WHOAMI, ECHO, STATS, RELAY, BROADCAST and QUIT. No per-request logging is enabled.
 //!
 //! Environment variables:
 //!
@@ -14,8 +14,10 @@
 //!   multi-thread runtime. `percore` starts `BENCH_THREADS` threads, each with a current-thread
 //!   runtime and a server of its own, all listening on the port with `SO_REUSEPORT` (Unix except
 //!   Solaris, illumos, Cygwin and NuttX); Linux spreads new connections among them. A connection
-//!   stays on the thread that accepted it and each server only sees its own sessions, but the
-//!   session limit counts them all. If one server fails, all of them stop.
+//!   stays on the thread that accepted it and each server only sees its own sessions (so `RELAY`
+//!   and `BROADCAST` only reach sessions on the same server), while the session limit counts them
+//!   all. If one server fails, all of them stop. `dedicated` is reserved for the future dedicated
+//!   worker-pool runtime mode (`run_dedicated`).
 //!
 //! Tokio runtime settings for experiments, unset by default (see `tokio::runtime::Builder`):
 //!
@@ -122,6 +124,18 @@ impl Middleware<UserState> for ConnectionLimit {
     }
 }
 
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_valid_payload(payload: &str) -> bool {
+    !payload.trim().is_empty() && !payload.chars().any(char::is_control)
+}
+
 struct Name;
 
 impl AsyncCommand<CommandPackage, UserState> for Name {
@@ -131,16 +145,13 @@ impl AsyncCommand<CommandPackage, UserState> for Name {
 
     async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
         let name = package.body.trim();
-        if name.is_empty()
-            || name.len() > 32
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
+        if !is_valid_name(name) {
             session.send("ERR invalid name\r\n").await?;
             return Ok(());
         }
+
         session.set_name(name.to_owned());
+        let _ = session.bind_key(name);
         session.send(format!("OK name={name}\r\n")).await?;
         Ok(())
     }
@@ -224,6 +235,98 @@ impl AsyncCommand<CommandPackage, UserState> for Stats {
     }
 }
 
+struct Relay;
+
+impl AsyncCommand<CommandPackage, UserState> for Relay {
+    fn key(&self) -> String {
+        "RELAY".into()
+    }
+
+    async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
+        let Some((target_name, payload)) = package.body.split_once(' ') else {
+            session
+                .send("ERR usage: RELAY <target> <payload>\r\n")
+                .await?;
+            return Ok(());
+        };
+        if !is_valid_name(target_name) || !is_valid_payload(payload) {
+            session
+                .send("ERR usage: RELAY <target> <payload>\r\n")
+                .await?;
+            return Ok(());
+        }
+
+        let Some(target) = session.server().sessions().get_by_key(target_name) else {
+            session.send("ERR not found\r\n").await?;
+            return Ok(());
+        };
+
+        let reply = match target.try_send_vectored(&[b"RELAY ", payload.as_bytes(), b"\r\n"]) {
+            Ok(()) => "OK relay\r\n",
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => "ERR busy\r\n",
+            Err(_) => "ERR not found\r\n",
+        };
+        session.send(reply).await?;
+        Ok(())
+    }
+}
+
+struct Broadcast;
+
+impl AsyncCommand<CommandPackage, UserState> for Broadcast {
+    fn key(&self) -> String {
+        "BROADCAST".into()
+    }
+
+    async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
+        let Some((mode, payload)) = package.body.split_once(' ') else {
+            session
+                .send("ERR usage: BROADCAST <locked|snapshot> <payload>\r\n")
+                .await?;
+            return Ok(());
+        };
+        if !matches!(mode, "locked" | "snapshot") || !is_valid_payload(payload) {
+            session
+                .send("ERR usage: BROADCAST <locked|snapshot> <payload>\r\n")
+                .await?;
+            return Ok(());
+        }
+
+        let mut message = Vec::with_capacity(12 + payload.len());
+        message.extend_from_slice(b"BROADCAST ");
+        message.extend_from_slice(payload.as_bytes());
+        message.extend_from_slice(b"\r\n");
+
+        let mut reached = 0usize;
+        let mut refused = 0usize;
+        if mode == "locked" {
+            session.server().sessions().for_each(|target| {
+                if target.try_send(&message).is_ok() {
+                    reached += 1;
+                } else {
+                    refused += 1;
+                }
+            });
+        } else {
+            let targets = session.server().sessions().all();
+            for target in &targets {
+                if target.try_send(&message).is_ok() {
+                    reached += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+
+        session
+            .send(format!(
+                "OK broadcast reached={reached} refused={refused}\r\n"
+            ))
+            .await?;
+        Ok(())
+    }
+}
+
 struct Quit;
 
 impl AsyncCommand<CommandPackage, UserState> for Quit {
@@ -285,6 +388,8 @@ fn build_server(
                 .add(WhoAmI)
                 .add(Echo.with_filter(RequireName))
                 .add(Stats)
+                .add(Relay)
+                .add(Broadcast)
                 .add(Quit);
             commands.on_unknown(async |session, _package| {
                 session.send("ERR unknown command\r\n").await?;
@@ -498,6 +603,19 @@ fn run_per_core(
     Ok(())
 }
 
+/// Extension point for the future `BENCH_RUNTIME=dedicated` mode: one server spreading its
+/// connections across `threads` dedicated threads, each with its own `current_thread` Tokio
+/// runtime while sharing a single `SessionContainer`. The dedicated runtime type does not exist
+/// yet; wire it in here once it is added to `supersocket`.
+fn run_dedicated(
+    _port: usize,
+    _threads: usize,
+    _limit: ConnectionLimit,
+    _tuning: &Tuning,
+) -> Result<(), BoxError> {
+    Err("BENCH_RUNTIME=dedicated is not implemented yet".into())
+}
+
 fn main() -> Result<(), BoxError> {
     let port = env_number("BENCH_PORT", 4040, 65535)?;
     let threads = env_number("BENCH_THREADS", 8, 1024)?;
@@ -508,6 +626,7 @@ fn main() -> Result<(), BoxError> {
             run_multi_thread(port, threads, limit, &tuning)
         }
         Ok("percore") => run_per_core(port, threads, limit, &tuning),
-        _ => Err("BENCH_RUNTIME must be multithread or percore".into()),
+        Ok("dedicated") => run_dedicated(port, threads, limit, &tuning),
+        _ => Err("BENCH_RUNTIME must be multithread, percore or dedicated".into()),
     }
 }

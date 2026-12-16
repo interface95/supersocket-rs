@@ -382,6 +382,201 @@ framework reaches 88–97% of `raw_server` and serves 1.33 to 2.14 times as many
 while `raw_server` itself serves at most 2.34 times at 5,000 connections. At 10,000 connections,
 where .NET slows down more, the two served 2.28 and 2.45 times as many.
 
+## Mixed workload (local echo, cross-session relay, broadcasts and churn)
+
+The closed-loop `run` benchmark exercises almost no cross-thread wake-ups. In a server that spreads
+connections over dedicated `current_thread` runtimes while sharing one `SessionContainer` (reserved
+as `BENCH_RUNTIME=dedicated` at `run_dedicated` in `crates/supersocket/examples/bench_pipeline.rs`),
+new connections, cross-session sends and broadcasts all arrive through each worker runtime's
+external injection queue, which is checked only every `global_queue_interval` ticks while local
+work is ready. The `mixed` subcommand of `pipeline` runs all four workloads at once so runtime
+settings and broadcast strategies can be evaluated together.
+
+### Protocol extensions in `bench_pipeline`
+
+`examples/bench_pipeline` keeps every existing command, environment variable and mode unchanged
+(the C# comparison server does not implement these extensions):
+
+| Command | Request | Reply to sender | Pushed to receiver(s) |
+|---|---|---|---|
+| Register key on `NAME` | `NAME <name>` | `OK name=<name>` | — (binds `<name>` via `Session::bind_key`, released on rebind or close) |
+| Cross-session relay | `RELAY <target> <payload>` | `OK relay`, `ERR busy` or `ERR not found` | `RELAY <payload>` via `SessionContainer::get_by_key` + `try_send_vectored` |
+| Broadcast (locked) | `BROADCAST locked <payload>` | `OK broadcast reached=<n> refused=<m>` | `BROADCAST <payload>` via `try_send` inside `SessionContainer::for_each` (holds container read lock throughout) |
+| Broadcast (snapshot) | `BROADCAST snapshot <payload>` | `OK broadcast reached=<n> refused=<m>` | `BROADCAST <payload>` via `SessionContainer::all`, releasing the read lock before calling `try_send` |
+
+In `BENCH_RUNTIME=percore` mode each thread runs its own `Server` with its own `SessionContainer`,
+so `RELAY` and `BROADCAST` only reach sessions on the same server. On Linux, where `SO_REUSEPORT`
+spreads connections across listeners, relays to sessions on other servers return `ERR not found`
+and broadcasts only cover one server's share (on macOS `SO_REUSEPORT` routes all connections to one
+listener). That makes `percore` the no-cross-thread baseline.
+
+### Commands and configuration
+
+```sh
+cargo build --release -p supersocket --example bench_pipeline
+cargo build --release -p supersocket-bench --bin pipeline
+
+# Start the server in default (multithread) mode or percore mode:
+BENCH_PORT=4040 BENCH_THREADS=4 target/release/examples/bench_pipeline &
+# BENCH_PORT=4040 BENCH_THREADS=4 BENCH_RUNTIME=percore target/release/examples/bench_pipeline &
+server=$!
+
+# Run the mixed workload (200 connections, 3 s measurement, 32-byte payload):
+BENCH_THREADS=4 BENCH_WARMUP_SECONDS=1 BENCH_REMOTE_PERCENT=10 \
+  BENCH_BROADCAST_SECONDS=1 BENCH_BROADCAST_MODE=locked BENCH_CHURN_RATE=20 \
+  target/release/pipeline mixed 127.0.0.1:4040 200 3 32 "$server" mt-locked
+
+# Compare with snapshot broadcasts:
+BENCH_THREADS=4 BENCH_WARMUP_SECONDS=1 BENCH_REMOTE_PERCENT=10 \
+  BENCH_BROADCAST_SECONDS=1 BENCH_BROADCAST_MODE=snapshot BENCH_CHURN_RATE=20 \
+  target/release/pipeline mixed 127.0.0.1:4040 200 3 32 "$server" mt-snapshot
+
+kill -INT "$server" && wait "$server"
+```
+
+`pipeline mixed <address> <connections> <seconds> <payload> <server pid> <label>` reads the
+existing runtime and client variables (`BENCH_THREADS`, `BENCH_WARMUP_SECONDS`, `RT_*`) plus:
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `BENCH_REMOTE_PERCENT` | `10` | Percentage (`0`–`100`) of worker connections that run closed-loop `RELAY` to rotating peer connections instead of local `ECHO`. Non-zero values require at least 2 connections. |
+| `BENCH_BROADCAST_SECONDS` | `1` | Seconds (`>= 0`) between `BROADCAST` bursts from one control connection (`ctrl_0`). Set `0` to disable broadcasts. |
+| `BENCH_BROADCAST_MODE` | `locked` | Server broadcast implementation: `locked` (`for_each` holding the read lock) or `snapshot` (`all` snapshot before `try_send`). |
+| `BENCH_CHURN_RATE` | `20` | New short-lived connections opened per second (`>= 0`). Each completes `READY`, `NAME`, and one `ECHO`, then closes. Set `0` to disable churn. |
+
+During warmup, all active workloads run with warmup-tagged payloads; before the timed window starts,
+all senders synchronize and every worker runs a `WHOAMI` fence to drain trailing warmup pushes.
+The same fence runs at the end of the timed window so in-flight relays and broadcasts are accounted
+for cleanly before shutting down.
+
+### Annotated sample output
+
+`pipeline mixed` prints one compact JSON line to stdout. The sample below is pretty-printed and
+annotated from a short local macOS smoke run (do not draw cross-host performance conclusions from
+laptop numbers):
+
+```jsonc
+{
+  "kind": "mixed",
+  "label": "mt-locked",
+  "config": {
+    "address": "127.0.0.1:57697",
+    "connections": 200,          // Total steady worker connections (excluding ctrl_0 and churn)
+    "local_connections": 180,    // Workers running closed-loop ECHO
+    "remote_connections": 20,    // Workers running closed-loop RELAY to rotating peers
+    "seconds": 3,                // Requested measurement window length
+    "warmup_seconds": 1,         // Warmup length before the measurement window
+    "payload_bytes": 32,         // Requested payload length for ECHO, RELAY and BROADCAST
+    "remote_percent": 10.0,      // Configured BENCH_REMOTE_PERCENT
+    "broadcast_seconds": 1.0,    // Configured BENCH_BROADCAST_SECONDS (0 disables)
+    "broadcast_mode": "locked",  // Configured BENCH_BROADCAST_MODE (locked or snapshot)
+    "churn_rate": 20.0,          // Configured BENCH_CHURN_RATE (connections/s, 0 disables)
+    "client_threads": 4          // Client Tokio worker threads (BENCH_THREADS)
+  },
+  "seconds": 3.008668208,        // Actual elapsed seconds including final in-flight drain
+  "local": {                     // All closed-loop ECHO requests on local workers
+    "count": 274654,
+    "p50_us": 1955.583,
+    "p99_us": 2421.084,
+    "p999_us": 3270.625,
+    "max_us": 4015.583,          // Exact maximum across every request (not sampled)
+    "errors": 0,
+    "timeouts": 0
+  },
+  "remote": {                    // Delivered RELAY messages (sender write -> receiver read)
+    "count": 30514,              // Lines received by peers (matches sent_ok when none drop)
+    "sent_ok": 30514,            // OK relay replies received by senders
+    "p50_us": 1968.25,
+    "p99_us": 2442.167,
+    "p999_us": 3329.083,
+    "max_us": 3972.583,
+    "errors": 0,                 // Sender ERR replies (e.g. ERR not found / ERR busy), I/O or parse errors
+    "timeouts": 0
+  },
+  "broadcast": {                 // Broadcast fan-out delivery (control write -> worker read)
+    "bursts": 3,                 // Completed BROADCAST commands from ctrl_0
+    "count": 600,                // Total BROADCAST lines received by worker connections
+    "reached": 603,              // Sum of server-reported reached (200 workers + ctrl_0 per burst)
+    "refused": 0,                // Sum of server-reported refused (full send buffer / closed)
+    "min_reached": 201,          // Smallest reached count across bursts (null if 0 bursts)
+    "max_reached": 201,          // Largest reached count across bursts (null if 0 bursts)
+    "p50_us": 2682.459,
+    "p99_us": 3492.042,
+    "p999_us": 3643.959,
+    "max_us": 3643.959,
+    "errors": 0,                 // Control/parse errors plus server-reported refused deliveries
+    "timeouts": 0
+  },
+  "local_during_burst": {        // Subset of local ECHO requests that overlapped a burst window
+    "count": 1252,
+    "p50_us": 2267.166,
+    "p99_us": 3234.375,
+    "p999_us": 3365.042,
+    "max_us": 3454.458,
+    "errors": 0,
+    "timeouts": 0
+  },
+  "churn": {                     // Short-lived connections: connect -> READY -> NAME -> first ECHO
+    "count": 60,
+    "p50_us": 7796.25,
+    "p99_us": 9566.208,
+    "p999_us": 9566.208,
+    "max_us": 9566.208,
+    "errors": 0,
+    "timeouts": 0
+  },
+  "per_connection_requests": {   // Completed requests per worker connection (from fairness())
+    "min": 1521,
+    "p1": 1521,
+    "p10": 1523,
+    "p50": 1526,
+    "p90": 1528,
+    "p99": 1530,
+    "max": 1530,
+    "cv": 0.0012180842191043867
+  },
+  "server_cpu_cores": 2.230222655378954,
+  "client_cpu_cores": 2.2136040066801543,
+  "server_rss_mib": 4.5625,
+  "client_rss_mib": 15.078125,
+  "window_start_unix": 1797448410.022594,
+  "window_end_unix": 1797448413.031278,
+  "client_scheduler": null       // Populated with --cfg tokio_unstable and RT_METRICS=1
+}
+```
+
+### Fields and what each measurement is for
+
+- **Latency summary objects (`local`, `remote`, `broadcast`, `local_during_burst`, `churn`)**:
+  every object reports `count` (completed observations), `p50_us`, `p99_us`, `p999_us` and `max_us`
+  in microseconds (`null` when `count` is `0`), plus `errors` and `timeouts`. Every completed
+  observation is recorded (no strided sampling), so `max_us` is the exact worst-case wait.
+- **`local`**: steady-state closed-loop `ECHO` RTT across all local connections. Measures baseline
+  same-connection responsiveness while remote traffic, broadcasts and churn run concurrently.
+- **`remote`**: end-to-end delivery latency from a remote worker's `RELAY` write to the peer's read
+  of the pushed `RELAY <payload>` line, measured with one monotonic clock inside `pipeline`. Shows
+  the cost of `SessionContainer::get_by_key` plus waking a session task on another worker thread
+  through its injection queue. `sent_ok` counts `OK relay` replies to senders; on `percore` under
+  Linux, cross-server relays appear in `errors` (`ERR not found`).
+- **`broadcast`**: delivery latency from `ctrl_0` writing `BROADCAST` to each worker reading the
+  pushed `BROADCAST <payload>` line, along with `bursts`, `reached`, `refused`, `min_reached` and
+  `max_reached`. Directly compares `locked` vs `snapshot` fan-out time and back-pressure drops.
+- **`local_during_burst`**: the subset of `local` requests whose in-flight interval overlapped an
+  active broadcast burst (from `ctrl_0` sending `BROADCAST` until workers finish reading it).
+  Isolates how much a burst stalls ordinary local traffic.
+- **`churn`**: time from `TcpStream::connect` through `READY`, `NAME` and the first `ECHO` reply
+  on each short-lived connection, plus `errors` and `timeouts`. Measures how long a newly accepted
+  connection waits in a worker's injection queue and how much `SessionContainer` write-lock
+  contention it suffers against `BROADCAST locked` versus `BROADCAST snapshot`.
+- **`per_connection_requests` and `max_us`**: the existing `fairness` helper reports `min`, `p1`,
+  `p10`, `p50`, `p90`, `p99`, `max` and `cv` of completed requests per worker connection. A starved
+  connection completes very few requests and barely shows up in `p50` or `p99`; reading `max_us`
+  together with `min`, `p1`, `p10` and `p50` catches starvation (as happened with
+  `global_queue_interval(1)` above).
+- **Process and window metadata**: `server_cpu_cores`, `client_cpu_cores`, `server_rss_mib`,
+  `client_rss_mib`, `window_start_unix`, `window_end_unix` and `client_scheduler` match
+  `pipeline run` so results line up with server `METRICS` lines and reveal client-side queueing.
+
 ## Isolated Rust optimization experiments
 
 The parsing and vectored-reply optimizations are now applied to the workspace. To reproduce the
