@@ -57,6 +57,7 @@ The first release.
   to the server, which still enforces the handling deadline and catches panics.
 - Consecutive ready reads reuse small buffers. Idle readers release them. The send queue wakes
   the writer once per batch and wakes blocked senders when capacity becomes available.
+- `Rewind` releases its read-ahead buffer as soon as the prefix is empty.
 - A panic while constructing the closing callback no longer skips session cleanup. A panicking
   transport writer closes the session and wakes blocked senders.
 - Configuration uses `awhile` for duration strings and rejects overflowing values. JSON support
@@ -109,6 +110,7 @@ The first release.
   Server-Sent Events through `SseWriter`, with a heartbeat while nothing else is sent.
 - HTTP request fields share one text buffer. Chunk lines resume scanning at the first unread
   byte, and SSE output copies whole fields before replacing embedded line breaks.
+- `HttpResponse` writes header names and values directly into the output buffer.
 - Empty body framing fields are rejected, including an empty transfer encoding alongside a length.
 - A 204 response omits the body and any Content-Length or Transfer-Encoding fields.
 - Fixed-length responses use the actual body length and keep-alive decision. Responses to

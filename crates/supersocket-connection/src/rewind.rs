@@ -17,6 +17,13 @@ pub struct Rewind<S> {
 impl<S> Rewind<S> {
     /// A stream that yields `prefix`, then what `inner` delivers.
     pub fn new(prefix: Bytes, inner: S) -> Self {
+        // Even an empty slice can keep the whole handshake buffer alive.
+        let prefix = if prefix.is_empty() {
+            Bytes::new()
+        } else {
+            prefix
+        };
+
         Self { prefix, inner }
     }
 
@@ -45,9 +52,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
         if !this.prefix.is_empty() {
             let length = this.prefix.len().min(buf.remaining());
             buf.put_slice(&this.prefix[..length]);
-            this.prefix.advance(length);
+            if length == this.prefix.len() {
+                this.prefix = Bytes::new();
+            } else {
+                this.prefix.advance(length);
+            }
+
             return Poll::Ready(Ok(()));
         }
+
         Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
@@ -84,9 +97,42 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tokio::io::AsyncReadExt;
 
     use super::*;
+
+    #[test]
+    fn releases_an_empty_prefix_immediately() {
+        let owner: Arc<[u8]> = Arc::from([]);
+        let weak = Arc::downgrade(&owner);
+
+        let stream = Rewind::new(Bytes::from_owner(owner), &b"inner"[..]);
+
+        assert!(weak.upgrade().is_none());
+        assert_eq!(*stream.get_ref(), b"inner");
+    }
+
+    #[tokio::test]
+    async fn releases_the_prefix_as_soon_as_it_is_consumed() {
+        let owner: Arc<[u8]> = Arc::from(&b"abc"[..]);
+        let weak = Arc::downgrade(&owner);
+        let mut stream = Rewind::new(Bytes::from_owner(owner), &b"de"[..]);
+        let mut buf = [0; 2];
+
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 2);
+        assert_eq!(&buf, b"ab");
+        assert!(weak.upgrade().is_some());
+
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 1);
+        assert_eq!(buf[0], b'c');
+        assert!(weak.upgrade().is_none());
+
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 2);
+        assert_eq!(&buf, b"de");
+    }
 
     #[tokio::test]
     async fn yields_the_prefix_first() {
