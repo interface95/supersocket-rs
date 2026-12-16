@@ -995,8 +995,8 @@ to change the interval or `.reload_interval(Duration::ZERO)` for manual reloads 
 Edit the `servers` array to add, update or remove instances. Use `servers = []` or `{"servers":[]}`
 to stop all instances while continuing to watch the file.
 
-- Reloads match instances by name. After a change of options or type, new connections use
-  the new configuration. Existing connections keep their protocol, handlers and timeouts.
+- Reloads match instances by name. Existing connections pick up new runtime settings without
+  reconnecting.
   The old instance stops accepting and shuts down after its last connection finishes.
   Reordering entries keeps the same instances.
 - Removing a name from the file closes all its connections. Editing a name in the file counts as
@@ -1029,10 +1029,27 @@ old clients to disconnect. A no-op returns the same handle and skips writing the
 ```rust
 let first = host.update("first", |config| {
     config.options.max_connections = Some(200);
+    config.options.max_package_length = 8192;
     config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
 }).await?;
 assert_eq!(first.options().max_connections, Some(200));
 ```
+
+In a handler, call `session.server().current_options()` for a snapshot of the latest committed
+settings. Call it again to see later changes. `session.server().options()` returns the original
+settings of the instance that accepted the connection.
+
+| Setting | Effect on existing connections |
+|---|---|
+| `max_package_length`, `receive_buffer_size` | Subsequent reads use the new settings. A package already being decoded can finish under its original limit before a smaller limit takes effect. |
+| `package_handling`, `package_handling_timeout` | Newly dispatched packages use the new policy. Running handlers keep their deadlines. Switching to serial waits for concurrent handlers to finish. |
+| `idle_session_timeout`, `clear_idle_session_interval` | Enable, adjust or disable idle checks. Idle time still counts from the last send or receive. |
+| `send_buffer_limit`, `send_timeout` | Waiting sends and stalled writes observe the new limits. Timeout changes preserve partial writes and the original start time. |
+| `close_timeout` | The next shutdown of a session uses the new deadline. |
+| Listener address, socket settings, TLS, handshake timeout, registered type | Apply to new connections. Existing connections keep their transport, protocol and handlers. |
+
+An update does not force a disconnect. Exceeding a new package limit or timeout can still close
+the connection.
 
 Use `host.get(name)` for the current instance. Its `session_count()` includes all connected
 sessions. `first.as_server::<TextPackage, ()>()` accesses only the current instance. Use
@@ -1060,11 +1077,12 @@ Run the [console example](crates/supersocket/examples/bootstrap.rs) from the rep
 then type `status`, `send "first" hello`, `drain first` and `stop first` in the server console.
 Port 4041 still accepts connections. Type `quit` to shut down all instances.
 Try `add "third" 127.0.0.1:4042` and `remove third` to save changes, or `reload` to reload immediately.
-Enter these commands one at a time to change the first TCP address, set and clear a connection
-limit, and rename the instance.
+Enter these commands one at a time to change the first TCP address and package limit, set
+and clear a connection limit, and rename the instance.
 
 ```text
 update "first" address 127.0.0.1:5050
+update "first" max_package_length 8192
 update "first" max_connections 200
 update "first" max_connections none
 update "first" name primary

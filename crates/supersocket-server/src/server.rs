@@ -14,7 +14,7 @@ use supersocket_connection::{Stream, catch_panic, catch_panic_sync};
 use supersocket_proto::PipelineFilter;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -44,7 +44,9 @@ pub(crate) use hosted::SharedListeners;
 pub struct ServerInfo<S = ()> {
     lifecycle: Mutex<Lifecycle>,
     accepting: CancellationToken,
-    options: ServerOptions,
+    options: Arc<ServerOptions>,
+    #[cfg(feature = "config")]
+    live: Option<watch::Sender<Arc<ServerOptions>>>,
     sessions: SessionContainer<S>,
     services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
@@ -67,9 +69,32 @@ impl<S> ServerInfo<S> {
         &self.options.name
     }
 
-    /// Options the server was built with.
+    /// Options this instance was built with, including its original listener settings.
+    /// Use [`current_options`](Self::current_options) for updated runtime settings.
     pub fn options(&self) -> &ServerOptions {
         &self.options
+    }
+
+    /// A snapshot of the latest committed options for this service. A retained snapshot
+    /// does not change. Call again to see later updates, including on an existing session.
+    /// Listener and handshake settings describe new connections and cannot change a
+    /// transport or protocol already negotiated. Standalone servers keep their initial options.
+    pub fn current_options(&self) -> Arc<ServerOptions> {
+        #[cfg(feature = "config")]
+        if let Some(live) = &self.live {
+            return live.borrow().clone();
+        }
+
+        self.options.clone()
+    }
+
+    pub(crate) fn watch_options(&self) -> Option<watch::Receiver<Arc<ServerOptions>>> {
+        #[cfg(feature = "config")]
+        if let Some(live) = &self.live {
+            return Some(live.subscribe());
+        }
+
+        None
     }
 
     /// The connected sessions.
@@ -718,7 +743,9 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 info: Arc::new(ServerInfo {
                     lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
                     accepting: CancellationToken::new(),
-                    options: self.options,
+                    options: Arc::new(self.options),
+                    #[cfg(feature = "config")]
+                    live: None,
                     sessions: self.sessions.unwrap_or_default(),
                     services: self.services,
                 }),
@@ -1343,11 +1370,14 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             );
         }
 
-        if let Some(timeout) = server.info.options.idle_session_timeout {
+        // An initially disabled timeout may be enabled after a hosted instance has drained
+        // its listeners. Its existing sessions must still be checked.
+        let updates = server.info.watch_options();
+        if updates.is_some() || server.info.options.idle_session_timeout.is_some() {
             server
                 .idle_scan
                 .get_or_init(TaskTracker::new)
-                .spawn(clear_idle_sessions(server.clone(), timeout));
+                .spawn(clear_idle_sessions(server.clone(), updates));
         }
 
         if !server.on_started.is_empty() {
@@ -1761,18 +1791,54 @@ async fn wait_for_permit<P, S, L>(
 
 async fn clear_idle_sessions<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
-    timeout: Duration,
+    mut updates: Option<watch::Receiver<Arc<ServerOptions>>>,
 ) {
-    let interval = server.info.options.clear_idle_session_interval;
-    let mut tick = tokio::time::Instant::now();
+    fn policy(options: &ServerOptions) -> Option<(Duration, Duration)> {
+        options
+            .idle_session_timeout
+            .map(|timeout| (timeout, options.clear_idle_session_interval))
+    }
 
-    // Keep a fixed cadence, even when a scan takes time. An interval near the clock's
-    // limit may no longer fit by the time startup finishes.
-    while let Some(next) = checked_deadline(tick, interval) {
-        tokio::select! {
-            _ = server.shutdown.cancelled() => return,
-            _ = tokio::time::sleep_until(next) => tick = next,
-        }
+    let mut tick = tokio::time::Instant::now();
+    loop {
+        let current = policy(&server.info.current_options());
+        let changed = async {
+            let Some(updates) = &mut updates else {
+                return std::future::pending().await;
+            };
+
+            updates
+                .wait_for(|options| policy(options) != current)
+                .await
+                .is_ok()
+        };
+
+        // Only a change in idle policy resets the cadence. When disabled, wait solely
+        // for a new policy or shutdown. Never hold a watch borrow during a scan.
+        let next_scan = async {
+            let Some((timeout, next)) = current.and_then(|(timeout, interval)| {
+                checked_deadline(tick, interval).map(|next| (timeout, next))
+            }) else {
+                return std::future::pending().await;
+            };
+
+            tokio::time::sleep_until(next).await;
+            (timeout, next)
+        };
+        let (timeout, next) = tokio::select! {
+            biased;
+            () = server.shutdown.cancelled() => return,
+            open = changed => {
+                if !open {
+                    return;
+                }
+
+                tick = tokio::time::Instant::now();
+                continue;
+            }
+            next = next_scan => next,
+        };
+        tick = next;
 
         let now = Instant::now();
         for session in server
@@ -1780,6 +1846,20 @@ async fn clear_idle_sessions<P: Send + 'static, S: SessionState>(
             .sessions
             .find_locked(|session| now.duration_since(session.last_active_time()) >= timeout)
         {
+            // A scan can outlive its policy, and a candidate can wake up while the store
+            // is being visited. Recheck both before acting on the collected snapshot.
+            if updates
+                .as_ref()
+                .is_some_and(|rx| policy(&rx.borrow()) != current)
+            {
+                tick = tokio::time::Instant::now();
+                break;
+            }
+
+            if now.duration_since(session.last_active_time()) < timeout {
+                continue;
+            }
+
             tracing::debug!(session = session.id(), "closing idle session");
             session.close(CloseReason::Timeout);
         }

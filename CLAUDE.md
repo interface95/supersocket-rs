@@ -204,7 +204,10 @@ accepts an explicit TOML or JSON file. `bootstrap/host.rs` reconciles named serv
 unchanged instances alive. `server/hosted.rs` hands bound TCP and Unix listeners to replacements.
 Only the active generation accepts connections until replacement startup hooks finish.
 On replacement, old instances stop accepting and serve existing connections until they drain.
-`server/admission.rs` shares connection counts and session IDs across replacements. The connection
+`server/admission.rs` shares committed options, connection counts and session IDs across replacements.
+Publish settings only after a successful file commit. Retained sessions observe them through
+`ServerInfo::current_options` and a watch channel. Keep watch borrows out of callbacks and awaits.
+The original `ServerInfo::options` describes the instance at construction. The connection
 tracker includes handshakes and close callbacks. The idle scanner runs separately until shutdown.
 Wait for obsolete listening sockets to be released, without waiting for established connections.
 Explicit removal and shutdown include every draining instance of that service.

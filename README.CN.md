@@ -888,8 +888,8 @@ signal?;
 用 `.reload_interval(Duration::from_secs(5))` 调整间隔，或用 `.reload_interval(Duration::ZERO)`
 只保留手动重载。编辑 `servers` 数组即可增加、修改或删除实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
 
-- 文件重载按名称匹配实例。修改同名服务的选项或类型后，新连接使用新配置，已有连接继续沿用原来的协议、
-  处理逻辑和超时设置。旧实例停止接收新连接，最后一条连接结束后自动关闭。仅调整顺序不会替换实例。
+- 文件重载按名称匹配实例。修改同名服务后，已有连接会使用新的运行时设置，无需重连。
+  旧实例停止接收新连接，最后一条连接结束后自动关闭。仅调整顺序不会替换实例。
 - 在文件里删除服务会关闭它的所有连接。直接修改文件中的名称会被视为删除旧服务并新增服务。
   需要保留连接时，请用 `host.update` 重命名。
 - 新旧连接共用 `max_connections` 额度。调低上限不会踢掉已有客户端。连接数降到新上限以下后，
@@ -914,10 +914,25 @@ signal?;
 ```rust
 let first = host.update("first", |config| {
     config.options.max_connections = Some(200);
+    config.options.max_package_length = 8192;
     config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
 }).await?;
 assert_eq!(first.options().max_connections, Some(200));
 ```
+
+在会话回调里调用 `session.server().current_options()` 可取得最近一次成功生效的配置快照。
+需要新值时再次调用。`session.server().options()` 仍返回创建该实例时的配置。
+
+| 设置 | 对已有连接的影响 |
+|---|---|
+| `max_package_length`、`receive_buffer_size` | 新的读取设置用于后续读取。调小包长上限时，已开始解码的包可以按原上限完成，从下一个包开始使用新上限。 |
+| `package_handling`、`package_handling_timeout` | 新分发的包使用新策略。已开始的处理任务保留原期限。切换为串行时先等并发任务结束。 |
+| `idle_session_timeout`、`clear_idle_session_interval` | 可以在线启用、调整或取消空闲检查，空闲时长仍从最后一次收发计算。 |
+| `send_buffer_limit`、`send_timeout` | 排队发送和正在等待的写入也使用新限制。修改超时不会重发已写出的数据或重新开始计时。 |
+| `close_timeout` | 下次开始关闭会话时使用新期限。 |
+| 监听地址、套接字设置、TLS、握手超时、服务类型 | 只影响新连接。已有连接保留原来的传输、协议和处理函数。 |
+
+更新本身不会强制断线。如果客户端超过新包长上限或触发新超时，服务会按新规则处理并可能关闭该连接。
 
 用 `host.get(name)` 取得当前实例。`first.session_count()` 统计新旧实例的所有在线会话。
 `first.as_server::<TextPackage, ()>()` 只访问当前实例，`first.draining()` 可列出仍在处理旧连接或执行关闭回调的实例。
@@ -942,10 +957,11 @@ host.reload().await?;
 在仓库根目录运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
 `status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
 用 `add "third" 127.0.0.1:4042` 和 `remove third` 增删并保存服务，用 `reload` 立即重载。
-下面的命令可逐行输入，依次修改第一个 TCP 监听地址、设置连接上限、取消上限和重命名。
+下面的命令可逐行输入，依次修改第一个 TCP 监听地址、包长上限、连接上限，再取消连接上限并重命名。
 
 ```text
 update "first" address 127.0.0.1:5050
+update "first" max_package_length 8192
 update "first" max_connections 200
 update "first" max_connections none
 update "first" name primary

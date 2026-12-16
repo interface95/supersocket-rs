@@ -48,8 +48,10 @@ The first release.
   and TOML files and support explicit `reload`. Runtime `add`,
   `update` and `remove` operations save to the original file before returning. Use `update` to
   change options, rename an instance or switch its registered type in one operation.
-  Updates and same-name reloads preserve existing connections and apply new settings to new
-  connections. Earlier instances drain automatically and share the current connection limit.
+  Updates and same-name reloads apply new read, scheduling, write and timeout settings to
+  existing connections while preserving their transport and handlers. Use
+  `ServerInfo::current_options` to read the latest committed settings.
+  Earlier instances drain automatically and share the current connection limit.
   Use `HostedServer::draining` to access their sessions.
   `get` and `servers` now return owned handles to keep lookups valid across updates.
 - Little work per package: the handling timeout only sets up a timer once a handler actually

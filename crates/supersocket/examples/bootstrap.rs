@@ -8,6 +8,7 @@
 //!
 //! Connect a client to port 4040, then type `send "first" hello` in the server console.
 //! Try `update "first" max_connections 200` or `update "first" address 127.0.0.1:5050`.
+//! `update "first" max_package_length 8192` changes the limit for existing clients as well.
 //! Existing clients keep their connections. Use the current name to send to both old and new clients.
 
 use std::io;
@@ -56,11 +57,12 @@ fn status(host: &ServerHost) {
             .max_connections
             .map_or_else(|| "none".into(), |n| n.to_string());
         println!(
-            "{} ({}) {}  sessions={}  max_connections={limit}  {}",
+            "{} ({}) {}  sessions={}  max_connections={limit}  max_package_length={}  {}",
             server.name(),
             server.server_type(),
             server.status(),
             server.session_count(),
+            server.options().max_package_length,
             addresses.join(", ")
         );
     }
@@ -98,6 +100,7 @@ async fn console(host: &ServerHost) -> io::Result<()> {
 const HELP: &str = concat!(
     r#"status | reload | add "NAME" ADDRESS | remove NAME | send "NAME" MESSAGE | "#,
     r#"update "NAME" address HOST:PORT | update "NAME" max_connections N|none | "#,
+    r#"update "NAME" max_package_length BYTES | "#,
     r#"update "NAME" name NEW NAME | drain NAME | stop NAME | quit"#,
 );
 
@@ -191,6 +194,7 @@ fn parse_target(args: &str) -> Option<(&str, &str)> {
 enum Update<'a> {
     Address(&'a str),
     MaxConnections(Option<usize>),
+    MaxPackageLength(usize),
     Name(&'a str),
 }
 
@@ -206,6 +210,7 @@ fn parse_update(args: &str) -> Option<(&str, Update<'_>)> {
         "address" => Update::Address(value),
         "max_connections" if value == "none" => Update::MaxConnections(None),
         "max_connections" => Update::MaxConnections(Some(value.parse().ok()?)),
+        "max_package_length" => Update::MaxPackageLength(value.parse().ok()?),
         "name" => {
             let new_name = match value.strip_prefix('"') {
                 Some(quoted) => quoted.strip_suffix('"')?,
@@ -237,6 +242,7 @@ impl Update<'_> {
                 }
             }
             Self::MaxConnections(limit) => options.max_connections = limit,
+            Self::MaxPackageLength(bytes) => options.max_package_length = bytes,
             Self::Name(name) => options.name = name.into(),
         }
     }
@@ -357,6 +363,7 @@ fn updates_can_add_a_listener_rename_and_clear_a_limit() {
     for args in [
         r#""first" address 127.0.0.1:0"#,
         r#""first" max_connections 5"#,
+        r#""first" max_package_length 8192"#,
         r#""first" name new name"#,
     ] {
         parse_update(args).unwrap().1.apply(&mut options);
@@ -365,12 +372,14 @@ fn updates_can_add_a_listener_rename_and_clear_a_limit() {
     assert_eq!(options.listeners, [ListenOptions::new("127.0.0.1:0")]);
     assert_eq!(options.name, "new name");
     assert_eq!(options.max_connections, Some(5));
+    assert_eq!(options.max_package_length, 8192);
 
     let (_, clear) = parse_update(r#""new name" max_connections none"#).unwrap();
     clear.apply(&mut options);
 
     assert_eq!(options.max_connections, None);
     assert!(parse_update(r#""first" max_connections abc"#).is_none());
+    assert!(parse_update(r#""first" max_package_length -1"#).is_none());
     assert!(parse_update(r#""first" name "#).is_none());
     assert!(parse_update(r#""first" typo 42"#).is_none());
 }

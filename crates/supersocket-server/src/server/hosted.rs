@@ -92,6 +92,8 @@ impl SharedListeners {
 impl<P: Send + 'static, S: SessionState> Server<P, S> {
     pub(crate) fn with_admission(mut self, admission: Arc<Admission>) -> Self {
         let server = Arc::get_mut(&mut self.inner).expect("newly built server");
+        let info = Arc::get_mut(&mut server.info).expect("unpublished server information");
+        info.live = Some(admission.options.clone());
         server.connection_limit = ConnectionLimit::Hosted(admission);
         self
     }
@@ -171,13 +173,22 @@ mod tests {
         let finish = Arc::new(Notify::new());
         let resume = finish.clone();
         let (closed, mut reasons) = mpsc::unbounded_channel();
+        let mut options = crate::ServerOptions {
+            max_package_length: 8,
+            idle_session_timeout: Some(Duration::from_millis(40)),
+            clear_idle_session_interval: Duration::from_millis(10),
+            ..crate::ServerOptions::default()
+        };
+        let admission = Arc::new(Admission::new(&options));
         let old = Server::builder(LineFilter::default)
-            .configure(|options| {
-                options.idle_session_timeout = Some(Duration::from_millis(40));
-                options.clear_idle_session_interval = Duration::from_millis(10);
-            })
+            .options(options.clone())
             .require_handshake()
-            .on_package(async |session, _| {
+            .on_package(async |session, package| {
+                if package.text == "begin" {
+                    session.send(b"?").await?;
+                    return Ok(());
+                }
+
                 session.complete_handshake();
                 Ok(())
             })
@@ -188,14 +199,19 @@ mod tests {
                 async move { resume.notified().await }
             })
             .build()
-            .unwrap();
+            .unwrap()
+            .with_admission(admission.clone());
         old.start().unwrap();
         old.stop_accepting();
         let (mut peer, stream) = duplex(32);
         old.serve_connection(stream, ConnectionInfo::default())
             .unwrap();
+        peer.write_all(b"begin\r\n").await.unwrap();
+        assert_eq!(timeout(WAIT, peer.read_u8()).await.unwrap().unwrap(), b'?');
         assert_eq!(old.info().session_count(), 0);
 
+        options.max_package_length = 32;
+        admission.publish(&options);
         old.retire();
 
         assert_eq!(old.status(), ServerStatus::Draining);
@@ -206,7 +222,7 @@ mod tests {
         tokio::select! {
             biased;
             () = old.wait_drained() => panic!("handshake still pending"),
-            result = peer.write_all(b"hello\r\n") => result.unwrap(),
+            result = peer.write_all(b"larger handshake\r\n") => result.unwrap(),
         }
 
         let mut reply = [0; 2];
@@ -233,6 +249,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_scan_cannot_close_idle_clients_after_the_timeout_was_disabled() {
+        use std::sync::Mutex;
+
+        use crate::{ServerOptions, Session, SessionStore};
+
+        struct Store {
+            session: Mutex<Option<Session>>,
+            admission: Arc<Admission>,
+            scanned: Arc<Notify>,
+        }
+
+        impl SessionStore for Store {
+            fn insert(&self, session: Session) -> bool {
+                *self.session.lock().unwrap() = Some(session);
+                true
+            }
+
+            fn remove(&self, _: &Session) {
+                self.session.lock().unwrap().take();
+            }
+
+            fn get(&self, id: u64) -> Option<Session> {
+                self.session
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|s| s.id() == id)
+            }
+
+            fn for_each(&self, visit: &mut dyn FnMut(&Session)) {
+                if let Some(session) = self.session.lock().unwrap().as_ref() {
+                    visit(session);
+
+                    // Model a commit between collecting a candidate and closing it.
+                    self.admission.publish(&ServerOptions::default());
+                    self.scanned.notify_one();
+                }
+            }
+        }
+
+        let options = ServerOptions {
+            idle_session_timeout: Some(Duration::from_millis(1)),
+            clear_idle_session_interval: Duration::from_millis(20),
+            ..ServerOptions::default()
+        };
+        let admission = Arc::new(Admission::new(&options));
+        let scanned = Arc::new(Notify::new());
+        let server = Server::builder(LineFilter::default)
+            .options(options)
+            .session_store(Store {
+                session: Mutex::new(None),
+                admission: admission.clone(),
+                scanned: scanned.clone(),
+            })
+            .on_package(async |s, _| {
+                s.send(b"ok").await?;
+                Ok(())
+            })
+            .build()
+            .unwrap()
+            .with_admission(admission);
+        server.start().unwrap();
+        let (mut peer, stream) = duplex(32);
+        server
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        timeout(WAIT, scanned.notified()).await.unwrap();
+
+        peer.write_all(b"hello\r\n").await.unwrap();
+        let mut reply = [0; 2];
+        timeout(WAIT, peer.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"ok");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn retirement_preserves_an_accepted_stream_waiting_for_a_slot() {
         use supersocket_connection::BoxStream;
 
@@ -254,7 +349,11 @@ mod tests {
 
         for raise_limit in [false, true] {
             let (tx, rx) = mpsc::channel(1);
-            let admission = Arc::new(Admission::new(Some(1)));
+            let mut options = crate::ServerOptions {
+                max_connections: Some(1),
+                ..crate::ServerOptions::default()
+            };
+            let admission = Arc::new(Admission::new(&options));
             let old = Server::builder(LineFilter::default)
                 .listen("127.0.0.1:0")
                 .listener(Incoming(rx))
@@ -282,7 +381,8 @@ mod tests {
             let rebound = std::net::TcpListener::bind(addresses[0].tcp().unwrap()).unwrap();
             assert_eq!(rebound.local_addr().unwrap(), addresses[0].tcp().unwrap());
             if raise_limit {
-                admission.set_max(Some(2));
+                options.max_connections = Some(2);
+                admission.publish(&options);
                 assert_eq!(timeout(WAIT, peer.read_u8()).await.unwrap().unwrap(), 42);
             }
 
@@ -297,7 +397,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_connections_count_towards_the_replacement_limit() {
-        let admission = Arc::new(Admission::default());
+        let admission = Arc::new(Admission::new(&crate::ServerOptions::default()));
         let old = Server::builder(LineFilter::default)
             .build()
             .unwrap()
@@ -313,7 +413,7 @@ mod tests {
             .unwrap();
 
         old.retire();
-        admission.set_max(Some(1));
+        admission.publish(new.info().options());
         new.start().unwrap();
 
         assert!(matches!(

@@ -3,6 +3,7 @@ use std::{
     pin::pin,
     sync::Arc,
     task::Poll,
+    time::Duration,
 };
 
 use bytes::BytesMut;
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
-    FilterContext, ListenerSetup,
+    FilterContext, ListenerSetup, ServerOptions,
     options::{PackageHandling, checked_deadline},
     proxy_protocol,
     scheduler::DynPackageHandlingScheduler,
@@ -450,7 +451,10 @@ fn accept<P, S>(
 // The clock may have advanced since the options were validated. Reject a new connection if
 // its deadline is no longer representable, and never let an overflow prevent cleanup.
 fn handshake_deadline<P, S>(server: &ServerInner<P, S>) -> Option<Instant> {
-    let deadline = checked_deadline(Instant::now(), server.info.options().handshake_timeout);
+    let deadline = checked_deadline(
+        Instant::now(),
+        server.info.current_options().handshake_timeout,
+    );
     if deadline.is_none() {
         tracing::error!("handshake deadline out of range");
     }
@@ -460,7 +464,7 @@ fn handshake_deadline<P, S>(server: &ServerInner<P, S>) -> Option<Instant> {
 
 fn close_deadline<P, S>(server: &ServerInner<P, S>) -> Instant {
     let now = Instant::now();
-    checked_deadline(now, server.info.options().close_timeout).unwrap_or(now)
+    checked_deadline(now, server.info.current_options().close_timeout).unwrap_or(now)
 }
 
 /// Reads the PROXY protocol header where the listener expects one, and records what it says.
@@ -481,6 +485,13 @@ async fn read_proxy_header(
     connection.set_proxy(info);
     tracing::Span::current().record("remote", tracing::field::display(connection.remote_addr));
     Some(rest)
+}
+
+fn read_options(options: &ServerOptions) -> ReadOptions {
+    ReadOptions {
+        max_package_length: options.max_package_length,
+        receive_buffer_size: options.receive_buffer_size,
+    }
 }
 
 /// Creates the session and the reader of its packages, which starts with `initial`, and returns
@@ -531,12 +542,8 @@ where
             return None;
         }
     };
-    let options = server.info.options();
-    let read_options = ReadOptions {
-        max_package_length: options.max_package_length,
-        receive_buffer_size: options.receive_buffer_size,
-    };
-    let packages = PackageReader::with_buffered(reader, filter, read_options, buffered);
+    let limits = read_options(&server.info.current_options());
+    let packages = PackageReader::with_buffered(reader, filter, limits, buffered);
     let session = Session::new(
         id,
         connection,
@@ -769,7 +776,6 @@ where
     S: SessionState,
     R: AsyncRead + Unpin,
 {
-    let options = server.info.options();
     let close_token = session.close_token().clone();
     if !session.is_handshake_complete() {
         // Boxed, so that the read loop of every session does not carry the handshake's state.
@@ -788,24 +794,63 @@ where
 
     connect(server, session, connected).await;
     let mut in_flight = JoinSet::new();
+    let mut handling = server.info.options().package_handling;
+    let mut handler_timeout = server.info.options().package_handling_timeout;
+    let mut updates = server.info.watch_options();
+    if let Some(updates) = &mut updates {
+        // Options may have changed while the handshake or connected callback was running.
+        updates.mark_changed();
+    }
 
     // A remote EOF must wake blocked error replies before we can join their tasks. Keep
     // ordinary handlers alive to finish work already accepted, including a final response.
     let read_done = (server.on_error.is_some()
-        && matches!(options.package_handling, PackageHandling::Concurrent { .. }))
+        && (updates.is_some() || matches!(handling, PackageHandling::Concurrent { .. })))
     .then(|| close_token.child_token());
 
-    let reason = 'reading: loop {
+    let reason = loop {
+        // Recheck before decoding, including after an idle read and between buffered packages.
+        // A handler keeps the deadline and scheduling mode it was dispatched with.
+        if let Some(rx) = updates
+            .as_mut()
+            .filter(|rx| rx.has_changed().unwrap_or(false))
+        {
+            let options = rx.borrow_and_update();
+            packages.set_options(read_options(&options));
+            handling = options.package_handling;
+            handler_timeout = options.package_handling_timeout;
+        }
+
         // Wait before decoding: a handler may detach, in which case the next package must
-        // still be in the reader. Reaping takes a lock, so skip it for serial handling.
-        if let PackageHandling::Concurrent { max_in_flight } = options.package_handling {
+        // still be in the reader. Switching to serial drains all previous concurrent work.
+        if !in_flight.is_empty() {
             while in_flight.try_join_next().is_some() {}
-            while in_flight.len() >= max_in_flight {
+
+            let capacity = match handling {
+                PackageHandling::Serial => 1,
+                PackageHandling::Concurrent { max_in_flight } => max_in_flight,
+            };
+            if in_flight.len() >= capacity {
+                // Raising the limit must free a buffered package even if no handler finishes.
+                let changed = async {
+                    if let Some(rx) = &mut updates {
+                        if rx.changed().await.is_ok() {
+                            // changed() marked it seen. Refresh the snapshot at the loop head.
+                            rx.mark_changed();
+                            return;
+                        }
+                    }
+
+                    std::future::pending().await
+                };
                 tokio::select! {
                     biased;
-                    () = close_token.cancelled() => break 'reading cancelled_reason(server),
+                    () = close_token.cancelled() => break cancelled_reason(server),
+                    () = changed => {}
                     _ = in_flight.join_next() => {}
                 }
+
+                continue;
             }
         }
 
@@ -813,54 +858,60 @@ where
             break cancelled_reason(server);
         }
 
-        // Packages already received are handled without waiting; only wait for more data (and
-        // watch for the session closing) when none is complete.
-        let package = loop {
-            // A stream can become one-way while fill() is pending. In that case even the
-            // bytes it just read must not be offered to the next request decoder.
-            if session.dispatch_stopped() {
-                break 'reading tokio::select! {
-                    biased;
-                    () = close_token.cancelled() => cancelled_reason(server),
-                    read = catch_panic(packages.discard_until_eof()) => match read {
-                        Ok(Ok(())) => CloseReason::RemoteClosed,
-                        Ok(Err(error)) => undecodable(ReadError::Io(error)),
-                        Err(panic) => reader_panicked(panic),
-                    }
-                };
-            }
-
-            match packages.try_next_with_context(Some(session.state())) {
-                Ok(Some(package)) => break package,
-                Ok(None) if packages.is_eof() => break 'reading CloseReason::RemoteClosed,
-                Ok(None) => {}
-                Err(error) => break 'reading undecodable(error),
-            }
-
-            let read = {
-                let filling = pin!(packages.fill());
-                tokio::select! {
-                    biased;
-                    () = close_token.cancelled() => break 'reading cancelled_reason(server),
-                    read = catch_panic(filling) => read,
+        // A stream can become one-way while fill() is pending. In that case even the
+        // bytes it just read must not be offered to the next request decoder.
+        if session.dispatch_stopped() {
+            break tokio::select! {
+                biased;
+                () = close_token.cancelled() => cancelled_reason(server),
+                read = catch_panic(packages.discard_until_eof()) => match read {
+                    Ok(Ok(())) => CloseReason::RemoteClosed,
+                    Ok(Err(error)) => undecodable(ReadError::Io(error)),
+                    Err(panic) => reader_panicked(panic),
                 }
             };
-            if let Err(reason) = received(session, read) {
-                break 'reading reason;
-            }
+        }
 
-            // EOF decoders can still produce a package that fills the last concurrent
-            // slot. Wake pending error replies before waiting for that slot again.
-            if packages.is_eof() {
-                if let Some(done) = &read_done {
-                    done.cancel();
+        let package = match packages.try_next_with_context(Some(session.state())) {
+            Ok(Some(package)) => package,
+            Ok(None) if packages.is_eof() => break CloseReason::RemoteClosed,
+            Err(error) => break undecodable(error),
+            Ok(None) => {
+                let read = {
+                    let filling = pin!(packages.fill());
+                    tokio::select! {
+                        biased;
+                        () = close_token.cancelled() => break cancelled_reason(server),
+                        read = catch_panic(filling) => read,
+                    }
+                };
+                if let Err(reason) = received(session, read) {
+                    break reason;
                 }
+
+                // EOF decoders can still produce a package that fills the last concurrent
+                // slot. Wake pending error replies before waiting for that slot again.
+                if packages.is_eof() {
+                    if let Some(done) = &read_done {
+                        done.cancel();
+                    }
+                }
+
+                continue;
             }
         };
 
-        match options.package_handling {
+        match handling {
             PackageHandling::Serial => {
-                handle_package(server, session, package, server.scheduler.as_deref(), None).await
+                handle_package(
+                    server,
+                    session,
+                    package,
+                    server.scheduler.as_deref(),
+                    None,
+                    handler_timeout,
+                )
+                .await
             }
             PackageHandling::Concurrent { .. } => {
                 if close_token.is_cancelled() {
@@ -880,6 +931,7 @@ where
                         package,
                         server.scheduler.as_deref(),
                         read_done.as_ref(),
+                        handler_timeout,
                     )
                     .await
                 });
@@ -921,6 +973,13 @@ where
             return Ok(());
         }
 
+        // A multi-package handshake keeps its original deadline. The next package uses
+        // the same live limits as application data, including after a pending read.
+        let handler_timeout = {
+            let options = server.info.current_options();
+            packages.set_options(read_options(&options));
+            options.package_handling_timeout
+        };
         let decoded = match initial.take() {
             Some(package) => Ok(Some(*package)),
             None => packages.try_next_with_context(Some(session.state())),
@@ -946,7 +1005,7 @@ where
         tokio::select! {
             biased;
             () = close_token.cancelled() => return Err(cancelled_reason(server)),
-            () = handle_package(server, session, package, None, None) => {}
+            () = handle_package(server, session, package, None, None, handler_timeout) => {}
             () = &mut timeout => return timed_out(session),
         }
     }
@@ -1022,11 +1081,11 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     package: P,
     scheduler: Option<&dyn DynPackageHandlingScheduler<P, S>>,
     read_done: Option<&CancellationToken>,
+    limit: Duration,
 ) {
     let Some(handler) = &server.package_handler else {
         return;
     };
-    let limit = server.info.options().package_handling_timeout;
 
     let mut request_error = None;
     let handled = match (scheduler, &server.on_error) {

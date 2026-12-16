@@ -116,8 +116,9 @@ impl ServerHost {
     }
 
     /// Reads the original file again, even if its contents have not changed.
-    /// Instances with the same name keep existing connections, even if their options or
-    /// registered type change. Names missing from the file are removed and their sessions close.
+    /// Instances with the same name keep existing connections and apply the same runtime
+    /// settings as [`update`](Self::update). Names missing from the file are removed and
+    /// their sessions close.
     pub async fn reload(&self) -> Result<(), BootstrapError> {
         self.state.reload(true).await
     }
@@ -160,10 +161,13 @@ impl ServerHost {
     /// the original JSON or TOML file. A rename keeps the instance's position in the file.
     ///
     /// Unchanged settings return the existing handle without writing or restarting. Otherwise
-    /// new connections use the replacement. Existing connections continue on their original
-    /// instance with its original settings, even when renaming or switching registered types.
-    /// They count towards the new connection limit. The update does not wait for them to end.
-    /// See [`HostedServer::draining`] for access to their sessions.
+    /// new connections use the replacement. Existing sessions keep their transport, protocol
+    /// and application handlers, including across a rename or a switch of registered type.
+    /// They share the new connection limit, read limits, package scheduling, send limits and
+    /// idle and close timeouts. A tighter limit or timeout may close a session that violates it.
+    ///
+    /// Use [`ServerInfo::current_options`](crate::ServerInfo::current_options) in a handler
+    /// to read the latest settings. See [`HostedServer::draining`] for earlier instances.
     ///
     /// Validation, startup or save failures leave the previous instance running. Environment
     /// overrides remain in effect. An edit that conflicts with them is rejected.
@@ -469,7 +473,7 @@ impl State {
             let name = config.options.name.clone();
             let admission = previous
                 .map(|old| old.admission.clone())
-                .unwrap_or_else(|| Arc::new(Admission::new(config.options.max_connections)));
+                .unwrap_or_else(|| Arc::new(Admission::new(&config.options)));
             let inner = match catch_panic_sync(|| factory(config.options, admission.clone())) {
                 Ok(Ok(server)) => server,
                 Ok(Err(source)) => return Err(BootstrapError::Build { name, source }),
@@ -533,7 +537,7 @@ impl State {
                 earlier.push(Arc::downgrade(old));
                 let new = Arc::get_mut(&mut next[*index]).expect("unpublished replacement");
                 *new.draining.get_mut().unwrap() = earlier;
-                new.admission.set_max(new.options().max_connections);
+                new.admission.publish(new.options());
                 old.inner.retire();
             }
 
@@ -659,6 +663,48 @@ mod tests {
     use tokio::sync::Notify;
 
     use crate::{Bootstrap, Server};
+
+    #[tokio::test]
+    async fn existing_handles_see_only_committed_settings_across_updates() {
+        use supersocket_proto::TextPackage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        let initial =
+            r#"{"servers":[{"name":"first","server_type":"echo","max_package_length":16}]}"#;
+        fs::write(&path, initial).unwrap();
+        let host = Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", || Server::builder(LineFilter::default))
+            .start()
+            .await
+            .unwrap();
+        let first = host.get("first").unwrap();
+        let info = first.as_server::<TextPackage, ()>().unwrap().info();
+        let snapshot = info.current_options();
+        assert!(!format!("{host:?}").contains("max_package_length"));
+
+        let updated = host
+            .update("first", |config| config.options.max_package_length = 64)
+            .await
+            .unwrap();
+        assert_eq!(info.options().max_package_length, 16);
+        assert_eq!(snapshot.max_package_length, 16);
+        assert_eq!(info.current_options().as_ref(), updated.options());
+
+        fs::write(&path, initial).unwrap();
+        assert!(
+            host.update("first", |config| config.options.max_package_length = 128)
+                .await
+                .is_err()
+        );
+        assert_eq!(info.current_options().max_package_length, 64);
+
+        host.reload().await.unwrap();
+        assert_eq!(info.current_options().max_package_length, 16);
+        host.shutdown().await;
+    }
 
     #[tokio::test]
     async fn update_releases_a_removed_listener_before_returning() {

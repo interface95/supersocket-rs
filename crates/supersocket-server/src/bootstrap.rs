@@ -257,7 +257,9 @@ impl HostedServer {
         &self.server_type
     }
 
-    /// The effective options of this instance, including environment overrides.
+    /// Options at the time this instance was built, including environment overrides.
+    /// Use [`ServerInfo::current_options`](crate::ServerInfo::current_options) from an existing
+    /// session to see changes made after this instance was replaced.
     pub fn options(&self) -> &ServerOptions {
         self.inner.options()
     }

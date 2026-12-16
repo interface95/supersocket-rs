@@ -30,6 +30,17 @@ impl Default for ReadOptions {
     }
 }
 
+impl ReadOptions {
+    fn normalized(mut self) -> Self {
+        // A zero-length read of a partial package would look like EOF.
+        if self.receive_buffer_size == 0 {
+            self.receive_buffer_size = Self::default().receive_buffer_size;
+        }
+
+        self
+    }
+}
+
 /// Why a [`PackageReader`] could not return the next package.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -83,6 +94,8 @@ pub struct PackageReader<R, P> {
     options: ReadOptions,
     /// Bytes consumed by the filter while the current package is still incomplete.
     consumed: usize,
+    /// Do not retroactively shrink a package's budget once decoding has begun.
+    partial_limit: usize,
     end: End,
 }
 
@@ -110,22 +123,25 @@ where
     pub fn with_buffered(
         reader: R,
         filter: BoxFilter<P>,
-        mut options: ReadOptions,
+        options: ReadOptions,
         buffered: BytesMut,
     ) -> Self {
-        // A zero-length read of a partial package would look like EOF.
-        if options.receive_buffer_size == 0 {
-            options.receive_buffer_size = ReadOptions::default().receive_buffer_size;
-        }
-
         Self {
             reader,
             filter,
             buf: buffered,
-            options,
+            options: options.normalized(),
             consumed: 0,
+            partial_limit: 0,
             end: End::Reading,
         }
+    }
+
+    /// Updates read limits without replacing the filter or dropping buffered bytes. A smaller
+    /// package limit applies from the next package if decoding is already underway. A larger
+    /// limit and the new read size apply immediately, including to an incomplete package.
+    pub fn set_options(&mut self, options: ReadOptions) {
+        self.options = options.normalized();
     }
 
     /// Returns the next package, or `Ok(None)` once the connection has ended. An incomplete
@@ -157,7 +173,7 @@ where
         if self.is_eof() {
             return Ok(0);
         }
-        let limit = self.options.max_package_length;
+        let limit = self.options.max_package_length.max(self.partial_limit);
         let available = limit.saturating_sub(self.consumed);
         if self.buf.len() >= available {
             return Err(ReadError::TooLarge { limit });
@@ -219,7 +235,6 @@ where
         &mut self,
         state: Option<&dyn Any>,
     ) -> Result<Option<P>, ReadError> {
-        let limit = self.options.max_package_length;
         if self.end == End::Finished {
             return Ok(None);
         }
@@ -227,6 +242,7 @@ where
             if self.buf.is_empty() {
                 self.end = End::Draining;
             }
+            let limit = self.options.max_package_length.max(self.partial_limit);
             let available = limit.saturating_sub(self.consumed);
             if available == 0 {
                 return Err(ReadError::TooLarge { limit });
@@ -248,15 +264,20 @@ where
             match step {
                 Step::Package(package) => {
                     self.consumed = 0;
+                    self.partial_limit = 0;
                     return Ok(Some(package));
                 }
-                Step::Switched => self.consumed = 0,
+                Step::Switched => {
+                    self.consumed = 0;
+                    self.partial_limit = 0;
+                }
                 Step::NeedMore if self.end == End::Buffered => self.end = End::Draining,
                 Step::NeedMore if self.end == End::Draining => {
                     self.end = End::Finished;
                     break;
                 }
                 Step::NeedMore => {
+                    self.partial_limit = limit;
                     self.consumed += before.saturating_sub(remaining);
                     if remaining >= limit.saturating_sub(self.consumed) {
                         return Err(ReadError::TooLarge { limit });
@@ -587,6 +608,61 @@ mod tests {
         assert_eq!(decoded.load(Ordering::SeqCst), 1);
         let (_, rest) = reader.into_parts();
         assert_eq!(&rest[..], b"0123456789ABCDEF\r\n");
+    }
+
+    #[tokio::test]
+    async fn updating_a_partial_package_preserves_its_budget_but_limits_the_buffered_tail() {
+        let mut reader = PackageReader::with_buffered(
+            &b"def\r\nnext\r\n"[..],
+            Box::new(LineFilter::default()),
+            ReadOptions::default(),
+            BytesMut::from(&b"abc"[..]),
+        );
+        assert!(reader.try_next().unwrap().is_none());
+
+        reader.set_options(ReadOptions {
+            max_package_length: 4,
+            receive_buffer_size: 1,
+        });
+        assert_eq!(reader.fill().await.unwrap(), 1);
+        reader.set_options(ReadOptions {
+            max_package_length: 4,
+            receive_buffer_size: 0,
+        });
+
+        assert_eq!(reader.next().await.unwrap().unwrap().text, "abcdef");
+        assert_eq!(reader.buffered(), b"next\r\n");
+        assert!(matches!(
+            reader.try_next(),
+            Err(ReadError::TooLarge { limit: 4 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_consumed_header_stays_in_the_budget_across_updates() {
+        let mut reader = PackageReader::with_buffered(
+            &b"abcd"[..],
+            Box::new(supersocket_proto::CodecFilter::new(
+                tokio_util::codec::LengthDelimitedCodec::new(),
+            )),
+            ReadOptions {
+                max_package_length: 6,
+                receive_buffer_size: 1,
+            },
+            BytesMut::from(&b"\0\0\0\x04"[..]),
+        );
+        assert!(reader.try_next().unwrap().is_none());
+        assert!(reader.buffered().is_empty());
+
+        reader.set_options(ReadOptions {
+            max_package_length: 7,
+            receive_buffer_size: 4,
+        });
+
+        assert!(matches!(
+            reader.next().await,
+            Err(ReadError::TooLarge { limit: 7 })
+        ));
     }
 
     #[tokio::test]

@@ -4,12 +4,12 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "config")]
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
-#[cfg(feature = "config")]
-use tokio::sync::Notify;
 use tokio::sync::OwnedSemaphorePermit;
+#[cfg(feature = "config")]
+use tokio::sync::{Notify, watch};
 
 #[cfg(feature = "config")]
-use super::ConnectionLimit;
+use super::{ConnectionLimit, ServerOptions};
 use super::{ServerInner, SessionState, run_hooks};
 
 #[cfg(feature = "config")]
@@ -32,34 +32,39 @@ impl Permit {
     }
 }
 
-// Even an unlimited server must count its connections: the next configuration can set a
-// limit below the number already in use. A limit change and admission must be atomic.
+// Every generation of one service shares the same committed options, including connections
+// still draining, handshakes in progress and streams waiting for a slot.
 #[cfg(feature = "config")]
-#[derive(Debug, Default)]
-struct Slots {
-    used: usize,
-    max: Option<usize>,
-}
-
-#[cfg(feature = "config")]
-#[derive(Debug, Default)]
 pub(crate) struct Admission {
-    slots: Mutex<Slots>,
+    pub(super) options: watch::Sender<Arc<ServerOptions>>,
+    used: Mutex<usize>,
     released: Notify,
     last_id: AtomicU64,
 }
 
+// The watch sender's Debug output includes its current value, including environment overrides.
+#[cfg(feature = "config")]
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("used", &self.used)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "config")]
 impl Admission {
-    pub(crate) fn new(max: Option<usize>) -> Self {
+    pub(crate) fn new(options: &ServerOptions) -> Self {
         Self {
-            slots: Mutex::new(Slots { used: 0, max }),
-            ..Self::default()
+            options: watch::Sender::new(Arc::new(options.clone())),
+            used: Mutex::new(0),
+            released: Notify::new(),
+            last_id: AtomicU64::new(0),
         }
     }
 
-    pub(crate) fn set_max(&self, max: Option<usize>) {
-        self.slots.lock().unwrap().max = max;
+    pub(crate) fn publish(&self, options: &ServerOptions) {
+        self.options.send_replace(Arc::new(options.clone()));
         self.released.notify_waiters();
     }
 
@@ -68,12 +73,13 @@ impl Admission {
     }
 
     pub(super) fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
-        let mut slots = self.slots.lock().unwrap();
-        if slots.max.is_some_and(|max| slots.used >= max) {
+        let mut used = self.used.lock().unwrap();
+        let options = self.options.borrow();
+        if options.max_connections.is_some_and(|max| *used >= max) {
             return None;
         }
 
-        slots.used += 1;
+        *used += 1;
         Some(Permit::Hosted(self.clone()))
     }
 
@@ -94,7 +100,7 @@ impl Admission {
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Self::Hosted(admission) = self {
-            admission.slots.lock().unwrap().used -= 1;
+            *admission.used.lock().unwrap() -= 1;
             admission.released.notify_waiters();
         }
     }
