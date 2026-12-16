@@ -334,3 +334,121 @@ async fn malformed_requests_close_the_connection() {
     client.expect_closed().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn sse_stops_pipelined_and_later_requests_but_observes_eof() {
+    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    for pipelined in [true, false] {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let server = Server::builder(HttpFilter::default)
+            .on_package(move |session, request| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(request.path().to_owned()).unwrap();
+                    if request.path() == "/events" {
+                        let events = session.start_sse(SseOptions::default()).await?;
+                        events.data("first").await?;
+                    } else {
+                        session
+                            .respond(&request, HttpResponse::ok().text("second"))
+                            .await?;
+                    }
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        server.start().unwrap();
+        let (mut peer, stream) = duplex(1024);
+        server
+            .serve_connection(stream, supersocket::ConnectionInfo::default())
+            .unwrap();
+
+        let head = b"GET /events HTTP/1.1\r\nHost: test\r\n\r\n";
+        let next = b"GET /next HTTP/1.1\r\nHost: test\r\n\r\n";
+        peer.write_all(head).await.unwrap();
+        if pipelined {
+            peer.write_all(next).await.unwrap();
+        }
+        assert_eq!(
+            timeout(common::WAIT, requests.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "/events"
+        );
+        if !pipelined {
+            peer.write_all(next).await.unwrap();
+        }
+        peer.shutdown().await.unwrap();
+        let mut wire = String::new();
+        timeout(common::WAIT, peer.read_to_string(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        server.shutdown().await;
+
+        assert!(requests.try_recv().is_err(), "{wire}");
+        assert_eq!(wire.matches("HTTP/1.1").count(), 1);
+        assert!(wire.ends_with("data: first\n\n"), "{wire}");
+    }
+}
+
+#[tokio::test]
+async fn sse_requires_a_completed_handshake_and_owns_the_response() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (server, address) = start(
+        Server::builder(HttpFilter::default)
+            .require_handshake()
+            .on_package(move |s, _| {
+                let tx = tx.clone();
+                async move {
+                    let early = s
+                        .start_sse(SseOptions::default())
+                        .await
+                        .err()
+                        .map(|e| e.kind());
+                    s.complete_handshake();
+                    let events = s
+                        .start_sse(SseOptions::default().header("content-TYPE", "text/plain"))
+                        .await?;
+                    let duplicate = s
+                        .start_sse(SseOptions::default())
+                        .await
+                        .err()
+                        .map(|e| e.kind());
+                    let ordinary = s
+                        .send_response(HttpResponse::ok())
+                        .await
+                        .err()
+                        .map(|e| e.kind());
+                    tx.send((early, duplicate, ordinary)).unwrap();
+                    events.data("last").await?;
+                    Ok(())
+                }
+            }),
+    );
+    let mut client = Client::connect(address).await;
+    client.send("GET /events HTTP/1.1\r\n\r\n").await;
+    let errors = tokio::time::timeout(common::WAIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, headers, _) = read_response(&mut client).await;
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "Content-Type: text/event-stream"),
+        "{headers:?}"
+    );
+    assert_eq!(errors.0, Some(std::io::ErrorKind::NotConnected));
+    assert_eq!(errors.1, Some(std::io::ErrorKind::BrokenPipe));
+    assert_eq!(errors.2, Some(std::io::ErrorKind::BrokenPipe));
+    assert_eq!(client.bytes(12).await, b"data: last\n\n");
+    tokio::time::timeout(common::WAIT, server.shutdown())
+        .await
+        .unwrap();
+}

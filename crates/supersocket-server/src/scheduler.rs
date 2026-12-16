@@ -69,9 +69,9 @@ impl<'a, P, S> PackageTask<'a, P, S> {
         &self.package
     }
 
-    /// Run the configured handler unless the session has already started closing.
+    /// Run the configured handler unless the session is closing or has stopped dispatching.
     pub async fn run(self) -> HandlerResult {
-        if self.session.is_closed() {
+        if self.session.is_closed() || self.session.dispatch_stopped() {
             return Ok(());
         }
 

@@ -46,7 +46,7 @@ impl HttpResponse {
 
     /// Adds a header field. For ordinary responses, the final [`keep_alive`](Self::keep_alive)
     /// decision overrides persistence tokens in `Connection` but preserves other options.
-    /// The body determines `Content-Length`.
+    /// The body determines `Content-Length`. A new `Content-Type` replaces the previous one.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let name = name.into();
         let value = value.into();
@@ -68,11 +68,22 @@ impl HttpResponse {
             }
         }
 
+        if name.eq_ignore_ascii_case("Content-Type") {
+            if let Some(field) = self
+                .headers
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case("Content-Type"))
+            {
+                *field = (name, value);
+                return self;
+            }
+        }
+
         self.headers.push((name, value));
         self
     }
 
-    /// Sets the `Content-Type` header field.
+    /// Sets `Content-Type`, replacing any earlier values regardless of field name case.
     pub fn content_type(self, media_type: impl Into<String>) -> Self {
         self.header("Content-Type", media_type)
     }
@@ -138,7 +149,7 @@ impl HttpResponse {
     /// the body and framing fields. A `304 Not Modified` response may specify the representation
     /// length but carries no body.
     pub fn write_to(&self, buf: &mut BytesMut) {
-        let _ = write!(buf, "HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
+        write_status_line(buf, self.status);
         let no_framing = matches!(self.status, 100..=199 | 204);
         let mut explicit_length = None;
         let mut transfer_encoded = false;
@@ -237,46 +248,50 @@ impl PackageEncoder<HttpResponse> for HttpEncoder {
     }
 }
 
-/// The reason phrase of a status code.
-fn reason(status: u16) -> &'static str {
-    match status {
-        100 => "Continue",
-        101 => "Switching Protocols",
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        206 => "Partial Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        303 => "See Other",
-        304 => "Not Modified",
-        307 => "Temporary Redirect",
-        308 => "Permanent Redirect",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        406 => "Not Acceptable",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        410 => "Gone",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        414 => "URI Too Long",
-        415 => "Unsupported Media Type",
-        422 => "Unprocessable Content",
-        426 => "Upgrade Required",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "",
-    }
+// All standard status lines are constant, including the decimal status code.
+fn write_status_line(buf: &mut BytesMut, status: u16) {
+    let line: &[u8] = match status {
+        100 => b"HTTP/1.1 100 Continue\r\n",
+        101 => b"HTTP/1.1 101 Switching Protocols\r\n",
+        200 => b"HTTP/1.1 200 OK\r\n",
+        201 => b"HTTP/1.1 201 Created\r\n",
+        202 => b"HTTP/1.1 202 Accepted\r\n",
+        204 => b"HTTP/1.1 204 No Content\r\n",
+        206 => b"HTTP/1.1 206 Partial Content\r\n",
+        301 => b"HTTP/1.1 301 Moved Permanently\r\n",
+        302 => b"HTTP/1.1 302 Found\r\n",
+        303 => b"HTTP/1.1 303 See Other\r\n",
+        304 => b"HTTP/1.1 304 Not Modified\r\n",
+        307 => b"HTTP/1.1 307 Temporary Redirect\r\n",
+        308 => b"HTTP/1.1 308 Permanent Redirect\r\n",
+        400 => b"HTTP/1.1 400 Bad Request\r\n",
+        401 => b"HTTP/1.1 401 Unauthorized\r\n",
+        403 => b"HTTP/1.1 403 Forbidden\r\n",
+        404 => b"HTTP/1.1 404 Not Found\r\n",
+        405 => b"HTTP/1.1 405 Method Not Allowed\r\n",
+        406 => b"HTTP/1.1 406 Not Acceptable\r\n",
+        408 => b"HTTP/1.1 408 Request Timeout\r\n",
+        409 => b"HTTP/1.1 409 Conflict\r\n",
+        410 => b"HTTP/1.1 410 Gone\r\n",
+        411 => b"HTTP/1.1 411 Length Required\r\n",
+        413 => b"HTTP/1.1 413 Content Too Large\r\n",
+        414 => b"HTTP/1.1 414 URI Too Long\r\n",
+        415 => b"HTTP/1.1 415 Unsupported Media Type\r\n",
+        422 => b"HTTP/1.1 422 Unprocessable Content\r\n",
+        426 => b"HTTP/1.1 426 Upgrade Required\r\n",
+        429 => b"HTTP/1.1 429 Too Many Requests\r\n",
+        431 => b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+        500 => b"HTTP/1.1 500 Internal Server Error\r\n",
+        501 => b"HTTP/1.1 501 Not Implemented\r\n",
+        502 => b"HTTP/1.1 502 Bad Gateway\r\n",
+        503 => b"HTTP/1.1 503 Service Unavailable\r\n",
+        504 => b"HTTP/1.1 504 Gateway Timeout\r\n",
+        _ => {
+            let _ = write!(buf, "HTTP/1.1 {status} \r\n");
+            return;
+        }
+    };
+    buf.extend_from_slice(line);
 }
 
 #[cfg(test)]
@@ -309,6 +324,52 @@ mod tests {
             &buf[..],
             &b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"[..]
         );
+    }
+
+    #[test]
+    fn status_lines_preserve_standard_phrases_and_unknown_codes() {
+        for (code, expected) in [
+            (200, "HTTP/1.1 200 OK"),
+            (404, "HTTP/1.1 404 Not Found"),
+            (503, "HTTP/1.1 503 Service Unavailable"),
+            (599, "HTTP/1.1 599 "),
+        ] {
+            let mut buf = BytesMut::new();
+            HttpResponse::new(code).write_to(&mut buf);
+            assert_eq!(
+                std::str::from_utf8(&buf).unwrap().lines().next(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn setting_content_type_replaces_all_previous_values_only() {
+        for response in [
+            HttpResponse::ok()
+                .text("{}")
+                .header("Content-Type", "application/json"),
+            HttpResponse::ok()
+                .text("{}")
+                .content_type("application/json"),
+            HttpResponse::ok()
+                .header("content-TYPE", "text/csv")
+                .header("Content-Type", "text/plain")
+                .json("{}"),
+        ] {
+            let mut buf = BytesMut::new();
+            response
+                .header("Set-Cookie", "a=1")
+                .header("Set-Cookie", "b=2")
+                .write_to(&mut buf);
+            let wire = std::str::from_utf8(&buf).unwrap();
+            assert_eq!(
+                wire.to_ascii_lowercase().matches("content-type:").count(),
+                1
+            );
+            assert!(wire.contains("Content-Type: application/json\r\n"));
+            assert_eq!(wire.matches("Set-Cookie:").count(), 2);
+        }
     }
 
     #[test]

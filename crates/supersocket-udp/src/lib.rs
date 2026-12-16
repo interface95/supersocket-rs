@@ -67,7 +67,8 @@ use tokio::{
 /// datagram came from, while [`remote_addr`](supersocket_server::Session::remote_addr) stays the
 /// address of the first one.
 pub trait SessionKey: Send + 'static {
-    /// The key of a session.
+    /// The key of a session. If cloning, hashing or comparing it panics while routing a
+    /// datagram, the listener drops that datagram and continues receiving.
     type Key: Eq + Hash + Clone + Send + 'static;
 
     /// The key of the session `datagram` from `remote` belongs to. If the callback panics,
@@ -281,17 +282,18 @@ impl<K: SessionKey> UdpListener<K> {
         self
     }
 
-    /// The largest datagram to receive; longer ones are cut off. Default: 64 KiB, the most UDP
-    /// carries.
+    /// The largest datagram to receive; longer ones are cut off. Clamped to the range from
+    /// 1 byte to 64 KiB. Default: 64 KiB.
     pub fn max_datagram_size(mut self, size: usize) -> Self {
-        self.max_datagram_size = size.max(1);
+        self.max_datagram_size = size.clamp(1, MAX_DATAGRAM_SIZE);
         self
     }
 
     /// How many datagrams may wait for a session whose packages are still being handled; further
-    /// ones are dropped, as a network would drop them. Default: 64.
+    /// ones are dropped, as a network would drop them. Clamped to the range from 1 to
+    /// [Tokio's channel limit](tokio::sync::Semaphore::MAX_PERMITS). Default: 64.
     pub fn queue_capacity(mut self, datagrams: usize) -> Self {
-        self.queue_capacity = datagrams.max(1);
+        self.queue_capacity = datagrams.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
         self
     }
 
@@ -478,8 +480,15 @@ impl<K: SessionKey> Receiving<K> {
                 }
             };
 
+            // Keep the lock outside the unwind boundary: a custom key can panic in Hash,
+            // Eq or Clone without poisoning the other sessions' routes.
             let mut sessions = self.sessions.map.lock().unwrap();
-            if let Some(entry) = sessions.get(&key) {
+            let Ok(entry) = catch_panic_sync(|| sessions.get(&key)) else {
+                drop(sessions);
+                tracing::error!(%remote, "UDP session key lookup panicked, dropping datagram");
+                continue;
+            };
+            if let Some(entry) = entry {
                 match entry.try_send(remote, datagram) {
                     Ok(()) => continue,
                     Err(TrySendError::Full(())) => {
@@ -516,15 +525,18 @@ impl<K: SessionKey> Receiving<K> {
             let generation = self.next_generation;
             self.next_generation += 1;
             let reply_to = self.moving_peers.then(|| Arc::new(Mutex::new(remote)));
-            sessions.insert(
-                key.clone(),
-                Entry {
-                    incoming: sender,
-                    remote: reply_to.clone(),
-                    generation,
-                },
-            );
+            let entry = Entry {
+                incoming: sender,
+                remote: reply_to.clone(),
+                generation,
+            };
+            let inserted = catch_panic_sync(|| sessions.insert(key.clone(), entry));
             drop(sessions);
+            if inserted.is_err() {
+                tracing::error!(%remote, "UDP session key insertion panicked, dropping datagram");
+                continue;
+            }
+
             let stream = UdpStream {
                 incoming: receiver,
                 current: Bytes::new(),
@@ -651,11 +663,19 @@ impl<Key: Eq + Hash> Drop for UdpStream<Key> {
     /// The session is over: later datagrams from the peer open a new one.
     fn drop(&mut self) {
         let mut sessions = self.sessions.map.lock().unwrap();
-        if sessions
-            .get(&self.key)
-            .is_some_and(|entry| entry.generation == self.generation)
-        {
-            sessions.remove(&self.key);
+        let removed = catch_panic_sync(|| {
+            if sessions
+                .get(&self.key)
+                .is_some_and(|entry| entry.generation == self.generation)
+            {
+                sessions.remove(&self.key);
+            }
+        });
+        if removed.is_err() {
+            // Generations are unique within this receiver. Retain needs no Hash or Eq.
+            sessions.retain(|_, entry| entry.generation != self.generation);
+            drop(sessions);
+            tracing::error!("removing the UDP session key panicked");
         }
     }
 }
@@ -826,6 +846,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn datagram_and_queue_limits_are_bounded_before_receiving() {
+        let listener = UdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .max_datagram_size(0)
+            .queue_capacity(0);
+        assert_eq!(listener.max_datagram_size, 1);
+        assert_eq!(listener.queue_capacity, 1);
+
+        let mut listener = listener
+            .max_datagram_size(usize::MAX)
+            .queue_capacity(usize::MAX);
+        assert_eq!(listener.max_datagram_size, MAX_DATAGRAM_SIZE);
+        assert_eq!(listener.queue_capacity, tokio::sync::Semaphore::MAX_PERMITS);
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"ok", listener.local_addr()).await.unwrap();
+        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut bytes = [0; 2];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ok");
+    }
+
+    #[tokio::test]
     async fn a_larger_socket_buffer_does_not_change_the_session_key_or_payload() {
         struct BySize;
 
@@ -990,6 +1037,112 @@ mod tests {
 
         assert_eq!(received, b"queued");
         assert_eq!(listener.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn panicking_key_operations_do_not_interrupt_other_routes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ByTag;
+
+        struct Tag {
+            id: u8,
+            copied: AtomicBool,
+        }
+
+        impl Tag {
+            fn new(id: u8) -> Self {
+                Self {
+                    id,
+                    copied: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl SessionKey for ByTag {
+            type Key = Tag;
+
+            fn key(&self, _: SocketAddr, datagram: &[u8]) -> Tag {
+                Tag::new(datagram[0])
+            }
+        }
+
+        impl Clone for Tag {
+            fn clone(&self) -> Self {
+                assert_ne!(self.id, b'C', "clone failed");
+                if self.copied.swap(true, Ordering::Relaxed) {
+                    assert_ne!(self.id, b'X', "exposure failed");
+                }
+
+                Self::new(self.id)
+            }
+        }
+
+        impl Hash for Tag {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                assert_ne!(self.id, b'H', "hash failed");
+
+                // The stream retains the original key, the map owns a fresh copy.
+                if self.copied.load(Ordering::Relaxed) {
+                    assert_ne!(self.id, b'D', "cleanup failed");
+                }
+
+                // Force a collision to exercise equality even for new keys.
+                state.write_u8(0);
+            }
+        }
+
+        impl PartialEq for Tag {
+            fn eq(&self, other: &Self) -> bool {
+                assert!(self.id != b'E' && other.id != b'E', "comparison failed");
+                self.id == other.id
+            }
+        }
+
+        impl Eq for Tag {}
+
+        let mut listener = UdpListener::bind("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .keyed_by(ByTag)
+            .expose_key();
+        let address = listener.local_addr();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            peer.send_to(b"a", address).await.unwrap();
+            let (mut old, _) = listener.accept().await.unwrap().unwrap();
+
+            // Clone, Hash and Eq each fail on one new key. Send to the old session
+            // before the extra copy made by expose_key fails on acceptance.
+            for tag in b"CHEaX" {
+                peer.send_to(&[*tag], address).await.unwrap();
+            }
+
+            let exposed = listener.accept().await;
+            if !matches!(exposed, Err(error) if error.kind() == io::ErrorKind::Other) {
+                // On a broken receiver the old route may also panic in Drop.
+                let dropped = catch_panic_sync(|| drop(old));
+                panic!("expected the exposure error, dropping old route returned {dropped:?}");
+            }
+
+            peer.send_to(b"D", address).await.unwrap();
+            let (discarded, _) = listener.accept().await.unwrap().unwrap();
+            drop(discarded);
+            assert_eq!(listener.session_count(), 1);
+
+            peer.send_to(b"b", address).await.unwrap();
+            let (mut new, _) = listener.accept().await.unwrap().unwrap();
+            let mut bytes = [0; 2];
+            old.read_exact(&mut bytes).await.unwrap();
+
+            assert_eq!(&bytes, b"aa");
+            assert_eq!(new.read_u8().await.unwrap(), b'b');
+            assert_eq!(listener.session_count(), 2);
+            drop((old, new));
+            assert_eq!(listener.session_count(), 0);
+        })
+        .await
+        .expect("a key operation interrupted the receiver");
     }
 
     #[tokio::test]

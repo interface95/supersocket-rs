@@ -438,14 +438,14 @@ impl<P: Send + 'static> Receiver<P> {
             if let Some(package) = self.reader.try_next()? {
                 return Ok(Some(package));
             }
-            let read = tokio::select! {
+            if self.reader.is_eof() {
+                return Ok(None);
+            }
+            tokio::select! {
                 biased;
                 () = self.shared.closed.cancelled() => return Ok(None),
                 read = self.reader.fill() => read?,
             };
-            if read == 0 {
-                return Ok(None);
-            }
         }
     }
 }

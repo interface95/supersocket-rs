@@ -24,6 +24,13 @@ pub trait PipelineFilter: Send + 'static {
     /// Tries to decode one package from the front of `buf`.
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Package>, ProtocolError>;
 
+    /// Finishes decoding after the underlying stream ends. Return one final package per
+    /// call, then `Ok(None)`, including when `buf` is empty. The default drops incomplete
+    /// packages. Filters with an explicit end-of-stream rule can override this.
+    fn filter_eof(&mut self, _buf: &mut BytesMut) -> Result<Option<Self::Package>, ProtocolError> {
+        Ok(None)
+    }
+
     /// Called after every [`filter`](Self::filter) call. Returning a filter makes the connection
     /// use it for the remaining bytes, which is how protocols switch mid-stream.
     fn next_filter(&mut self) -> Option<BoxFilter<Self::Package>> {
@@ -83,6 +90,12 @@ where
 
     fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<F::Package>, ProtocolError> {
         let package = self.inner.filter(buf)?;
+        self.done = package.is_some();
+        Ok(package)
+    }
+
+    fn filter_eof(&mut self, buf: &mut BytesMut) -> Result<Option<F::Package>, ProtocolError> {
+        let package = self.inner.filter_eof(buf)?;
         self.done = package.is_some();
         Ok(package)
     }

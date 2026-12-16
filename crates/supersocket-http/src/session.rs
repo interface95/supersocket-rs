@@ -25,7 +25,10 @@ pub trait HttpSessionExt {
 
     /// Starts a Server-Sent Events stream: sends a `200` response head with
     /// `Content-Type: text/event-stream` and the header fields of `options`, and returns the
-    /// writer for the events. The stream goes on until the session closes, from either side.
+    /// writer for the events. Requires a completed handshake. Stops further HTTP request
+    /// dispatch on this connection. The event stream always has type `text/event-stream`.
+    /// The stream goes on until the session closes, from either side. Use serial package
+    /// handling so a pipelined request cannot already be running when the stream starts.
     ///
     /// ```
     /// use supersocket_http::{HttpSessionExt, SseEvent, SseOptions};
@@ -56,6 +59,9 @@ impl<S: SessionState> HttpSessionExt for Session<S> {
     async fn send_response(&self, response: HttpResponse) -> io::Result<()> {
         let keep_alive = response.is_keep_alive();
         self.send_with(|buf| {
+            if self.dispatch_stopped() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             response.write_to(buf);
             Ok::<_, io::Error>(())
         })
@@ -72,14 +78,25 @@ impl<S: SessionState> HttpSessionExt for Session<S> {
     }
 
     async fn start_sse(&self, options: SseOptions) -> io::Result<SseWriter<S>> {
+        if !self.is_handshake_complete() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+
         let mut response = HttpResponse::ok()
             .content_type("text/event-stream")
             .header("Cache-Control", "no-cache")
             .streaming();
         for (name, value) in options.headers {
-            response = response.header(name, value);
+            if !name.eq_ignore_ascii_case("Content-Type") {
+                response = response.header(name, value);
+            }
         }
         self.send_with(|buf| {
+            // Claim the stream under the same queue lock as ordinary responses, only
+            // once there is room. Cancelling a pending start leaves HTTP usable.
+            if !self.stop_dispatching() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             response.write_to(buf);
             if let Some(retry) = options.retry {
                 SseEvent::write_retry(retry, buf);

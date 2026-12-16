@@ -2,6 +2,7 @@ use std::{
     any::{Any, TypeId},
     collections::HashMap,
     fmt,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Mutex,
 };
 
@@ -25,20 +26,22 @@ impl Extensions {
 
     /// Returns a copy of the value of type `T`.
     pub fn get<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.map
-            .lock()
-            .unwrap()
-            .get(&TypeId::of::<T>())
-            .and_then(|value| value.downcast_ref().cloned())
+        self.with(|value: Option<&T>| value.cloned())
     }
 
     /// Runs `f` with a reference to the value of type `T`, for values that are not `Clone`. `f`
     /// must not use these extensions itself: they are locked while it runs.
     pub fn with<T: Send + Sync + 'static, R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
         let map = self.map.lock().unwrap();
-        f(map
+        let value = map
             .get(&TypeId::of::<T>())
-            .and_then(|value| value.downcast_ref()))
+            .and_then(|value| value.downcast_ref());
+
+        // A visitor or Clone can panic. Propagate it after unlocking so later packages can
+        // still use the map if the error handler chooses to continue.
+        let result = catch_unwind(AssertUnwindSafe(|| f(value)));
+        drop(map);
+        result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
     /// Removes and returns the value of type `T`.
@@ -81,5 +84,38 @@ mod tests {
         assert!(extensions.contains::<UserId>());
         assert_eq!(extensions.remove::<UserId>(), Some(UserId(2)));
         assert!(!extensions.contains::<UserId>());
+    }
+
+    #[test]
+    fn failed_callbacks_preserve_the_panic_and_leave_the_map_usable() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct BadClone;
+
+        impl Clone for BadClone {
+            fn clone(&self) -> Self {
+                panic!("clone failed");
+            }
+        }
+
+        let extensions = Extensions::default();
+        extensions.insert(BadClone);
+        extensions.insert(UserId(42));
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            extensions.with::<UserId, _>(|_| panic!("visitor failed"))
+        }))
+        .unwrap_err();
+
+        assert_eq!(panic.downcast_ref(), Some(&"visitor failed"));
+        assert_eq!(extensions.get::<UserId>(), Some(UserId(42)));
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            extensions.get::<BadClone>();
+        }))
+        .unwrap_err();
+
+        assert_eq!(panic.downcast_ref(), Some(&"clone failed"));
+        assert_eq!(extensions.remove::<UserId>(), Some(UserId(42)));
     }
 }

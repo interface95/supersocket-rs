@@ -559,21 +559,21 @@ async fn shutdown_before_the_connection_task_runs_skips_both_events() {
     assert_eq!(server.info().session_count(), 0);
 }
 
-#[tokio::test]
-async fn closing_in_the_last_registration_unregisters_without_connecting() {
-    struct CloseOnRegister(mpsc::UnboundedSender<()>);
+struct CloseOnRegister(mpsc::UnboundedSender<()>);
 
-    impl Middleware for CloseOnRegister {
-        async fn register_session(&self, session: &Session) -> bool {
-            session.close(CloseReason::LocalClosed);
-            true
-        }
-
-        async fn unregister_session(&self, _session: &Session) {
-            self.0.send(()).unwrap();
-        }
+impl Middleware for CloseOnRegister {
+    async fn register_session(&self, session: &Session) -> bool {
+        session.close(CloseReason::LocalClosed);
+        true
     }
 
+    async fn unregister_session(&self, _session: &Session) {
+        self.0.send(()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closing_in_the_last_registration_unregisters_without_connecting() {
     let (sender, mut unregistered) = mpsc::unbounded_channel();
     let (builder, mut closed) =
         common::track_close_reasons(echo_with_address().middleware(CloseOnRegister(sender)));
@@ -588,6 +588,36 @@ async fn closing_in_the_last_registration_unregisters_without_connecting() {
 
     assert!(unregistered.try_recv().is_err());
     assert!(closed.try_recv().is_err());
+}
+
+// Keep the accept loop off the CPU until both the header and the handshake are in the socket.
+#[tokio::test]
+async fn closing_during_registration_skips_a_buffered_handshake() {
+    use std::io::Write;
+
+    let (sender, mut unregistered) = mpsc::unbounded_channel();
+    let (called, mut calls) = mpsc::unbounded_channel();
+    let server = Server::builder(LineFilter::default)
+        .listen("127.0.0.1:0")
+        .configure(|options| options.listeners[0].proxy_protocol = true)
+        .require_handshake()
+        .middleware(CloseOnRegister(sender))
+        .on_package(move |session, _| {
+            called.send(session.status()).unwrap();
+            std::future::ready(Ok(()))
+        })
+        .build()
+        .unwrap();
+    let address = server.start().unwrap()[0].tcp().unwrap();
+    let mut peer = std::net::TcpStream::connect(address).unwrap();
+
+    peer.write_all(b"PROXY UNKNOWN\r\nhello\r\n").unwrap();
+    timeout(WAIT, unregistered.recv()).await.unwrap().unwrap();
+    server.shutdown().await;
+
+    assert!(calls.try_recv().is_err());
+    assert!(unregistered.try_recv().is_err());
+    assert_eq!(server.info().session_count(), 0);
 }
 
 #[tokio::test]
@@ -777,6 +807,9 @@ async fn check_blocked_error_reply(
             options.package_handling = handling;
             options.send_buffer_limit = 1;
             options.close_timeout = Duration::from_millis(20);
+            if reason == CloseReason::Timeout {
+                options.package_handling_timeout = Duration::from_millis(80);
+            }
         })
         .on_package(async |session, _| {
             session.send(b"AB").await?;
@@ -811,11 +844,16 @@ async fn check_blocked_error_reply(
         io::ErrorKind::WouldBlock
     );
 
-    if reason == CloseReason::LocalClosed {
+    if matches!(reason, CloseReason::RemoteClosed | CloseReason::Timeout) {
+        peer.shutdown().await.unwrap();
+    } else if reason == CloseReason::LocalClosed {
         session.close(reason);
+    }
+
+    if reason != CloseReason::ServerShutdown {
         let closed = timeout(Duration::from_secs(1), reasons.recv())
             .await
-            .expect("local close must cancel the error callback");
+            .expect("ending a read loop must cancel the blocked error callback");
         assert_eq!(closed, Some(reason));
     }
 
@@ -852,6 +890,65 @@ async fn session_close_cancels_a_blocked_error_reply_in_a_concurrent_handler() {
         CloseReason::LocalClosed,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_eof_cancels_a_blocked_concurrent_error_reply() {
+    check_blocked_error_reply(
+        PackageHandling::Concurrent { max_in_flight: 2 },
+        false,
+        CloseReason::RemoteClosed,
+    )
+    .await;
+}
+
+// At capacity the server cannot observe the half-close until the callback finishes.
+#[tokio::test]
+async fn error_replies_time_out_when_the_reader_is_at_capacity() {
+    for handling in [
+        PackageHandling::Serial,
+        PackageHandling::Concurrent { max_in_flight: 1 },
+    ] {
+        check_blocked_error_reply(handling, false, CloseReason::Timeout).await;
+    }
+}
+
+// On one worker the reader reaches EOF before the spawned handler runs.
+#[tokio::test]
+async fn errors_after_eof_can_reply_but_cannot_block_the_drain() {
+    let (builder, mut reasons) = common::track_close_reasons(
+        Server::builder(LineFilter::default)
+            .configure(|options| {
+                options.package_handling = PackageHandling::Concurrent { max_in_flight: 2 };
+                options.max_connections = Some(1);
+            })
+            .on_package(async |_, _| Err("late failure".into()))
+            .on_error(async |session, _| {
+                session.send(b"error").await.unwrap();
+                std::future::pending().await
+            }),
+    );
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    let (mut peer, stream) = tokio::io::duplex(64);
+
+    peer.write_all(b"fail\r\n").await.unwrap();
+    peer.shutdown().await.unwrap();
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    let reason = timeout(Duration::from_secs(1), reasons.recv())
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    peer.read_to_end(&mut reply).await.unwrap();
+
+    assert_eq!(reason, Some(CloseReason::RemoteClosed));
+    assert_eq!(reply, b"error");
+    server
+        .serve_connection(common::Stall, ConnectionInfo::default())
+        .unwrap();
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -965,6 +1062,41 @@ async fn stream_layers_must_finish_within_the_handshake_timeout() {
     client.expect_closed().await;
     assert!(started.elapsed() >= limit);
     server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_unix_listener_preserves_a_replacement_at_the_same_path() {
+    let path = std::env::temp_dir().join(format!("supersocket-roll-{}.sock", std::process::id()));
+    let old = path.with_extension("old");
+    let first = echo_with_address().listen_unix(&path).build().unwrap();
+    let second = echo_with_address().listen_unix(&path).build().unwrap();
+    first.start().unwrap();
+    std::fs::rename(&path, &old).unwrap();
+    second.start().unwrap();
+
+    first.shutdown().await;
+    std::fs::remove_file(&old).unwrap();
+    let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    drop(stream);
+    second.shutdown().await;
+
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_a_unix_listener_preserves_a_regular_file() {
+    let path = std::env::temp_dir().join(format!("supersocket-file-{}.sock", std::process::id()));
+    let server = echo_with_address().listen_unix(&path).build().unwrap();
+    server.start().unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    server.shutdown().await;
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    std::fs::remove_file(path).unwrap();
 }
 
 #[cfg(unix)]
@@ -1171,4 +1303,30 @@ async fn a_unix_socket_in_use_is_not_taken_over() {
     assert!(path.exists());
     first.shutdown().await;
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_pending_error_reply_counts_synchronous_work_before_yielding() {
+    let (builder, mut reasons) = common::track_close_reasons(
+        Server::builder(LineFilter::default)
+            .configure(|options| options.package_handling_timeout = Duration::from_millis(25))
+            .on_package(async |_, _| Err("failed".into()))
+            .on_error(async |_, _| {
+                std::thread::sleep(Duration::from_millis(45));
+                tokio::task::yield_now().await;
+                ErrorAction::Close
+            }),
+    );
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    let (mut peer, stream) = tokio::io::duplex(128);
+    server
+        .serve_connection(stream, ConnectionInfo::default())
+        .unwrap();
+    peer.write_all(b"bad\r\n").await.unwrap();
+    assert_eq!(
+        common::next_reason(&mut reasons).await,
+        CloseReason::Timeout
+    );
+    server.shutdown().await;
 }

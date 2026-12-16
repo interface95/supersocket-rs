@@ -1,10 +1,10 @@
-use std::{fmt, io, net::SocketAddr, ops::Deref, sync::atomic::Ordering};
+use std::{fmt, io, net::SocketAddr, ops::Deref};
 
 use supersocket_server::{CloseReason, Extensions, ServerInfo, Session};
 
 use crate::{
     CloseCode, CloseFrame, FragmentWriter, HandshakeRequest, Message, MessageKind, WebSocketState,
-    fragments::FrameSink,
+    fragments::{FrameSink, closing},
     frame::{FIN, MAX_CONTROL_PAYLOAD, OP_BINARY, OP_PING, OP_TEXT, RSV1},
     handshake::NO_REQUEST,
     server::{send_close, send_frame, try_send_frame},
@@ -76,12 +76,23 @@ impl<S> WebSocketSession<S> {
 
     /// Whether the connection is closed or closing.
     pub fn is_closed(&self) -> bool {
-        self.session.is_closed() || self.session.close_sent.load(Ordering::Acquire)
+        self.session.sending.is_closing() || self.session.is_closed()
     }
 
     /// Completes once the connection is closed or closing.
     pub async fn closed(&self) {
-        self.session.closed().await;
+        self.session.sending.closed(self.session.closed()).await;
+    }
+
+    fn ensure_upgraded(&self) -> io::Result<()> {
+        if !self.session.is_handshake_complete() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the WebSocket handshake is not complete",
+            ));
+        }
+
+        Ok(())
     }
 
     /// Sends `message`.
@@ -109,16 +120,12 @@ impl<S> WebSocketSession<S> {
     /// hold up the others. With compression that shares a window between messages, the message
     /// is sent uncompressed, since waiting for the window is not an option.
     pub fn try_send(&self, message: &Message) -> io::Result<()> {
-        if self.session.close_sent.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the WebSocket connection is closing",
-            ));
+        self.ensure_upgraded()?;
+        if self.session.is_closed() {
+            return Err(closing());
         }
-        // A fragmented message is being sent: this one would have to wait.
-        let Ok(_sending) = self.session.sending.try_read() else {
-            return Err(io::ErrorKind::WouldBlock.into());
-        };
+
+        let _sending = self.session.sending.try_read()?;
         let (opcode, payload) = match message {
             Message::Text(text) => (OP_TEXT, text.as_bytes()),
             Message::Binary(data) => (OP_BINARY, &data[..]),
@@ -133,6 +140,7 @@ impl<S> WebSocketSession<S> {
 
     /// Sends a ping with up to 125 bytes of `payload`; the client answers with a pong.
     pub async fn ping(&self, payload: &[u8]) -> io::Result<()> {
+        self.ensure_upgraded()?;
         if payload.len() > MAX_CONTROL_PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -161,25 +169,22 @@ impl<S> WebSocketSession<S> {
     where
         S: Send + Sync + 'static,
     {
-        if self.session.close_sent.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the WebSocket connection is closing",
-            ));
+        self.ensure_upgraded()?;
+        if self.is_closed() {
+            return Err(closing());
         }
-        let sending = self.session.sending.write().await;
+
+        let sending = self.session.sending.write(self.session.closed()).await?;
+        if self.session.is_closed() {
+            return Err(closing());
+        }
+
         Ok(FragmentWriter::new(&self.session, sending, kind))
     }
 
     async fn send_data(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        if self.session.close_sent.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the WebSocket connection is closing",
-            ));
-        }
-        // Wait for a fragmented message that is being sent.
-        let _sending = self.session.sending.read().await;
+        self.ensure_upgraded()?;
+        let _sending = self.session.sending.read(self.session.closed()).await?;
         if let Some(encoder) = self.session.compression.get() {
             // With a shared window, a frame that a cancelled send left behind goes first.
             loop {
@@ -202,12 +207,11 @@ impl<S: Send + Sync + 'static> WebSocketSession<S> {
     /// be sent (see [`CloseCode::is_allowed`]) is replaced by 1000, and a reason longer than 123
     /// bytes is cut short.
     pub fn close(&self, code: CloseCode, reason: &str) -> io::Result<()> {
-        if self.session.close_sent.swap(true, Ordering::AcqRel) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the WebSocket connection is closing",
-            ));
+        self.ensure_upgraded()?;
+        if self.session.is_closed() || !self.session.sending.start_close() {
+            return Err(closing());
         }
+
         let code = if code.is_allowed() {
             code
         } else {
@@ -235,11 +239,18 @@ impl<S: Send + Sync + 'static> FrameSink for Session<WebSocketState<S>> {
     }
 
     fn try_send_frame(&self, first: u8, payload: &[u8]) -> io::Result<()> {
+        if self.sending.is_closing() || self.is_closed() {
+            return Err(closing());
+        }
+
         try_send_frame(self, first, payload)
     }
 
     fn abandon(&self) {
-        self.close(CloseReason::LocalClosed);
+        // A close frame can already have sealed the queue. Keep reading for its reply.
+        if !self.sending.is_closing() && !self.is_closed() {
+            self.close(CloseReason::LocalClosed);
+        }
     }
 }
 

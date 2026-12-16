@@ -3,7 +3,9 @@
 mod common;
 
 use std::{
+    io::ErrorKind,
     net::SocketAddr,
+    pin::pin,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -184,6 +186,119 @@ async fn server_initiated_close_waits_for_the_answer() {
     server.shutdown().await;
 }
 
+async fn open_session() -> (WebSocketServer, WebSocketSession, Tungstenite) {
+    let (sender, mut sessions) = mpsc::unbounded_channel();
+    let (server, address) = start(echo().on_connected(move |session| {
+        sender.send(session).unwrap();
+        std::future::ready(())
+    }));
+    let ws = connect(address).await;
+    let session = timeout(WAIT, sessions.recv()).await.unwrap().unwrap();
+
+    (server, session, ws)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_notifies_waiters_before_the_peer_answers() {
+    let (server, session, mut ws) = open_session().await;
+    let mut waiting = pin!(session.closed());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+
+    session.close(CloseCode::NORMAL, "done").unwrap();
+
+    assert!(session.is_closed());
+    timeout(Duration::from_secs(1), waiting).await.unwrap();
+    assert!(futures_util::poll!(pin!(session.closed())).is_ready());
+    assert!(!session.session().is_closed());
+    assert_eq!(close_code(next(&mut ws).await), (1000, "done".into()));
+    expect_end(&mut ws).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_wakes_sends_waiting_for_a_fragment_writer() {
+    let (server, session, mut ws) = open_session().await;
+    let mut writer = session.send_fragmented(MessageKind::Text).await.unwrap();
+    writer.write(b"part").await.unwrap();
+    let mut waiting = pin!(session.send_fragmented(MessageKind::Binary));
+    let mut text = pin!(session.send_text("late"));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert!(futures_util::poll!(&mut text).is_pending());
+
+    session.close(CloseCode::NORMAL, "").unwrap();
+
+    let error = timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(
+        timeout(WAIT, text).await.unwrap().unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    drop(writer);
+
+    // The close frame sealed the queue. Abandoning the fragment must still let the peer reply.
+    assert!(!session.session().is_closed());
+    assert_eq!(close_code(next(&mut ws).await).0, 1000);
+    expect_end(&mut ws).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transport_eof_prevents_starting_a_fragmented_message() {
+    let (server, session, ws) = open_session().await;
+    drop(ws);
+    timeout(WAIT, session.closed()).await.unwrap();
+
+    let error = session
+        .send_fragmented(MessageKind::Binary)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_the_transport_rejects_public_frames_but_keeps_the_close_reply() {
+    let (report, mut reports) = mpsc::unbounded_channel();
+    let (server, address) = start(WebSocketServer::builder().on_message(move |session, _| {
+        let report = report.clone();
+        async move {
+            let mut writer = session.send_fragmented(MessageKind::Text).await?;
+            let mut waiting = pin!(session.send_text("waiting"));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+
+            // The handler still owns the session and the close hook has not sealed its queue.
+            session.session().close(CloseReason::LocalClosed);
+            let results = [
+                writer.write(b"part").await,
+                writer.finish(b"end").await,
+                waiting.await,
+                session.send_text("late").await,
+                session.try_send(&"late".into()),
+                session.ping(b"late").await,
+                session.send_fragmented(MessageKind::Binary).await.map(drop),
+                session.close(CloseCode::NORMAL, "late"),
+            ];
+            report
+                .send(results.map(|r| r.err().map(|e| e.kind())))
+                .unwrap();
+
+            Ok(())
+        }
+    }));
+    let mut ws = connect(address).await;
+
+    ws.send(tungstenite::Message::text("close")).await.unwrap();
+    let results = timeout(WAIT, reports.recv()).await.unwrap().unwrap();
+
+    assert_eq!(results, [Some(ErrorKind::BrokenPipe); 8]);
+    assert_eq!(close_code(next(&mut ws).await), (1000, String::new()));
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_tells_clients_the_server_is_going_away() {
     let (server, address) = start(echo());
@@ -232,6 +347,41 @@ async fn handshakes_can_be_rejected_and_connected_sessions_greeted() {
     );
     // Only the accepted session connected.
     assert_eq!(server.info().session_count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_cannot_precede_the_http_upgrade_response() {
+    let (sender, mut results) = mpsc::unbounded_channel();
+    let (server, address) = start(
+        echo()
+            .on_handshake(move |session| {
+                let sender = sender.clone();
+                async move {
+                    let results = [
+                        session.send_text("early").await,
+                        session.try_send(&"early".into()),
+                        session.ping(b"early").await,
+                        session.send_fragmented(MessageKind::Binary).await.map(drop),
+                        session.close(CloseCode::NORMAL, ""),
+                    ];
+                    sender.send(results).unwrap();
+
+                    Ok(Accept::new())
+                }
+            })
+            .on_connected(async |session| session.send_text("welcome").await.unwrap()),
+    );
+
+    let connection = connect_async(format!("ws://{address}/")).await;
+    let results = timeout(WAIT, results.recv()).await.unwrap().unwrap();
+
+    for result in results {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotConnected);
+    }
+
+    let (mut ws, _) = connection.unwrap();
+    assert_eq!(next(&mut ws).await, tungstenite::Message::text("welcome"));
     server.shutdown().await;
 }
 
@@ -719,6 +869,61 @@ async fn handshakes_beyond_the_maximum_size_get_an_http_error() {
     let response = read_head(&mut stream).await;
     assert!(response.starts_with("HTTP/1.1 431 "), "{response}");
     server.shutdown().await;
+}
+
+#[test]
+fn keepalive_rejects_a_zero_ping_period_before_starting() {
+    for builder in [
+        WebSocketServer::builder().ping_interval(Duration::ZERO),
+        WebSocketServer::builder().pong_timeout(Duration::ZERO),
+        WebSocketServer::builder().pong_timeout(Duration::from_nanos(1)),
+        WebSocketServer::builder()
+            .ping_interval(Duration::from_secs(1))
+            .pong_timeout(Duration::ZERO),
+    ] {
+        assert!(matches!(
+            builder.build(),
+            Err(supersocket::Error::InvalidOptions(_))
+        ));
+    }
+
+    assert!(
+        WebSocketServer::builder()
+            .ping_interval(Duration::ZERO)
+            .ping_interval(Duration::from_secs(1))
+            .build()
+            .is_ok()
+    );
+}
+
+#[test]
+fn keepalive_uses_the_final_timeout_only_for_an_implicit_period() {
+    let tiny = Duration::from_nanos(1);
+    let normal = Duration::from_secs(10);
+    let builder = WebSocketServer::builder;
+
+    for options in [
+        builder().pong_timeout(tiny).pong_timeout(normal),
+        builder().ping_interval(normal).pong_timeout(tiny),
+        builder().pong_timeout(tiny).ping_interval(normal),
+    ] {
+        assert!(options.build().is_ok());
+    }
+
+    assert!(matches!(
+        builder().pong_timeout(normal).pong_timeout(tiny).build(),
+        Err(supersocket::Error::InvalidOptions(_))
+    ));
+}
+
+#[test]
+fn keepalive_rejects_an_interval_beyond_the_clock_range() {
+    assert!(matches!(
+        WebSocketServer::builder()
+            .ping_interval(Duration::MAX)
+            .build(),
+        Err(supersocket::Error::InvalidOptions(_))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

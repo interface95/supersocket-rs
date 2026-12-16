@@ -400,7 +400,10 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
 
     /// Decides what happens when handling a package fails or times out. Without it the error is
     /// logged and the session continues.
-    /// The callback is skipped or cancelled if the session starts closing.
+    /// Closing skips or cancels the callback. Once reads end, concurrent error callbacks
+    /// can still send an immediate reply but cannot hold up the drain. A pending callback
+    /// has its own [package handling timeout](ServerOptions::package_handling_timeout).
+    /// Exceeding it closes the session with [`CloseReason::Timeout`].
     pub fn on_error<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(Session<S>, PackageError) -> Fut + Send + Sync + 'static,
@@ -734,19 +737,44 @@ enum EndpointKind {
 /// A bound listener of the options.
 enum Bound {
     Tcp(TcpListener),
-    /// The socket file is removed when the listener is dropped, however long it was bound.
+    /// The pathname may be reused by another listener before this one is dropped.
     #[cfg(unix)]
     Unix {
         listener: tokio::net::UnixListener,
         path: std::path::PathBuf,
+        file_id: (u64, u64),
     },
+}
+
+#[cfg(unix)]
+fn unix_socket_id(path: &std::path::Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the path exists and is not a socket",
+        ));
+    }
+
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+fn remove_unix_socket(path: &std::path::Path, file_id: (u64, u64)) -> io::Result<()> {
+    if unix_socket_id(path)? == file_id {
+        std::fs::remove_file(path)?;
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]
 impl Drop for Bound {
     fn drop(&mut self) {
-        if let Self::Unix { path, .. } = self {
-            if let Err(error) = std::fs::remove_file(&path) {
+        if let Self::Unix { path, file_id, .. } = self {
+            if let Err(error) = remove_unix_socket(path, *file_id) {
                 if error.kind() != io::ErrorKind::NotFound {
                     tracing::debug!(path = %path.display(), %error, "removing the socket file failed");
                 }
@@ -849,10 +877,7 @@ impl Endpoint {
         let bound = match &self.kind {
             EndpointKind::Tcp(address) => self.bind_tcp(*address).map(Bound::Tcp),
             #[cfg(unix)]
-            EndpointKind::Unix(path) => self.bind_unix(path).map(|listener| Bound::Unix {
-                listener,
-                path: path.clone(),
-            }),
+            EndpointKind::Unix(path) => self.bind_unix(path),
         };
         bound.map_err(|source| Error::Bind {
             address: self.addr(),
@@ -882,40 +907,36 @@ impl Endpoint {
     }
 
     #[cfg(unix)]
-    fn bind_unix(&self, path: &std::path::Path) -> io::Result<tokio::net::UnixListener> {
-        use std::os::unix::fs::FileTypeExt;
-
+    fn bind_unix(&self, path: &std::path::Path) -> io::Result<Bound> {
         // A socket file left behind by an earlier run would make binding fail; one that a
         // process still serves, or anything else at the path, is not ours to remove.
-        match std::fs::metadata(path) {
-            Ok(metadata) if metadata.file_type().is_socket() => {
-                match std::os::unix::net::UnixStream::connect(path) {
-                    Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AddrInUse,
-                            "another process is listening on the socket",
-                        ));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                        std::fs::remove_file(path)?;
-                    }
-                    Err(error) => return Err(error),
+        match unix_socket_id(path) {
+            Ok(file_id) => match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "another process is listening on the socket",
+                    ));
                 }
-            }
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "the path exists and is not a socket",
-                ));
-            }
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    remove_unix_socket(path, file_id)?;
+                }
+                Err(error) => return Err(error),
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         socket.bind(&socket2::SockAddr::unix(path)?)?;
+        let file_id = unix_socket_id(path)?;
         socket.listen(i32::try_from(self.options.backlog).unwrap_or(i32::MAX))?;
         socket.set_nonblocking(true)?;
-        tokio::net::UnixListener::from_std(socket.into())
+        Ok(Bound::Unix {
+            listener: tokio::net::UnixListener::from_std(socket.into())?,
+            path: path.to_owned(),
+            file_id,
+        })
     }
 
     /// Applies the listener's settings to a connection it accepted.
