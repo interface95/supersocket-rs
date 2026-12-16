@@ -113,6 +113,21 @@ pub(crate) static NO_REQUEST: HandshakeRequest = HandshakeRequest {
 };
 
 impl HandshakeRequest {
+    /// Creates a handshake request for `uri` (such as `"/chat?room=1"`), for describing an
+    /// external HTTP upgrade to [`WebSocketUpgrade::request`](crate::WebSocketUpgrade::request).
+    pub fn new(uri: impl Into<String>) -> Self {
+        Self {
+            target: uri.into(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Appends a header field to the request.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
     /// The request target, such as `/chat?room=1`.
     pub fn uri(&self) -> &str {
         &self.target

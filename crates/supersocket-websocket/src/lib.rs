@@ -29,8 +29,10 @@
 
 #[cfg(feature = "client")]
 mod client;
+mod codec;
 mod commands;
 mod deflate;
+mod extension;
 mod filter;
 mod fragments;
 mod frame;
@@ -46,9 +48,17 @@ mod session;
 
 #[cfg(feature = "client")]
 pub use client::{WebSocketClient, WebSocketClientBuilder, WebSocketSender};
+pub use codec::{
+    WebSocketCodec, WebSocketDecoder, WebSocketEncoder, WebSocketEvent, WebSocketProtocolError,
+    WebSocketRole, WebSocketStream, WebSocketUpgrade,
+};
 pub use commands::{SubprotocolBuilder, WebSocketCommand, WebSocketCommands};
 #[cfg(feature = "deflate")]
 pub use deflate::CompressionOptions;
+pub use extension::{
+    ExtensionError, ExtensionOffer, ExtensionParam, NegotiatedExtension, RsvBits,
+    WebSocketExtension, WebSocketExtensionFactory,
+};
 pub use filter::WebSocketPackage;
 pub use fragments::FragmentWriter;
 pub use handshake::{Accept, HandshakeRequest, Rejection};

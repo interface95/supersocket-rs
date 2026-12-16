@@ -1,6 +1,7 @@
 //! HTTP/1.1 for supersocket-rs, like SuperSocket's `SuperSocket.Http`: an [`HttpFilter`] that
-//! cuts a connection into [`HttpRequest`]s, [`HttpResponse`]s to answer them, keep-alive, and
-//! Server-Sent Events through [`SseWriter`].
+//! cuts a connection into [`HttpRequest`]s, [`HttpResponse`]s to answer them, keep-alive,
+//! close-delimited streaming responses through [`HttpStreamWriter`], and Server-Sent Events
+//! through [`SseWriter`].
 //!
 //! This is a small HTTP for services that speak it besides their own protocols, such as a health
 //! endpoint, a push stream or a WebSocket upgrade, not a web framework: there is no routing beyond
@@ -43,4 +44,4 @@ mod session;
 pub use filter::{HttpFilter, HttpOptions};
 pub use request::{HttpRequest, HttpVersion};
 pub use response::{HttpEncoder, HttpResponse};
-pub use session::{HttpSessionExt, SseEvent, SseOptions, SseWriter};
+pub use session::{HttpSessionExt, HttpStreamWriter, SseEvent, SseOptions, SseWriter};

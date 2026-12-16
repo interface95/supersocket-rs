@@ -136,6 +136,12 @@ impl FixedHeaderProtocol for MessageProtocol {
 Server::builder(FixedHeaderFilter::<MessageProtocol>::default)
 ```
 
+For staged protocols, implement `PackagePartsProtocol` and run it with
+`PackagePartsFilter::new(protocol)`. Readers share a partial package across calls.
+Return `PartStep::NeedMore` to wait, `Next` to change stages and `Complete` to finish.
+`max_package_length` counts bytes across all stages. `max_transitions` bounds successive
+stage changes that consume no bytes. A whole package must consume at least one byte.
+
 Anything else implements `PipelineFilter` directly. Returning a filter from `next_filter`
 switches the connection to it, which is how a protocol upgrade works. In the
 [`switch_protocol`](crates/supersocket/examples/switch_protocol.rs) example, the first line of a
@@ -194,6 +200,12 @@ Server::builder(CommandLineFilter::default).commands(|commands| {
 
 A `CommandFilter` implements `on_executing` (return `false` to skip the command) and
 `on_executed`, which receives the command's result.
+
+Use `commands.filter_with(project, after)` to associate metadata with one invocation.
+Before the command takes ownership of the package, `project` returns `Some(state)` or
+`None` to skip execution. `after` receives the same state and the result. For one command,
+use `command.with_projected_filter(project, after)`. For asynchronous hooks, implement
+`CommandContextFilter` and install it with `filter_with_context` or `with_context_filter`.
 
 Packages of any type can be dispatched once a mapper has turned them into keyed packages, like
 SuperSocket's `UseCommand` with an `IPackageMapper`. With the `json` feature, a command's body
@@ -320,6 +332,11 @@ a session that only pushes data, such as a Server-Sent Events stream, stays open
 `session.last_received_time()` and `last_sent_time()` tell the two apart.
 An empty send or an encoder that appends no bytes leaves the idle timer unchanged.
 
+Use `on_error_with_context(extract, handler)` in place of `on_error` when errors need a
+request ID. The extractor borrows the package before scheduling. Its result belongs to
+one invocation, even if commands with the same key finish out of order. The handler
+receives the session, the error and the captured value. Extract only the fields you need.
+
 ### Accepting connections, limits and shutdown
 
 ```rust
@@ -343,6 +360,16 @@ For a rolling restart, `stop_accepting()` closes the listeners while existing se
 `serve_connection()` still accepts connections while draining. `run_until(signal)` runs the
 server until a future of your own completes. Other tasks can clone a `Server` handle to check
 its status or request shutdown.
+
+`session.server().status()` reads the same lifecycle state as `server.status()`.
+`session.close_reason()` returns the first recorded reason. During shutdown, `closed().await`
+can wake before that reason is recorded.
+
+`on_started` callbacks run in registration order after listeners start. `start()` schedules
+them and returns. `start_async().await` also waits for them. Shutdown cancels pending startup
+callbacks. After sessions and middleware stop, `on_shutdown` callbacks run in reverse order.
+All shutdown callers wait for them. Give long cleanup operations their own time limits
+and avoid waiting for the same server to stop inside a callback.
 
 ### Client
 
@@ -407,12 +434,42 @@ another kind of proxy implements `ProxyConnector` the same way.
 A `ClientBuilder` can be kept and cloned to connect again, for reconnecting or a pool; the
 pipeline filter is created for each connection.
 
+The queue can accept data before a transport write fails. Await `sender.closed()`,
+then check `sender.close_reason()` to distinguish EOF, local close and I/O failures.
+`client.typed_sender(encoder)` binds one encoder to a reusable sending handle. Its
+outgoing package type can differ from the incoming type.
+
+Plain UDP clients require the `client` feature. A server listener uses the separate
+`udp` feature. This example receives the bytes of a single reply with a deadline.
+
+```rust
+use supersocket::client::{DatagramFilter, UdpClient};
+
+let mut client = UdpClient::builder(DatagramFilter::default)
+    .connect("127.0.0.1:4040").await?;
+client.send(b"hello").await?;
+let reply = tokio::time::timeout(std::time::Duration::from_secs(2), client.receive()).await??;
+```
+
 ### WebSocket
 
 Enable the `websocket` feature. The WebSocket server runs on the same core: its first pipeline
 filter reads the HTTP upgrade request and switches to the frame filter, and a session counts as
 connected once its handshake is complete, so broadcasts never reach a connection that is still
 upgrading. Listeners with TLS give `wss://`.
+
+Use `listener_factory` to defer listener creation and `commands.add_filtered(command, filter)`
+to filter a single command. `extension(factory)` registers a `WebSocketExtensionFactory`
+that negotiates an extension per handshake. Negotiated extensions must own distinct RSV bits.
+
+If an upstream component already completed the HTTP upgrade, use `serve_upgraded` with
+`WebSocketUpgrade::server().buffered(tail)`. Supply any frame bytes already read and
+the negotiated protocol and extensions. The connected callback can run before the peer sends
+a frame, and the original `transport_key` is preserved. For standalone frame processing, choose the
+local role with `server()` or `client()` and call `build_codec()`. Add `extension` and
+`compression` in negotiated order. With a custom message extension, use `encode_fragmented`
+or `WebSocketStream::send_fragmented` for a complete message. The incremental writer from
+`WebSocketSession::send_fragmented` returns `Unsupported` in this case.
 
 `WebSocketBuilder` also accepts a connection factory, a session store and a package scheduler.
 It applies `configure_listeners` to the final listener list at build time. The scheduler sees
@@ -648,6 +705,10 @@ returning `io::Result<L>` creates a fresh listener on each startup attempt. Fail
 releases those listeners and keeps pre-bound instances passed to `.listener(...)` for retry.
 Addresses are reported in registration order after the built-in TCP and Unix endpoints.
 
+Use `listener_factory_with(bind, configure)` to bind from the final `&ServerOptions`
+at each startup attempt. Its `ListenerSetup` adds layers after the server-wide layers and
+can replace the connection factory for just this listener.
+
 Connections can also be handed to a running server one by one, such as stdin and stdout joined
 with `tokio::io::join`, as in the [`stdio_server`](crates/supersocket/examples/stdio_server.rs)
 example, or a connection an HTTP server upgraded. It becomes a session like the others:
@@ -714,7 +775,7 @@ Authenticate it before binding an application identity.
 
 A task of its own receives the datagrams, so the sessions go on while the server waits for a
 connection slot for a new peer; that peer's first datagram is lost then, as a network would lose
-it. Empty datagrams are ignored, and a reply larger than `max_send_size` (8 KiB by default) goes
+it. The default listener ignores empty datagrams, and a reply larger than `max_send_size` (8 KiB by default) goes
 out as several datagrams.
 The listener truncates incoming datagrams to `max_datagram_size` before computing the session
 key. On Windows it receives into a buffer of at least 64 KiB to preserve the sender address.
@@ -729,6 +790,21 @@ Server::builder(LineFilter::default)
     .configure(|options| options.idle_session_timeout = Some(Duration::from_secs(60)))
     .listen_udp("0.0.0.0:4040")
 ```
+
+By default writes may be batched. For protocols that rely on packet boundaries, set
+`.preserve_datagram_boundaries(true)` on the `UdpListener`. Each nonempty send then uses
+one datagram, including all slices of a single `send_vectored`. A send larger than
+`max_send_size` fails without affecting earlier packets. Inbound framing still depends
+on the pipeline filter.
+
+Use `.keyed_by(...)` to compute a candidate key synchronously. An optional
+`.route_resolver(...)` can await a lookup and return the final routing key, or return
+`None` to drop the datagram. Authenticate the peer separately.
+
+Configure the resolver after `keyed_by`. Each source address keeps receive order in a
+bounded queue. Extra datagrams are dropped when the queue fills. Different peers can run
+concurrently, with up to 64 active lookups and five seconds per lookup by default. Set
+`route_resolve_concurrency(1)` for total receive order. A slow lookup then delays all peers.
 
 ### KCP
 
@@ -774,6 +850,15 @@ server.shutdown().await;
   A peer silent for three keep-alive intervals expires (90 seconds by default).
 
 ### HTTP
+
+Use `session.respond_stream(&request, response).await?` to obtain a cloneable
+`HttpStreamWriter` that respects `HEAD`. Send bytes with `write` or `try_write`, then
+call `end()` to close the connection. Dropping the last writer also closes the stream.
+Starting the stream stops subsequent HTTP dispatch.
+
+To create an SSE writer before sending headers, call `session.sse_writer(options)` and
+later call `start()` or `start_with(response)`. To send a custom head immediately, use
+`session.start_sse_with(response, options)`.
 
 With the `http` feature, `HttpFilter` cuts a connection into `HttpRequest`s, body included,
 with keep-alive and chunked bodies, like SuperSocket's `SuperSocket.Http`. `respond` answers

@@ -47,7 +47,10 @@ mod session;
 #[cfg(feature = "tls")]
 mod tls;
 
-pub use command::{AsyncCommand, AsyncCommandExt, CommandFilter, Commands, Filtered, KeyedPackage};
+pub use command::{
+    AsyncCommand, AsyncCommandExt, CommandContext, CommandContextFilter, CommandFilter, Commands,
+    ContextFiltered, Filtered, FnContextFilter, KeyedPackage,
+};
 #[cfg(feature = "config")]
 pub use config::ConfigError;
 pub use connection_factory::{ConnectionFactory, ConnectionParts, ListenerSetup};

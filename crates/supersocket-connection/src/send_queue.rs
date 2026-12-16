@@ -55,6 +55,32 @@ struct State {
     pending: BytesMut,
     /// Bytes the writer took and is still writing.
     in_flight: usize,
+    // Only packet transports need boundary metadata. Keep the stream queue compact.
+    packets: Option<Box<Packets>>,
+}
+
+struct Packets {
+    max: usize,
+    // The end of the final packet is the batch length. A single packet needs no index.
+    ends: Vec<usize>,
+}
+
+impl Packets {
+    fn record_boundary(&mut self, before: usize) {
+        if before != 0 {
+            self.ends.push(before);
+        }
+    }
+
+    fn check(&self, size: usize) -> io::Result<()> {
+        if size > self.max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "datagram exceeds the send limit",
+            ));
+        }
+        Ok(())
+    }
 }
 
 // Status only advances. Sealing rejects new sends but keeps the writer running.
@@ -80,6 +106,19 @@ impl SendQueue {
             drained: Notify::new(),
             limit,
         }
+    }
+
+    /// A queue that writes every nonempty send in a single transport write.
+    /// Applies the byte backpressure limit across all packets. Oversized packets fail
+    /// with [`InvalidInput`](io::ErrorKind::InvalidInput) before being queued. The
+    /// transport must accept the entire packet or fail, never a partial write.
+    pub fn datagrams(limit: usize, max_size: usize) -> Self {
+        let mut queue = Self::new(limit);
+        queue.state.get_mut().unwrap().packets = Some(Box::new(Packets {
+            max: max_size,
+            ends: Vec::new(),
+        }));
+        queue
     }
 
     /// Queues `data`. Waits while the limit is reached, and fails with
@@ -151,14 +190,11 @@ impl SendQueue {
         Ok(())
     }
 
-    /// Whether more data may be queued: an error once the queue is closed, `false` while the
-    /// limit is reached.
-    fn has_room(&self, state: &State) -> io::Result<bool> {
+    fn check_open(&self) -> io::Result<()> {
         if self.status.load(Ordering::Acquire) != OPEN {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-
-        Ok(!self.is_full(state))
+        Ok(())
     }
 
     fn is_full(&self, state: &State) -> bool {
@@ -176,7 +212,8 @@ impl SendQueue {
         write: &mut Option<impl FnOnce(&mut BytesMut) -> Result<(), E>>,
     ) -> Result<bool, E> {
         let mut state = self.state.lock().unwrap();
-        if !self.has_room(&state)? {
+        self.check_open()?;
+        if self.is_full(&state) {
             return Ok(false);
         }
         if state.pending.capacity() == 0 {
@@ -184,7 +221,26 @@ impl SendQueue {
         }
         let before = state.pending.len();
         let write = write.take().expect("the writer is used once");
-        let result = catch_unwind(AssertUnwindSafe(|| write(&mut state.pending)));
+        let result = if state.packets.is_some() {
+            // Isolate the encoder so it cannot alter earlier packets even on failure.
+            if before != 0 && before == state.pending.capacity() {
+                state.pending.reserve(BATCH_CAPACITY.min(self.limit));
+            }
+            let mut packet = state.pending.split_off(before);
+            let result = catch_unwind(AssertUnwindSafe(|| write(&mut packet)));
+            if matches!(result, Ok(Ok(()))) {
+                if !packet.is_empty() {
+                    let packets = state.packets.as_mut().unwrap();
+                    packets.check(packet.len())?;
+                    packets.record_boundary(before);
+                }
+                // Rejoin spare capacity even when the encoder wrote nothing.
+                state.pending.unsplit(packet);
+            }
+            result
+        } else {
+            catch_unwind(AssertUnwindSafe(|| write(&mut state.pending)))
+        };
         if !matches!(result, Ok(Ok(()))) {
             state.pending.truncate(before);
         }
@@ -208,15 +264,23 @@ impl SendQueue {
     /// Queues `parts` when there is room; `Ok(false)` means the limit is reached.
     fn enqueue(&self, parts: &[&[u8]]) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
-        if !self.has_room(&state)? {
+        self.check_open()?;
+        let size: usize = parts.iter().map(|part| part.len()).sum();
+        if let Some(packets) = &state.packets {
+            packets.check(size)?;
+        }
+        if self.is_full(&state) {
             return Ok(false);
         }
-        let size: usize = parts.iter().map(|part| part.len()).sum();
         if size == 0 {
             return Ok(true);
         }
 
-        let first = state.pending.is_empty();
+        let before = state.pending.len();
+        if let Some(packets) = &mut state.packets {
+            packets.record_boundary(before);
+        }
+        let first = before == 0;
         if state.pending.capacity() == 0 {
             // The writer took the previous batch, so this starts a new one. Give it room for a
             // batch of small messages at once instead of growing a few bytes at a time; the
@@ -246,22 +310,57 @@ impl SendQueue {
     /// [`ErrorKind::BrokenPipe`](io::ErrorKind::BrokenPipe) once the queue is closed or the last
     /// data was already queued.
     pub fn send_last(&self, data: &[u8]) -> io::Result<()> {
-        {
-            let mut state = self.state.lock().unwrap();
-            if self
-                .status
-                .compare_exchange(OPEN, SEALED, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
+        self.enqueue_last(Some(data.len()), |buf| {
+            buf.extend_from_slice(data);
+            Ok(())
+        })
+    }
 
-            state.pending.extend_from_slice(data);
+    /// Like [`send_last`](Self::send_last), encoding the last message in queue order.
+    /// Only calls `write` on an open queue, under the same lock as [`send_with`](Self::send_with).
+    /// An error or panic in the encoder leaves earlier messages and the open state intact.
+    pub fn send_last_with(
+        &self,
+        write: impl FnOnce(&mut BytesMut) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.enqueue_last(None, write)
+    }
+
+    fn enqueue_last(
+        &self,
+        size: Option<usize>,
+        write: impl FnOnce(&mut BytesMut) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        self.check_open()?;
+        if let (Some(packets), Some(size)) = (&state.packets, size) {
+            packets.check(size)?;
         }
 
-        self.data_available.notify_one();
+        let before = state.pending.len();
+        let mut packet = state.pending.split_off(before);
+        match catch_unwind(AssertUnwindSafe(|| write(&mut packet))) {
+            Ok(result) => result?,
+            Err(panic) => {
+                drop(state);
+                resume_unwind(panic);
+            }
+        }
+        if let (Some(packets), None) = (&state.packets, size) {
+            packets.check(packet.len())?;
+        }
+        // Admission under the queue lock already excluded other encoders.
+        // A concurrent close may advance the status, but must still drain this write.
+        self.status.fetch_max(SEALED, Ordering::AcqRel);
 
-        // Senders waiting for room fail now instead of waiting.
+        if !packet.is_empty() {
+            if let Some(packets) = &mut state.packets {
+                packets.record_boundary(before);
+            }
+            state.pending.unsplit(packet);
+        }
+        drop(state);
+        self.data_available.notify_one();
         self.drained.notify_waiters();
         Ok(())
     }
@@ -319,9 +418,13 @@ impl SendQueue {
 
                     (None, wake_senders)
                 } else {
+                    let ends = state
+                        .packets
+                        .as_mut()
+                        .map(|packets| std::mem::take(&mut packets.ends));
                     let chunk = std::mem::take(&mut state.pending);
                     state.in_flight = chunk.len();
-                    (Some(chunk), wake_senders)
+                    (Some((chunk, ends)), wake_senders)
                 }
             };
 
@@ -331,14 +434,32 @@ impl SendQueue {
                 self.drained.notify_waiters();
             }
 
-            let Some(chunk) = chunk else {
+            // Borrow the batch across polls so an idle writer needs only one set of
+            // buffer metadata. Only stream writes may resume partway through a packet.
+            let Some((chunk, ends)) = &chunk else {
                 self.data_available.notified().await;
                 continue;
             };
-            let write = async {
-                writer.write_all(&chunk).await?;
-                writer.flush().await
-            };
+            let mut position = 0;
+            let mut index = 0;
+            let write = poll_fn(|cx| {
+                while position < chunk.len() {
+                    let end = ends
+                        .as_ref()
+                        .and_then(|ends| ends.get(index))
+                        .copied()
+                        .unwrap_or(chunk.len());
+                    let size = std::task::ready!(
+                        Pin::new(&mut writer).poll_write(cx, &chunk[position..end])
+                    )?;
+                    if size == 0 || (ends.is_some() && size != end - position) {
+                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    position += size;
+                    index += 1;
+                }
+                Pin::new(&mut writer).poll_flush(cx)
+            });
             let written = match send_timeout {
                 Some(limit) => tokio::time::timeout(limit, write)
                     .await
@@ -386,6 +507,237 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn admitted_final_encoder_can_close_the_queue_and_still_drain_its_message() {
+        let queue = SendQueue::new(8);
+        queue.try_send(b"hello").unwrap();
+        queue
+            .send_last_with(|buf| {
+                buf.extend_from_slice(b"bye");
+                queue.seal();
+                queue.close();
+                Ok(())
+            })
+            .unwrap();
+        assert!(queue.is_closed());
+        let mut bytes = Vec::new();
+        queue.run_writer(&mut bytes, None).await.unwrap();
+        assert_eq!(bytes, b"hellobye");
+    }
+
+    #[test]
+    fn failed_final_encoders_leave_the_previous_batch_open_and_intact() {
+        let queue = SendQueue::datagrams(1, 2);
+        queue.try_send(b"A").unwrap();
+        let rejected = queue.send_last_with(|buf| {
+            buf.extend_from_slice(b"bad");
+            Ok(())
+        });
+        assert_eq!(rejected.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            queue
+                .send_last_with(|_| Err(io::ErrorKind::InvalidData.into()))
+                .is_err()
+        );
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            queue.send_last_with(|_| panic!("bad encoder"))
+        }));
+        assert!(panicked.is_err());
+        queue
+            .send_last_with(|buf| {
+                buf.extend_from_slice(b"B");
+                Ok(())
+            })
+            .unwrap();
+        let state = queue.state.lock().unwrap();
+        assert_eq!(&state.pending[..], b"AB");
+        assert_eq!(state.packets.as_ref().unwrap().ends, [1]);
+    }
+
+    #[tokio::test]
+    async fn datagrams_check_state_then_size_before_waiting_for_room() {
+        let queue = SendQueue::datagrams(1, 2);
+        queue.try_send(b"a").unwrap();
+        assert_eq!(
+            queue.try_send(b"bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let rejected =
+            tokio::time::timeout(Duration::from_secs(1), queue.send_vectored(&[b"ab", b"c"]))
+                .await
+                .unwrap();
+        assert_eq!(rejected.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            queue.try_send(b"b").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        queue.send_last(b"x").unwrap();
+        assert_eq!(
+            queue.send_last(b"bad").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            queue.try_send(b"bad").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn datagrams_keep_batch_space_across_empty_encoders() {
+        let queue = SendQueue::datagrams(256, 128);
+        queue.try_send(b"a").unwrap();
+        let capacity = queue.state.lock().unwrap().pending.capacity();
+        assert!(capacity > 1);
+        queue.try_send_with::<io::Error>(|_| Ok(())).unwrap();
+        let guard = queue.state.lock().unwrap();
+        assert_eq!(guard.pending.capacity(), capacity);
+        assert!(guard.packets.as_ref().unwrap().ends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn datagrams_preserve_boundaries_and_rollback_oversized_writes() {
+        let queue = SendQueue::datagrams(1024, 3);
+        queue.try_send(b"A").unwrap();
+        queue.send_vectored(&[b"B", b"C"]).await.unwrap();
+        queue.try_send(b"").unwrap();
+        let error = queue
+            .try_send_with::<io::Error>(|buf| {
+                assert!(buf.is_empty());
+                buf.extend_from_slice(b"long");
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(queue.send_last(b"long").is_err());
+        assert!(queue.try_send(b"long").is_err());
+        queue
+            .send_with::<io::Error>(|buf| {
+                buf.extend_from_slice(b"123");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        queue.send_last(b"Z").unwrap();
+        queue.close();
+
+        let mut frames = Vec::new();
+        struct Capture<'a>(&'a mut Vec<Vec<u8>>);
+        impl AsyncWrite for Capture<'_> {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.get_mut().0.push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        queue.run_writer(Capture(&mut frames), None).await.unwrap();
+        assert_eq!(frames, [b"A".as_slice(), b"BC", b"123", b"Z"]);
+    }
+
+    #[tokio::test]
+    async fn a_single_datagram_needs_no_index_and_a_rejected_encoder_keeps_the_previous_one() {
+        let queue = SendQueue::datagrams(64, 4);
+        queue.send(b"one").await.unwrap();
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            queue.try_send_with::<io::Error>(|buf| {
+                buf.extend_from_slice(b"two");
+                panic!("encoder");
+            })
+        }));
+        assert!(failed.is_err());
+        let state = queue.state.lock().unwrap();
+        assert_eq!(&state.pending[..], b"one");
+        assert_eq!(state.packets.as_ref().unwrap().ends.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_stream_writes_and_a_pending_flush_never_replay_bytes() {
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            waiting: bool,
+            flushed: bool,
+        }
+
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.waiting = !self.waiting;
+                if self.waiting {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.bytes.push(buf[0]);
+                Poll::Ready(Ok(1))
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.flushed {
+                    self.flushed = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                assert!(self.flushed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let queue = SendQueue::new(8);
+        queue.try_send_vectored(&[b"first", b"second"]).unwrap();
+        queue.close();
+        let mut writer = ShortWriter {
+            bytes: Vec::new(),
+            waiting: false,
+            flushed: false,
+        };
+        queue
+            .run_writer(&mut writer, Some(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(writer.bytes, b"firstsecond");
+    }
+
+    #[tokio::test]
+    async fn a_short_datagram_write_does_not_retry_the_tail() {
+        let queue = SendQueue::datagrams(10, 8);
+        queue.send(b"abcd").await.unwrap();
+        queue.close();
+        let (writer, mut peer) = tokio::io::duplex(2);
+        let error = queue.run_writer(writer, None).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let mut two = Vec::new();
+        peer.read_to_end(&mut two).await.unwrap();
+        assert_eq!(two, b"ab");
+    }
 
     #[test]
     fn debug_does_not_wait_for_the_encoder_lock() {

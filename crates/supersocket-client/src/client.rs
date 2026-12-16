@@ -4,8 +4,11 @@ use std::{
     io,
     net::SocketAddr,
     pin::{Pin, pin},
-    sync::{Arc, Weak},
-    task::Poll,
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -13,7 +16,7 @@ use bytes::BytesMut;
 use supersocket_connection::{
     PackageReader, ReadError, ReadOptions, SendQueue, catch_panic, catch_panic_sync,
 };
-use supersocket_proto::{BoxFilter, PackageEncoder, PipelineFilter};
+use supersocket_proto::{BoxFilter, PackageEncoder, PipelineFilter, ProtocolError};
 use tokio::io::{AsyncWrite, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +24,114 @@ use crate::{
     BoxStream, Connection, Connector, TcpConnector, ToEndpoint,
     connector::{DynConnector, connect_through},
 };
+
+/// Why an [`EasyClient`] connection ended.
+///
+/// Two I/O reasons compare equal when their [`ErrorKind`](io::ErrorKind), raw OS error code and
+/// formatted message match.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ClientCloseReason {
+    /// Closed locally through [`EasyClient::close`], [`ClientSender::close`],
+    /// [`ClientSender::start_close`], or by dropping the client and every sender.
+    LocalClosed,
+    /// The peer closed its side of the connection cleanly.
+    Eof,
+    /// Reading from the connection failed.
+    ReadError(Arc<io::Error>),
+    /// Writing queued data or shutting down the writer failed.
+    WriteError(Arc<io::Error>),
+    /// The peer did not accept sent data within [`ClientOptions::send_timeout`].
+    SendTimeout,
+    /// Queued data or transport shutdown did not finish within [`ClientOptions::close_timeout`].
+    CloseTimeout,
+    /// The pipeline filter rejected incoming data.
+    ProtocolError(ProtocolError),
+    /// An incoming package exceeded [`ClientOptions::max_package_length`].
+    PackageTooLarge {
+        /// The configured maximum package length in bytes.
+        limit: usize,
+    },
+    /// A transport stream or pipeline filter panicked; the value is the panic message.
+    Panicked(String),
+}
+
+impl ClientCloseReason {
+    /// Whether the connection ended because of a failure or timeout rather than
+    /// [`LocalClosed`](Self::LocalClosed) or [`Eof`](Self::Eof).
+    pub fn is_error(&self) -> bool {
+        !matches!(self, Self::LocalClosed | Self::Eof)
+    }
+
+    fn from_read_error(error: ReadError) -> Self {
+        match error {
+            ReadError::Io(io_error) => Self::ReadError(Arc::new(io_error)),
+            ReadError::Protocol(protocol) => Self::ProtocolError(protocol),
+            ReadError::TooLarge { limit } => Self::PackageTooLarge { limit },
+            ReadError::FilterPanicked(message) => Self::Panicked(message),
+            other => Self::ProtocolError(ProtocolError::new(other.to_string())),
+        }
+    }
+
+    fn from_borrowed_read_error(error: &ReadError) -> Self {
+        match error {
+            ReadError::Io(io_error) => {
+                let cloned = match io_error.raw_os_error() {
+                    Some(code) => io::Error::from_raw_os_error(code),
+                    None => io::Error::new(io_error.kind(), io_error.to_string()),
+                };
+                Self::ReadError(Arc::new(cloned))
+            }
+            ReadError::Protocol(protocol) => Self::ProtocolError(protocol.clone()),
+            ReadError::TooLarge { limit } => Self::PackageTooLarge { limit: *limit },
+            ReadError::FilterPanicked(message) => Self::Panicked(message.clone()),
+            other => Self::ProtocolError(ProtocolError::new(other.to_string())),
+        }
+    }
+}
+
+impl PartialEq for ClientCloseReason {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::LocalClosed, Self::LocalClosed) => true,
+            (Self::Eof, Self::Eof) => true,
+            (Self::ReadError(left), Self::ReadError(right))
+            | (Self::WriteError(left), Self::WriteError(right)) => {
+                left.kind() == right.kind()
+                    && left.raw_os_error() == right.raw_os_error()
+                    && left.to_string() == right.to_string()
+            }
+            (Self::SendTimeout, Self::SendTimeout) => true,
+            (Self::CloseTimeout, Self::CloseTimeout) => true,
+            (Self::ProtocolError(left), Self::ProtocolError(right)) => left == right,
+            (Self::PackageTooLarge { limit: left }, Self::PackageTooLarge { limit: right }) => {
+                left == right
+            }
+            (Self::Panicked(left), Self::Panicked(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ClientCloseReason {}
+
+impl fmt::Display for ClientCloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalClosed => f.write_str("local closed"),
+            Self::Eof => f.write_str("eof"),
+            Self::ReadError(error) => write!(f, "read error: {error}"),
+            Self::WriteError(error) => write!(f, "write error: {error}"),
+            Self::SendTimeout => f.write_str("send timeout"),
+            Self::CloseTimeout => f.write_str("close timeout"),
+            Self::ProtocolError(error) => fmt::Display::fmt(error, f),
+            Self::PackageTooLarge { limit } => {
+                write!(f, "package exceeds the maximum length of {limit} bytes")
+            }
+            Self::Panicked(message) => write!(f, "panicked: {message}"),
+        }
+    }
+}
 
 /// Options of an [`EasyClient`].
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +320,8 @@ impl<P: Send + 'static> EasyClient<P> {
             queue: SendQueue::new(options.send_buffer_limit),
             closing: CancellationToken::new(),
             closed: CancellationToken::new(),
+            local_close: AtomicBool::new(false),
+            reason: OnceLock::new(),
         });
         tokio::spawn(run_writer(
             WriterGuard(shared.clone()),
@@ -267,7 +380,7 @@ impl<P: Send + 'static> EasyClient<P> {
         tokio::spawn(async move {
             let receiving = async move {
                 loop {
-                    match receiver.receive().await {
+                    match receiver.receive_for_handler().await {
                         Ok(Some(package)) => {
                             let Some(inner) = connection.upgrade() else {
                                 break;
@@ -296,10 +409,11 @@ impl<P: Send + 'static> EasyClient<P> {
                 result = catch_panic(receiving) => {
                     if let Err(panic) = result {
                         tracing::error!(%panic, "client receive task panicked");
+                        shared.record_reason(ClientCloseReason::Panicked(panic));
                     }
                 }
             }
-            shared.close();
+            shared.close_transport();
         });
         sender
     }
@@ -307,6 +421,22 @@ impl<P: Send + 'static> EasyClient<P> {
     /// A handle for sending from other tasks.
     pub fn sender(&self) -> ClientSender {
         self.sender.clone()
+    }
+
+    /// Binds `encoder` to a cloneable [`TypedClientSender`] for outbound packages of type `T`.
+    pub fn typed_sender<T: ?Sized>(
+        &self,
+        encoder: impl PackageEncoder<T> + 'static,
+    ) -> TypedClientSender<T> {
+        self.sender.typed_sender(encoder)
+    }
+
+    /// Binds a shared `encoder` to a cloneable [`TypedClientSender`].
+    pub fn typed_sender_shared<T: ?Sized>(
+        &self,
+        encoder: Arc<dyn PackageEncoder<T>>,
+    ) -> TypedClientSender<T> {
+        self.sender.typed_sender_shared(encoder)
     }
 
     /// Queues `data` to be sent; see [`ClientSender::send`].
@@ -341,6 +471,27 @@ impl<P: Send + 'static> EasyClient<P> {
         self.sender.peer_addr()
     }
 
+    /// Whether the connection is closed or closing.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    /// Completes once the send queue is closed and the writer has finished.
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
+    /// Why the connection ended, once recorded; see [`ClientSender::close_reason`].
+    pub fn close_reason(&self) -> Option<ClientCloseReason> {
+        self.sender.close_reason()
+    }
+
+    /// Stops accepting sends and starts draining the queue without waiting; see
+    /// [`ClientSender::start_close`].
+    pub fn start_close(&self) {
+        self.sender.start_close();
+    }
+
     /// Sends what is queued, then closes the connection; see [`ClientSender::close`].
     pub async fn close(self) {
         self.sender.close().await;
@@ -362,12 +513,33 @@ struct Shared {
     closing: CancellationToken,
     /// Cancelled once the queue is closed and the writer is done.
     closed: CancellationToken,
+    /// Set once local application code requests closing.
+    local_close: AtomicBool,
+    /// First terminal reason recorded for this connection.
+    reason: OnceLock<ClientCloseReason>,
 }
 
 impl Shared {
-    fn close(&self) {
+    fn close_transport(&self) {
         self.queue.close();
         self.closing.cancel();
+    }
+
+    fn start_local_close(&self) {
+        self.local_close.store(true, Ordering::Release);
+        self.close_transport();
+    }
+
+    fn is_local_close_requested(&self) -> bool {
+        self.local_close.load(Ordering::Acquire)
+    }
+
+    fn record_reason(&self, reason: ClientCloseReason) {
+        let _ = self.reason.set(reason);
+    }
+
+    fn close_reason(&self) -> Option<ClientCloseReason> {
+        self.reason.get().cloned()
     }
 }
 
@@ -376,9 +548,58 @@ struct WriterGuard(Arc<Shared>);
 
 impl Drop for WriterGuard {
     fn drop(&mut self) {
+        self.0.record_reason(ClientCloseReason::LocalClosed);
         // Reject new sends and wake blocked senders before publishing completion.
-        self.0.close();
+        self.0.close_transport();
         self.0.closed.cancel();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterState {
+    Idle,
+    Writing,
+    WriteOrFlush,
+    Shutdown,
+}
+
+struct TrackedWriter {
+    inner: WriteHalf<BoxStream>,
+    state: WriterState,
+}
+
+impl AsyncWrite for TrackedWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.state = match polled {
+            Poll::Ready(Err(_)) => WriterState::WriteOrFlush,
+            _ => WriterState::Writing,
+        };
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut self.inner).poll_flush(cx);
+        self.state = match polled {
+            Poll::Ready(Ok(())) => WriterState::Idle,
+            Poll::Ready(Err(_)) => WriterState::WriteOrFlush,
+            Poll::Pending => WriterState::Writing,
+        };
+        polled
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // After a failed batch this is best-effort cleanup. Preserve the first failure.
+        let polled = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if matches!(polled, Poll::Ready(Err(_))) && self.state == WriterState::Idle {
+            self.state = WriterState::Shutdown;
+        }
+
+        polled
     }
 }
 
@@ -386,30 +607,64 @@ impl Drop for WriterGuard {
 /// `close_timeout` to go out.
 async fn run_writer(
     guard: WriterGuard,
-    mut writer: WriteHalf<BoxStream>,
+    writer: WriteHalf<BoxStream>,
     send_timeout: Option<Duration>,
     close_timeout: Duration,
 ) {
     let shared = &guard.0;
-    let written = {
+    let mut writer = TrackedWriter {
+        inner: writer,
+        state: WriterState::Idle,
+    };
+    let outcome = catch_panic(async {
         let mut writing = pin!(shared.queue.run_writer(&mut writer, send_timeout));
         tokio::select! {
             biased;
             written = &mut writing => Ok(written),
             () = shared.closing.cancelled() => tokio::time::timeout(close_timeout, writing).await,
         }
-    };
+    })
+    .await;
 
-    match written {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::debug!(%error, "send failed"),
-        Err(_) => {
+    match outcome {
+        Ok(Ok(Ok(()))) => {
+            shared.record_reason(ClientCloseReason::LocalClosed);
+        }
+        Ok(Ok(Err(error))) => {
+            tracing::debug!(%error, "send failed");
+            let reason = if writer.state == WriterState::Writing
+                && send_timeout.is_some()
+                && error.kind() == io::ErrorKind::TimedOut
+            {
+                ClientCloseReason::SendTimeout
+            } else if writer.state == WriterState::Shutdown
+                && shared.is_local_close_requested()
+                && error.kind() == io::ErrorKind::NotConnected
+            {
+                ClientCloseReason::LocalClosed
+            } else {
+                ClientCloseReason::WriteError(Arc::new(error))
+            };
+            shared.record_reason(reason);
+        }
+        Ok(Err(_)) => {
             // Dropping just the write half can leave the transport open while the
             // client holds the read half. Attempt shutdown once without waiting.
-            let _ = poll_fn(|cx| Poll::Ready(Pin::new(&mut writer).poll_shutdown(cx))).await;
+            let _ = poll_fn(|cx| Poll::Ready(Pin::new(&mut writer.inner).poll_shutdown(cx))).await;
             tracing::debug!("closing timed out");
+            shared.record_reason(ClientCloseReason::CloseTimeout);
+        }
+        Err(panic) => {
+            tracing::error!(%panic, "client writer task panicked");
+            shared.record_reason(ClientCloseReason::Panicked(panic));
         }
     }
+}
+
+enum NextPackage<P> {
+    Package(P),
+    Eof,
+    Closed,
 }
 
 /// The receiving side of a connection.
@@ -424,27 +679,87 @@ impl<P: Send + 'static> Receiver<P> {
         if self.finished {
             return Ok(None);
         }
-        let received = self.next().await;
-        if !matches!(received, Ok(Some(_))) {
-            // The connection ended or broke: stop sending too, and stay finished.
-            self.finished = true;
-            self.shared.close();
+
+        match self.next().await {
+            Ok(NextPackage::Package(package)) => Ok(Some(package)),
+            Ok(NextPackage::Eof) => {
+                self.finished = true;
+                if !self.shared.is_local_close_requested() {
+                    self.shared.record_reason(ClientCloseReason::Eof);
+                }
+
+                self.shared.close_transport();
+                Ok(None)
+            }
+            Ok(NextPackage::Closed) => {
+                self.finished = true;
+                self.shared.close_transport();
+                Ok(None)
+            }
+            Err(error) => {
+                self.finished = true;
+                self.shared
+                    .record_reason(ClientCloseReason::from_borrowed_read_error(&error));
+                self.shared.close_transport();
+                Err(error)
+            }
         }
-        received
     }
 
-    async fn next(&mut self) -> Result<Option<P>, ReadError> {
+    async fn receive_for_handler(&mut self) -> Result<Option<P>, ReadError> {
+        if self.finished {
+            return Ok(None);
+        }
+
+        match self.next().await {
+            Ok(NextPackage::Package(package)) => Ok(Some(package)),
+            Ok(NextPackage::Eof) => {
+                self.finished = true;
+                if !self.shared.is_local_close_requested() {
+                    self.shared.record_reason(ClientCloseReason::Eof);
+                }
+
+                self.shared.close_transport();
+                Ok(None)
+            }
+            Ok(NextPackage::Closed) => {
+                self.finished = true;
+                self.shared.close_transport();
+                Ok(None)
+            }
+            Err(error) => {
+                self.finished = true;
+                let debug_copy = ClientCloseReason::from_borrowed_read_error(&error);
+                self.shared
+                    .record_reason(ClientCloseReason::from_read_error(error));
+                self.shared.close_transport();
+                Err(match debug_copy {
+                    ClientCloseReason::ReadError(io_error) => {
+                        ReadError::Io(io::Error::new(io_error.kind(), io_error.to_string()))
+                    }
+                    ClientCloseReason::ProtocolError(protocol) => ReadError::Protocol(protocol),
+                    ClientCloseReason::PackageTooLarge { limit } => ReadError::TooLarge { limit },
+                    ClientCloseReason::Panicked(message) => ReadError::FilterPanicked(message),
+                    _ => ReadError::Protocol(ProtocolError::new("receive ended")),
+                })
+            }
+        }
+    }
+
+    async fn next(&mut self) -> Result<NextPackage<P>, ReadError> {
         loop {
             if let Some(package) = self.reader.try_next()? {
-                return Ok(Some(package));
+                return Ok(NextPackage::Package(package));
             }
             if self.reader.is_eof() {
-                return Ok(None);
+                return Ok(NextPackage::Eof);
             }
             tokio::select! {
                 biased;
-                () = self.shared.closed.cancelled() => return Ok(None),
-                read = self.reader.fill() => read?,
+                () = self.shared.closed.cancelled() => return Ok(NextPackage::Closed),
+                read = self.reader.fill() => {
+                    read?;
+                }
             };
         }
     }
@@ -466,7 +781,7 @@ struct SenderInner {
 impl Drop for SenderInner {
     // The last handle is gone: send what is queued and close.
     fn drop(&mut self) {
-        self.shared.close();
+        self.shared.start_local_close();
     }
 }
 
@@ -504,6 +819,37 @@ impl ClientSender {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
         })
         .await
+    }
+
+    /// Like [`send_package`](Self::send_package) without waiting: fails with
+    /// [`ErrorKind::WouldBlock`](io::ErrorKind::WouldBlock) while the send buffer limit is
+    /// reached, in which case `encoder` is not called.
+    pub fn try_send_package<T: ?Sized>(
+        &self,
+        encoder: &impl PackageEncoder<T>,
+        package: &T,
+    ) -> io::Result<()> {
+        self.try_send_with(|buf| {
+            encoder
+                .encode(package, buf)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        })
+    }
+
+    /// Binds `encoder` to a cloneable [`TypedClientSender`] for outbound packages of type `T`.
+    pub fn typed_sender<T: ?Sized>(
+        &self,
+        encoder: impl PackageEncoder<T> + 'static,
+    ) -> TypedClientSender<T> {
+        TypedClientSender::new(self.clone(), encoder)
+    }
+
+    /// Binds a shared `encoder` to a cloneable [`TypedClientSender`].
+    pub fn typed_sender_shared<T: ?Sized>(
+        &self,
+        encoder: Arc<dyn PackageEncoder<T>>,
+    ) -> TypedClientSender<T> {
+        TypedClientSender::from_shared(self.clone(), encoder)
     }
 
     /// Queues what `write` appends to the send buffer, like [`send`](Self::send) without a buffer
@@ -568,11 +914,19 @@ impl ClientSender {
         self.inner.shared.closed.cancelled().await;
     }
 
+    /// Why the connection ended, or `None` while it is still open or still draining after
+    /// [`start_close`](Self::start_close). Guaranteed to return `Some` once
+    /// [`closed`](Self::closed) completes, and immediately `Some` after [`EasyClient::receive`]
+    /// observes peer EOF or a read/protocol error.
+    pub fn close_reason(&self) -> Option<ClientCloseReason> {
+        self.inner.shared.close_reason()
+    }
+
     /// Stops accepting sends and starts draining the queue without waiting. The writer
     /// gets up to [`close_timeout`](ClientOptions::close_timeout) to finish. Wait for
     /// [`closed`](Self::closed) to observe completion.
     pub fn start_close(&self) {
-        self.inner.shared.close();
+        self.inner.shared.start_local_close();
     }
 
     /// Stops accepting sends and waits for [`closed`](Self::closed). Concurrent callers
@@ -601,6 +955,125 @@ impl fmt::Debug for ClientSender {
             .field("peer_addr", &self.inner.peer_addr)
             .field("closed", &self.is_closed())
             .finish()
+    }
+}
+
+/// A [`ClientSender`] bound to a reusable [`PackageEncoder`] for outbound packages of type `T`.
+///
+/// Cloning is cheap and shares both the underlying connection queue and the encoder instance.
+pub struct TypedClientSender<T: ?Sized> {
+    sender: ClientSender,
+    encoder: Arc<dyn PackageEncoder<T>>,
+}
+
+impl<T: ?Sized> Clone for TypedClientSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            encoder: self.encoder.clone(),
+        }
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for TypedClientSender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedClientSender")
+            .field("sender", &self.sender)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized> TypedClientSender<T> {
+    /// Binds `encoder` to `sender`.
+    pub fn new(sender: ClientSender, encoder: impl PackageEncoder<T> + 'static) -> Self {
+        Self::from_shared(sender, Arc::new(encoder))
+    }
+
+    /// Binds a shared `encoder` to `sender`.
+    pub fn from_shared(sender: ClientSender, encoder: Arc<dyn PackageEncoder<T>>) -> Self {
+        Self { sender, encoder }
+    }
+
+    /// Encodes `package` straight into the send buffer and queues it like [`ClientSender::send`].
+    pub async fn send(&self, package: &T) -> io::Result<()> {
+        self.sender
+            .send_with(|buf| {
+                self.encoder
+                    .encode(package, buf)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+            })
+            .await
+    }
+
+    /// Encodes `package` without waiting; fails with [`io::ErrorKind::WouldBlock`] while the send
+    /// buffer limit is reached, without invoking the encoder.
+    pub fn try_send(&self, package: &T) -> io::Result<()> {
+        self.sender.try_send_with(|buf| {
+            self.encoder
+                .encode(package, buf)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        })
+    }
+
+    /// Encodes `package` and queues it as the final data on the connection; see
+    /// [`ClientSender::send_last`]. If encoding fails, nothing is queued and the connection is
+    /// not sealed.
+    pub fn send_last(&self, package: &T) -> io::Result<()> {
+        self.sender.inner.shared.queue.send_last_with(|buf| {
+            self.encoder
+                .encode(package, buf)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        })
+    }
+
+    /// The underlying untyped [`ClientSender`].
+    pub fn untyped(&self) -> &ClientSender {
+        &self.sender
+    }
+
+    /// Consumes this handle and returns the underlying [`ClientSender`].
+    pub fn into_untyped(self) -> ClientSender {
+        self.sender
+    }
+
+    /// Clones the shared [`PackageEncoder`] handle, for example to reuse across reconnects.
+    pub fn shared_encoder(&self) -> Arc<dyn PackageEncoder<T>> {
+        self.encoder.clone()
+    }
+
+    /// Whether the connection is closed or closing.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    /// Completes once the send queue is closed and the writer has finished.
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
+    /// Why the connection ended, once recorded; see [`ClientSender::close_reason`].
+    pub fn close_reason(&self) -> Option<ClientCloseReason> {
+        self.sender.close_reason()
+    }
+
+    /// Stops accepting sends and starts draining the queue without waiting.
+    pub fn start_close(&self) {
+        self.sender.start_close();
+    }
+
+    /// Stops accepting sends and waits for [`closed`](Self::closed).
+    pub async fn close(&self) {
+        self.sender.close().await;
+    }
+
+    /// Local address of the socket.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.sender.local_addr()
+    }
+
+    /// Address the socket is connected to: the proxy when connecting through one.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.sender.peer_addr()
     }
 }
 
@@ -660,5 +1133,52 @@ mod tests {
         let received = outcome.recv_timeout(Duration::from_secs(3)).unwrap();
         worker.join().unwrap();
         assert_eq!(received, b"firstlast");
+    }
+
+    #[tokio::test]
+    async fn typed_sender_reuses_one_encoder_and_records_local_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NumberedLineEncoder(AtomicUsize);
+
+        impl PackageEncoder<str> for NumberedLineEncoder {
+            fn encode(&self, text: &str, buf: &mut BytesMut) -> Result<(), ProtocolError> {
+                if text == "reject" {
+                    return Err(ProtocolError::new("rejected"));
+                }
+
+                let seq = self.0.fetch_add(1, Ordering::SeqCst);
+                buf.extend_from_slice(format!("{seq}:{text}\r\n").as_bytes());
+                Ok(())
+            }
+        }
+
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let client = EasyClient::from_connection(
+            Connection::new(stream),
+            Box::new(LineFilter::default()),
+            &ClientOptions::default(),
+        );
+        let first = client.typed_sender(NumberedLineEncoder(AtomicUsize::new(1)));
+        let second = first.clone();
+
+        assert_eq!(client.close_reason(), None);
+        first.send("alpha").await.unwrap();
+        assert_eq!(
+            second.try_send("reject").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        second.send_last("omega").unwrap();
+        assert_eq!(
+            first.try_send("late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        first.close().await;
+        assert_eq!(first.close_reason(), Some(ClientCloseReason::LocalClosed));
+
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"1:alpha\r\n2:omega\r\n");
     }
 }

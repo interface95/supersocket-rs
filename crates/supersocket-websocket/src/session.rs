@@ -69,6 +69,12 @@ impl<S> WebSocketSession<S> {
         self.session.protocol.get().map(String::as_str)
     }
 
+    /// The `Sec-WebSocket-Extensions` header value negotiated during the opening handshake, if
+    /// any.
+    pub fn negotiated_extensions(&self) -> Option<&str> {
+        self.session.negotiated_extensions.get().map(String::as_str)
+    }
+
     /// The code and reason the client gave when it closed the connection.
     pub fn close_frame(&self) -> Option<&CloseFrame> {
         self.session.close_frame.get()
@@ -130,6 +136,9 @@ impl<S> WebSocketSession<S> {
             Message::Text(text) => (OP_TEXT, text.as_bytes()),
             Message::Binary(data) => (OP_BINARY, &data[..]),
         };
+        if let Some(outbound) = self.session.outbound.get() {
+            return outbound.try_send(&self.session, opcode, payload);
+        }
         if let Some(encoder) = self.session.compression.get() {
             if let Some(compressed) = encoder.encode_now(payload) {
                 return try_send_frame(&self.session, FIN | RSV1 | opcode, &compressed);
@@ -170,6 +179,12 @@ impl<S> WebSocketSession<S> {
         S: Send + Sync + 'static,
     {
         self.ensure_upgraded()?;
+        if self.session.outbound.get().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "streaming fragments are not supported when custom WebSocket extensions are active",
+            ));
+        }
         if self.is_closed() {
             return Err(closing());
         }
@@ -185,6 +200,9 @@ impl<S> WebSocketSession<S> {
     async fn send_data(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         self.ensure_upgraded()?;
         let _sending = self.session.sending.read(self.session.closed()).await?;
+        if let Some(outbound) = self.session.outbound.get() {
+            return outbound.send(&self.session, opcode, payload).await;
+        }
         if let Some(encoder) = self.session.compression.get() {
             // With a shared window, a frame that a cancelled send left behind goes first.
             loop {

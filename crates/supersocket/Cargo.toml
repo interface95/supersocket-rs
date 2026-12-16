@@ -18,7 +18,7 @@ all-features = true
 tls = ["supersocket-server/tls", "supersocket-client?/tls", "supersocket-websocket?/tls"]
 ## Loading `ServerOptions` from TOML or JSON files with environment overrides.
 config = ["supersocket-server/config"]
-## The client, `EasyClient`, and with `websocket` the WebSocket client.
+## TCP and UDP clients, plus the WebSocket client with `websocket`.
 client = ["dep:supersocket-client", "supersocket-websocket?/client", "supersocket-kcp?/client"]
 ## HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 proxy = ["client", "supersocket-client/proxy"]

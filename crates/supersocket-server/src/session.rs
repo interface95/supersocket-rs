@@ -157,6 +157,7 @@ pub struct ConnectionInfo {
     pub(crate) local_addr: SocketAddr,
     pub(crate) secure: bool,
     pub(crate) proxy: Option<Box<ProxyInfo>>,
+    datagram_limit: Option<std::num::NonZeroUsize>,
     transport_key: Option<Arc<dyn Any + Send + Sync>>,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<Box<crate::TlsInfo>>,
@@ -172,6 +173,7 @@ impl ConnectionInfo {
             secure: false,
             proxy: None,
             transport_key: None,
+            datagram_limit: None,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -180,6 +182,13 @@ impl ConnectionInfo {
     /// Marks the connection as encrypted, which [`Session::is_secure`] reports.
     pub fn secure(mut self, secure: bool) -> Self {
         self.secure = secure;
+        self
+    }
+
+    /// Requests one atomic transport write per nonempty send, rejecting packets
+    /// larger than `limit` bytes (minimum one). Only for packet-oriented writers.
+    pub fn with_datagram_limit(mut self, limit: usize) -> Self {
+        self.datagram_limit = std::num::NonZeroUsize::new(limit.max(1));
         self
     }
 
@@ -311,7 +320,11 @@ impl<S: SessionState> Session<S> {
         close_token: CancellationToken,
         server: Arc<ServerInfo<S>>,
     ) -> Self {
-        let send_queue = SendQueue::new(server.options().send_buffer_limit);
+        let limit = server.options().send_buffer_limit;
+        let send_queue = match connection.datagram_limit {
+            Some(size) => SendQueue::datagrams(limit, size.get()),
+            None => SendQueue::new(limit),
+        };
         Self {
             inner: Arc::new(SessionInner {
                 id,
@@ -527,10 +540,15 @@ impl<S> Session<S> {
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
     ) -> Result<(), E> {
+        let mut appended = false;
         self.inner
             .send_queue
-            .send_with(self.track_write(write))
-            .await
+            .send_with(Self::track_write(write, &mut appended))
+            .await?;
+        if appended {
+            self.touch_sent();
+        }
+        Ok(())
     }
 
     /// Formats `args` straight into the send buffer and queues it like [`send`](Self::send).
@@ -571,7 +589,21 @@ impl<S> Session<S> {
         &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.inner.send_queue.try_send_with(self.track_write(write))
+        let mut appended = false;
+        self.inner
+            .send_queue
+            .try_send_with(Self::track_write(write, &mut appended))?;
+        if appended {
+            self.touch_sent();
+        }
+        Ok(())
+    }
+
+    /// The first recorded reason for closing this session, including registration rollback.
+    /// Returns `None` until a reason is recorded. Server cancellation can wake
+    /// [`closed`](Self::closed) before the connection task records its reason.
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.inner.close_reason.get().copied()
     }
 
     /// Completes once the session is closed or closing, for tasks that should stop with it.
@@ -687,14 +719,6 @@ impl<S> Session<S> {
         &self.inner.close_token
     }
 
-    pub(crate) fn close_reason(&self) -> CloseReason {
-        self.inner
-            .close_reason
-            .get()
-            .copied()
-            .unwrap_or(CloseReason::Unknown)
-    }
-
     /// Records that data was received.
     pub(crate) fn touch(&self) {
         let elapsed = self.inner.started_at.elapsed().as_millis() as u64;
@@ -705,16 +729,13 @@ impl<S> Session<S> {
 
     /// A successful encoder can append nothing, even to a batch that already has data.
     fn track_write<E>(
-        &self,
         write: impl FnOnce(&mut BytesMut) -> Result<(), E>,
+        appended: &mut bool,
     ) -> impl FnOnce(&mut BytesMut) -> Result<(), E> {
         move |buf| {
             let before = buf.len();
             write(buf)?;
-            if buf.len() > before {
-                self.touch_sent();
-            }
-
+            *appended = buf.len() > before;
             Ok(())
         }
     }

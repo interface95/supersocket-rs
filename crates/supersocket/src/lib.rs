@@ -24,7 +24,7 @@
 //!
 //! - `tls`: TLS through rustls, for listeners and, with `client`, for the client.
 //! - `config`: loading [`ServerOptions`] from TOML or JSON files with environment overrides.
-//! - `client`: the client, `EasyClient`, in the `client` module.
+//! - `client`: the TCP and UDP clients, `EasyClient` and `UdpClient`, in the `client` module.
 //! - `proxy`: HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 //! - `websocket`: the WebSocket server in the `websocket` module, and with `client` the WebSocket
 //!   client.
@@ -51,10 +51,11 @@ pub use supersocket_proto as proto;
 #[cfg(feature = "codec")]
 pub use supersocket_proto::CodecFilter;
 pub use supersocket_proto::{
-    BeginEndMarkFilter, BoxFilter, CommandLineFilter, CommandPackage, Decoder, FixedHeaderFilter,
-    FixedHeaderProtocol, FixedSizeFilter, LineFilter, PackageEncoder, PipelineFilter,
-    PipelineFilterExt, ProtocolError, SwitchAfterPackage, TerminatorFilter, TextPackage,
-    TransparentFilter, bytes,
+    BeginEndMarkFilter, BoxFilter, BoxPartReader, CommandLineFilter, CommandPackage, Decoder,
+    FixedHeaderFilter, FixedHeaderProtocol, FixedSizeFilter, LineFilter, PackageEncoder,
+    PackagePartReader, PackagePartsFilter, PackagePartsOptions, PackagePartsProtocol, PartContext,
+    PartReaderProtocol, PartStep, PipelineFilter, PipelineFilterExt, ProtocolError,
+    SwitchAfterPackage, TerminatorFilter, TextPackage, TransparentFilter, bytes,
 };
 pub use supersocket_server as server;
 #[cfg(feature = "config")]
@@ -62,8 +63,9 @@ pub use supersocket_server::ConfigError;
 #[cfg(feature = "gzip")]
 pub use supersocket_server::GzipLayer;
 pub use supersocket_server::{
-    AsyncCommand, AsyncCommandExt, BoxError, BoxStream, CloseReason, CommandFilter, Commands,
-    ConnectionInfo, Detached, Detaching, Error, ErrorAction, Extensions, Filtered, HandlerResult,
+    AsyncCommand, AsyncCommandExt, BoxError, BoxStream, CloseReason, CommandContext,
+    CommandContextFilter, CommandFilter, Commands, ConnectionInfo, ContextFiltered, Detached,
+    Detaching, Error, ErrorAction, Extensions, Filtered, FnContextFilter, HandlerResult,
     KeyedPackage, ListenAddr, ListenOptions, Listener, ListenerFactory, Middleware, PackageError,
     PackageHandler, PackageHandling, ProxyCommand, ProxyInfo, Server, ServerBuilder, ServerInfo,
     ServerOptions, ServerStatus, Session, SessionContainer, SessionState, SessionStatus, Stream,

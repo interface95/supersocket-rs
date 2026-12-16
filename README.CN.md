@@ -121,6 +121,11 @@ impl FixedHeaderProtocol for MessageProtocol {
 Server::builder(FixedHeaderFilter::<MessageProtocol>::default)
 ```
 
+多阶段协议可以实现 `PackagePartsProtocol`，再用 `PackagePartsFilter::new(protocol)` 驱动。
+各阶段共享一个尚未完成的包。`PartStep::NeedMore` 保留当前进度，`Next` 交给下一阶段，
+`Complete` 产出结果。`max_package_length` 累计各阶段消费的字节，`max_transitions` 限制
+连续不读数据的阶段切换。整个包至少要消费一个字节。
+
 其他协议直接实现 `PipelineFilter`。在 `next_filter` 里返回另一个过滤器，连接就会切换过去，协议升级就是这么做的。
 [`switch_protocol`](crates/supersocket/examples/switch_protocol.rs) 示例里，连接的第一行决定后面用文本协议还是二进制协议。
 
@@ -173,6 +178,11 @@ Server::builder(CommandLineFilter::default).commands(|commands| {
 ```
 
 `CommandFilter` 实现 `on_executing`（返回 `false` 跳过命令）和 `on_executed`（拿到命令的执行结果）。
+
+需要在命令完成后读取本次调用的数据时，用 `commands.filter_with(project, after)`。
+`project` 在命令取得包的所有权之前返回 `Some(state)`，`after` 收到同一份状态和执行结果。
+返回 `None` 会跳过命令。单个命令可用 `command.with_projected_filter(project, after)`。
+需要异步钩子时实现 `CommandContextFilter`，通过 `filter_with_context` 或 `with_context_filter` 安装。
 
 任意类型的包先经过一个映射函数变成带 key 的包，就能分发给命令，对应 SuperSocket `UseCommand` 的 `IPackageMapper`。
 开启 `json` feature 后，命令正文可以是 JSON，在命令运行前解码好，对应 `JsonAsyncCommand<T>`：
@@ -278,6 +288,21 @@ Server::builder(LineFilter::default)
 默认每个会话的包按顺序一个一个处理。并发模式下，一个会话最多同时有 `max_in_flight` 个包在运行时的工作线程上处理。
 会话开始关闭时，`on_error` 可能被跳过，等待错误回包入队的回调也可能被取消。必须执行的清理工作请放在 `Drop` 中。
 
+如果错误回调需要知道出错的请求，使用 `on_error_with_context` 替换 `on_error`。提取器在调度前借用原包。
+每次调用有独立的数据，同一会话并发执行同名命令时也不会串用标识。只提取必要字段，避免复制整个包。
+
+```rust
+Server::builder(CommandLineFilter::default)
+    .on_package(handler)
+    .on_error_with_context(
+        |p| p.body.split_whitespace().next().map(str::to_owned),
+        async |session, error, request_id| {
+            tracing::warn!(session = session.id(), ?request_id, %error);
+            ErrorAction::Continue
+        },
+    )
+```
+
 用 `.package_handling_scheduler(policy)` 安装跨会话共享的 `PackageHandlingScheduler`，例如限制全服
 同时执行的处理器数量。调度器通过 `task.session()` 和 `task.package()` 做判断，调用 `task.run().await`
 执行一次原处理器。握手包跳过调度器。排队和处理共用 `package_handling_timeout`，会话关闭时取消排队。
@@ -307,6 +332,13 @@ Server::builder(LineFilter::default)
 滚动重启时，`stop_accepting()` 先关掉监听器，让已有会话继续跑完。排空期间仍可用 `serve_connection()`
 交入连接。`run_until(signal)` 让服务端运行到你自己的 future 完成为止。`Server` 实现了 `Clone`，别的任务
 可以通过克隆的句柄查询状态和请求关闭。
+
+在会话或中间件里用 `ServerInfo::status()` 读取服务状态。`session.close_reason()` 返回已记录的第一个关闭原因。
+停机时 `session.closed().await` 可能先被唤醒，此时查询仍可能返回 `None`。
+
+`on_started` 在监听器启动后按注册顺序执行。`start()` 启动这些回调后返回，`start_async().await` 等待它们执行完毕。
+停机会取消未完成的启动回调。连接与中间件结束后，`on_shutdown` 按逆序执行，可用来等待后台任务完成。
+所有 `shutdown().await` 调用都会等待清理结束。请在回调内自行限制等待时间，避免递归等待同一服务停机。
 
 ### 客户端
 
@@ -362,10 +394,38 @@ EasyClient::builder(LineFilter::default)
 
 `ClientBuilder` 可以留着、也可以克隆，用来重连或者做连接池；协议过滤器每次连接单独创建。
 
+队列接受数据时，底层写入可能尚未完成。使用 `sender.closed().await` 等待结束，再通过
+`sender.close_reason()` 区分对端关闭、本地主动关闭和读写错误。`client.typed_sender(encoder)`
+将编码器绑定到发送句柄，出站类型可以与入站类型不同。
+
+普通 UDP 客户端只需 `client` 特性。下面的例子保留每个数据报的内容，等待回复时由应用设置超时。
+服务端的 `udp` 特性独立启用。
+
+```rust
+use supersocket::client::{DatagramFilter, UdpClient};
+
+let mut client = UdpClient::builder(DatagramFilter::default)
+    .connect("127.0.0.1:4040").await?;
+client.send(b"hello").await?;
+let reply = tokio::time::timeout(std::time::Duration::from_secs(2), client.receive()).await??;
+```
+
 ### WebSocket
 
 启用 `websocket` feature。WebSocket 服务端跑在同一个核心上：第一个协议过滤器读 HTTP 升级请求，读完切换到帧过滤器；
 握手完成后会话才算连上，所以广播不会发到还在升级的连接上。监听器配了 TLS 就是 `wss://`。
+
+使用 `listener_factory` 延迟创建监听器。为单条命令指定过滤器时用
+`commands.add_filtered(command, filter)`。`extension(factory)` 注册 `WebSocketExtensionFactory`，
+由工厂为每次握手协商扩展。同一连接上的扩展不能占用相同的 RSV 位。
+
+如果上游已经完成 HTTP 升级，服务端可通过 `serve_upgraded` 接入连接。把预读的帧字节交给
+`WebSocketUpgrade::server().buffered(tail)`，并提供握手中已选定的协议和扩展。
+即使没有预读数据，服务端也会立刻触发连接回调。调用方设置的 `transport_key` 会保留。
+单独使用帧编解码时，按当前端的角色选择 `server()` 或 `client()`，再调用 `build_codec()`。
+外部升级时按协商次序配置 `extension` 和 `compression`。自定义扩展需要整条消息，
+使用 `encode_fragmented` 或 `WebSocketStream::send_fragmented` 发送分片。此时
+`WebSocketSession::send_fragmented` 的逐块写入返回 `Unsupported`。
 
 `WebSocketBuilder` 也支持连接工厂、会话存储和包调度。它在构建时对最终监听列表执行
 `configure_listeners`。调度器只接收完整的文本和二进制消息，可以用 `task.package().message()`
@@ -578,6 +638,10 @@ Server::builder(LineFilter::default)
 并保留通过 `.listener(...)` 传入的已绑定实例供下次重试。返回的地址列表先列出内置的 TCP 和 Unix 端点，
 随后按注册顺序列出自定义监听器。
 
+`listener_factory_with(bind, configure)` 会在每次启动时把最终的 `&ServerOptions` 交给 `bind`。
+通过 `configure` 为这个自定义监听器增加专属的 `ListenerSetup`。局部流包装层接在全局层之后，
+局部连接工厂只覆盖这个监听器使用的工厂。
+
 连接也可以一个一个交给运行中的服务端，比如用 `tokio::io::join` 拼起来的 stdin/stdout（见
 [`stdio_server`](crates/supersocket/examples/stdio_server.rs) 示例），或者 HTTP 服务端升级后的连接。
 它会和其他会话一样：经过中间件、进入会话容器、随服务端关闭而关闭。服务端也可以完全不配置监听地址。
@@ -631,7 +695,7 @@ Server::builder(LineFilter::default)
 读取类型为 `T` 的路由键。路由键可能来自对端，只有业务认证通过后才能用它绑定会话。
 
 数据报由一个单独的任务接收，所以服务端为新对端等待连接名额时，已有会话照常收发；那个新对端的第一个数据报这时会丢掉，
-就像网络丢包一样。空数据报会被忽略，超过 `max_send_size`（默认 8 KiB）的回复会拆成多个数据报发出。
+就像网络丢包一样。默认忽略空数据报，超过 `max_send_size`（默认 8 KiB）的回复会拆成多个数据报发出。
 监听器先按 `max_datagram_size` 截断收到的数据报，再计算会话键。Windows 上的接收缓冲区至少为 64 KiB，以便保留发送方地址。
 
 收包被中断，或收到对端重置、拒绝连接等错误时，监听器会保留已有会话并立即重试。连续失败时会逐步延长重试间隔，
@@ -643,6 +707,18 @@ Server::builder(LineFilter::default)
     .configure(|options| options.idle_session_timeout = Some(Duration::from_secs(60)))
     .listen_udp("0.0.0.0:4040")
 ```
+
+默认写入会合并多次发送，接收方应按业务协议分帧。需要每次发送独立成为一个数据报时，
+在 `UdpListener` 上设置 `.preserve_datagram_boundaries(true)`。每次非空发送只写一个报文，
+`send_vectored` 的多个切片仍组成一个报文。超过 `max_send_size` 时发送失败，之前的报文不受影响。
+此设置只管出站写入，入站数据仍由协议过滤器处理。
+
+`.keyed_by(...)` 可以同步提取候选键。需要等待会话索引时，使用 `.route_resolver(...)` 返回最终路由键，
+返回 `None` 可以丢弃数据报。路由键不代表已经完成身份认证。
+
+在 `keyed_by` 之后安装解析器。同一来源地址的查询按接收顺序执行，队列满时会丢弃后续报文。
+不同来源可以并发查询，默认最多 64 个，单次等待上限为 5 秒。如需全局按接收顺序处理，
+可设置 `route_resolve_concurrency(1)`，此时慢查询也会推迟其他对端的查询。
 
 ### KCP
 
@@ -683,6 +759,13 @@ server.shutdown().await;
   `stop_accepting()` 后已有会话继续收发。连续三个保活周期没有收到对端数据时会断开，默认共 90 秒。
 
 ### HTTP
+
+需要连续写入任意字节时，用 `session.respond_stream(&request, response).await?` 获取
+`HttpStreamWriter`。它根据请求处理 `HEAD`，也可以克隆给后台任务。用 `write` 或 `try_write`
+发送数据，完成后调用 `end()` 关闭连接。最后一个写入器释放时也会关闭流。开始流式响应后，该连接停止分发后续请求。
+
+需要在发送响应头之前准备 SSE 写入器时，先调用 `session.sse_writer(options)`，再用
+`start()` 或 `start_with(response)` 启动。直接指定初始响应头可用 `session.start_sse_with(response, options)`。
 
 开启 `http` feature 后，`HttpFilter` 把连接切成一个个 `HttpRequest`（含正文），支持 keep-alive 和分块正文，对应 SuperSocket 的
 `SuperSocket.Http`。`respond` 用 `HttpResponse` 应答，双方都允许时保持连接；`start_sse` 打开一条 Server-Sent Events 流，

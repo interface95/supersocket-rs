@@ -2033,3 +2033,286 @@ async fn a_connection_whose_goodbye_fails_is_not_handed_over() {
     assert!(!handed_over, "a dead connection must not be handed over");
     server.shutdown().await;
 }
+
+// Intentionally not Clone, exercising #04 request projection without P: Clone.
+struct NonCloneCommand {
+    key: String,
+    req_id: String,
+    arg: String,
+}
+
+impl supersocket::KeyedPackage for NonCloneCommand {
+    type Key = String;
+
+    fn key(&self) -> &String {
+        &self.key
+    }
+}
+
+#[derive(Default)]
+struct NonCloneCommandFilter;
+
+impl PipelineFilter for NonCloneCommandFilter {
+    type Package = NonCloneCommand;
+
+    fn filter(&mut self, buf: &mut BytesMut) -> Result<Option<NonCloneCommand>, ProtocolError> {
+        let Some(end) = buf.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = buf.split_to(end + 2);
+        let text = std::str::from_utf8(&line[..end])?;
+        let mut parts = text.splitn(3, ' ');
+        Ok(Some(NonCloneCommand {
+            key: parts.next().unwrap_or("").to_owned(),
+            req_id: parts.next().unwrap_or("").to_owned(),
+            arg: parts.next().unwrap_or("").to_owned(),
+        }))
+    }
+}
+
+struct TrackedWork {
+    label: &'static str,
+    hold_first: Arc<tokio::sync::Notify>,
+    first_entered: Arc<tokio::sync::Notify>,
+}
+
+impl AsyncCommand<NonCloneCommand> for TrackedWork {
+    fn key(&self) -> String {
+        "WORK".into()
+    }
+
+    async fn execute(&self, session: &Session, package: NonCloneCommand) -> HandlerResult {
+        if package.req_id == "r1" {
+            self.first_entered.notify_one();
+            self.hold_first.notified().await;
+        }
+        if package.arg == "err" {
+            return Err("same error".into());
+        }
+
+        session
+            .send(format!(
+                "{}:{}:{}\r\n",
+                self.label, package.req_id, package.arg
+            ))
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_filter_context_pairs_concurrent_invocations_without_cloning_packages() {
+    let audit_log = Arc::new(Mutex::new(Vec::new()));
+    let hold_first = Arc::new(tokio::sync::Notify::new());
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let command = TrackedWork {
+        label: "worker-a",
+        hold_first: hold_first.clone(),
+        first_entered: first_entered.clone(),
+    };
+
+    let local_log = audit_log.clone();
+    let global_log = audit_log.clone();
+    let (server, address) = start(
+        Server::builder(NonCloneCommandFilter::default)
+            .configure(|options| {
+                options.package_handling = PackageHandling::Concurrent { max_in_flight: 4 };
+            })
+            .commands(move |commands| {
+                commands
+                    .add(
+                        command
+                            .with_filter(RequireAuthorizationForNonClone)
+                            .with_projected_filter(
+                                |ctx, pkg| {
+                                    let label =
+                                        ctx.command::<TrackedWork>().map_or("unknown", |c| c.label);
+                                    (pkg.arg != "skip").then(|| (pkg.req_id.clone(), label))
+                                },
+                                move |ctx, (req_id, label), result| {
+                                    local_log.lock().unwrap().push(format!(
+                                        "local:{}:{req_id}:{label}:ok={}",
+                                        ctx.key(),
+                                        result.is_ok()
+                                    ));
+                                },
+                            ),
+                    )
+                    .filter_with(
+                        |ctx, pkg| {
+                            Some((
+                                pkg.req_id.clone(),
+                                Instant::now(),
+                                ctx.command_name(),
+                                ctx.command::<TrackedWork>().map(|c| c.label),
+                            ))
+                        },
+                        move |ctx, (req_id, started, cmd_name, label), result| {
+                            let _ = started.elapsed();
+                            assert!(cmd_name.ends_with("TrackedWork"), "{cmd_name}");
+                            assert_eq!(label, Some("worker-a"));
+                            global_log.lock().unwrap().push(format!(
+                                "global:{}:{req_id}:ok={}",
+                                ctx.key(),
+                                result.is_ok()
+                            ));
+                        },
+                    );
+            })
+            .on_error(async |session, _| {
+                let _ = session.send("failed\r\n").await;
+                ErrorAction::Continue
+            }),
+    );
+
+    let mut client = Client::connect(address).await;
+    client.send(b"WORK r1 ok\r\n").await;
+    timeout(WAIT, first_entered.notified()).await.unwrap();
+
+    // r2 fails and r3 is skipped by per-command filter while r1 is still running on the same key.
+    client.send(b"WORK r2 err\r\nWORK r3 skip\r\n").await;
+    assert_eq!(client.line().await, "failed");
+
+    hold_first.notify_one();
+    assert_eq!(client.line().await, "worker-a:r1:ok");
+
+    server.shutdown().await;
+
+    let log = audit_log.lock().unwrap().clone();
+    assert!(
+        log.contains(&"local:WORK:r2:worker-a:ok=false".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"global:WORK:r2:ok=false".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"local:WORK:r1:worker-a:ok=true".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"global:WORK:r1:ok=true".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter().any(|entry| entry.starts_with("local:WORK:r3:")),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"global:WORK:r3:ok=true".to_owned()),
+        "{log:?}"
+    );
+}
+
+struct RequireAuthorizationForNonClone;
+
+impl CommandFilter<NonCloneCommand> for RequireAuthorizationForNonClone {}
+
+#[derive(Default)]
+struct MultiStageEcho {
+    body_len: usize,
+}
+
+enum EchoStage {
+    Header,
+    Tag(usize),
+    Body(usize),
+}
+
+impl supersocket::proto::PackagePartsProtocol for MultiStageEcho {
+    type Partial = (String, Vec<u8>);
+    type Package = String;
+    type Stage = EchoStage;
+
+    fn start(&mut self) -> (Self::Partial, Self::Stage) {
+        ((String::new(), Vec::new()), EchoStage::Header)
+    }
+
+    fn process(
+        &mut self,
+        stage: &mut Self::Stage,
+        partial: &mut Self::Partial,
+        buf: &mut BytesMut,
+        ctx: &supersocket::proto::PartContext,
+    ) -> Result<supersocket::proto::PartStep<Self::Stage>, ProtocolError> {
+        use supersocket::proto::PartStep;
+        match *stage {
+            EchoStage::Header => {
+                if buf.len() < 2 {
+                    return Ok(PartStep::NeedMore);
+                }
+                let tag_len = buf[0] as usize;
+                let body_len = buf[1] as usize;
+                if tag_len == 0xff {
+                    // Simulate a buggy zero-byte transition cycle without consuming bytes.
+                    return Ok(PartStep::Next(EchoStage::Header));
+                }
+                buf.advance(2);
+                ctx.check_length(buf, tag_len)?;
+                self.body_len = body_len;
+                Ok(PartStep::Next(EchoStage::Tag(tag_len)))
+            }
+            EchoStage::Tag(len) => {
+                if buf.len() < len {
+                    return Ok(PartStep::NeedMore);
+                }
+                partial.0 = String::from_utf8(buf.split_to(len).to_vec())?;
+                ctx.check_length(buf, self.body_len)?;
+                Ok(PartStep::Next(EchoStage::Body(self.body_len)))
+            }
+            EchoStage::Body(len) => {
+                if buf.len() < len {
+                    return Ok(PartStep::NeedMore);
+                }
+                partial.1 = buf.split_to(len).to_vec();
+                Ok(PartStep::Complete)
+            }
+        }
+    }
+
+    fn finish(&mut self, (tag, body): Self::Partial) -> Result<String, ProtocolError> {
+        Ok(format!("{tag}={}", String::from_utf8(body)?))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_stage_pipeline_filter_drives_real_sessions_and_enforces_bounds() {
+    let builder = Server::builder(|| {
+        supersocket::proto::PackagePartsFilter::new(MultiStageEcho::default())
+            .max_package_length(10)
+            .max_transitions(4)
+    })
+    .on_package(async |session, package| {
+        session.send(format!("{package}\r\n")).await?;
+        Ok(())
+    });
+    let (builder, mut reasons) = track_close_reasons(builder);
+    let (server, address) = start(builder);
+
+    // Client 1: fragmented + pipelined frames (including 0-byte body).
+    let mut client = Client::connect(address).await;
+    let wire = b"\x01\x03kabc\x02\x00hi";
+    for chunk in wire.chunks(2) {
+        client.send(chunk).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(client.line().await, "k=abc");
+    assert_eq!(client.line().await, "hi=");
+    drop(client);
+    assert_eq!(next_reason(&mut reasons).await, CloseReason::RemoteClosed);
+
+    // Client 2: triggers zero-progress stage cycle -> closed with ProtocolError.
+    let mut stalled = Client::connect(address).await;
+    stalled.send(b"\xff\x00").await;
+    stalled.expect_closed().await;
+    assert_eq!(next_reason(&mut reasons).await, CloseReason::ProtocolError);
+
+    // Client 3: exceeds max_package_length(10) across stages -> closed with ProtocolError.
+    let mut oversized = Client::connect(address).await;
+    oversized.send(b"\x04\x05tag!12345").await;
+    oversized.expect_closed().await;
+    assert_eq!(next_reason(&mut reasons).await, CloseReason::ProtocolError);
+
+    server.shutdown().await;
+}

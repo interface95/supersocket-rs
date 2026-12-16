@@ -9,6 +9,13 @@ The first release.
 
 ### Server (`supersocket-server`, `supersocket-proto`, `supersocket-connection`)
 
+- Read the first recorded close reason through `Session::close_reason` and server state
+  through `ServerInfo::status`. Capture request metadata for errors with `on_error_with_context`.
+- Register asynchronous startup and shutdown callbacks. `start_async` waits for startup
+  callbacks and concurrent shutdown callers share the same cleanup.
+- `listener_factory_with` supplies final server options and listener-specific I/O settings.
+- Command filters can pair per-invocation context with a result. Multi-stage filters can
+  share a partial package across reads and advance through bounded decoding steps.
 - `FilterFactory` and `Server::builder_with_context` can select a filter using connection
   metadata and session state. Replacement filters receive the same state on protocol switches.
 - `ConnectionFactory` supplies independent reader and writer halves after stream setup.
@@ -85,6 +92,8 @@ The first release.
 
 ### UDP (`supersocket-udp`, feature `udp`)
 
+- Opt in to separate outbound datagrams with `preserve_datagram_boundaries`. Custom
+  routing can await a lookup before selecting the session key.
 - `UdpListener::expose_key` optionally forwards the routing key to the connection metadata.
 - `listen_udp` registers a `UdpListenerFactory` for deferred binding.
 - `UdpListener` serves datagrams as sessions, keyed by a `SessionKey`, by default the peer's
@@ -113,6 +122,8 @@ The first release.
 
 ### HTTP (`supersocket-http`, feature `http`)
 
+- Start a streaming response with an explicit end and prepare an SSE writer
+  independently from sending its initial headers.
 - `HttpFilter` cuts connections into `HttpRequest`s with keep-alive and chunked bodies, and
   rejects requests with ambiguous body framing (RFC 9112); `HttpResponse` with
   `HttpSessionExt::respond`, which also tells HTTP/1.0 clients when a connection is kept; and
@@ -129,6 +140,8 @@ The first release.
 
 ### Client (`supersocket-client`)
 
+- Inspect client termination causes, bind an outbound encoder to a reusable sender
+  and exchange plain UDP datagrams through `UdpClient`.
 - `ClientBuilder::transport` selects a custom opener before the connector layers.
   Combining it with `proxy` fails before dialing.
 - `EasyClient` with reusable builders and connector chains: TCP, TLS, HTTP CONNECT, SOCKS4 and
@@ -154,6 +167,8 @@ The first release.
 
 ### WebSocket (`supersocket-websocket`)
 
+- Register listener factories, inspect server status and apply filters per command.
+- Negotiate custom extensions and attach already upgraded transports.
 - The builder accepts custom connection setup, session storage and message scheduling.
   Control frames and incomplete fragments bypass application scheduling.
 - Server and client for RFC 6455 on the same core: subprotocols, handshake validation with
