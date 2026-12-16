@@ -19,7 +19,7 @@ tls = ["supersocket-server/tls", "supersocket-client?/tls", "supersocket-websock
 ## Loading `ServerOptions` from TOML or JSON files with environment overrides.
 config = ["supersocket-server/config"]
 ## TCP and UDP clients, plus the WebSocket client with `websocket`.
-client = ["dep:supersocket-client", "supersocket-websocket?/client", "supersocket-kcp?/client"]
+client = ["dep:supersocket-client", "supersocket-websocket?/client", "supersocket-kcp?/client", "supersocket-quic?/client"]
 ## HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 proxy = ["client", "supersocket-client/proxy"]
 ## The WebSocket server, and with `client` the WebSocket client.
@@ -36,6 +36,8 @@ json = ["supersocket-server/json", "supersocket-websocket?/json"]
 udp = ["dep:supersocket-udp"]
 ## Reliable KCP streams over UDP, with an optional SuperSocket handshake.
 kcp = ["dep:supersocket-kcp"]
+## Multiplexed QUIC streams over UDP through quinn and rustls.
+quic = ["dep:supersocket-quic"]
 ## HTTP/1.1 in the `http` module: a request filter, responses, keep-alive and Server-Sent Events.
 http = ["dep:supersocket-http"]
 
@@ -47,6 +49,7 @@ supersocket-client = { workspace = true, optional = true }
 supersocket-websocket = { workspace = true, optional = true }
 supersocket-udp = { workspace = true, optional = true }
 supersocket-kcp = { workspace = true, optional = true }
+supersocket-quic = { workspace = true, optional = true }
 supersocket-http = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -104,6 +107,14 @@ required-features = ["kcp"]
 name = "kcp_echo_client"
 required-features = ["kcp", "client"]
 
+[[example]]
+name = "quic_echo_server"
+required-features = ["quic"]
+
+[[example]]
+name = "quic_echo_client"
+required-features = ["quic", "client"]
+
 [[test]]
 name = "tls"
 required-features = ["tls"]
@@ -159,6 +170,14 @@ required-features = ["kcp", "client"]
 [[test]]
 name = "kcp_client"
 required-features = ["kcp", "client"]
+
+[[test]]
+name = "quic"
+required-features = ["quic"]
+
+[[test]]
+name = "quic_transport"
+required-features = ["quic", "client"]
 
 [lints]
 workspace = true

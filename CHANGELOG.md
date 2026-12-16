@@ -120,6 +120,23 @@ The first release.
 - `KcpConnector` opens KCP streams with the `client` feature. See the `kcp_echo_server`
   and `kcp_echo_client` examples.
 
+### QUIC (`supersocket-quic`, feature `quic`)
+
+- `listen_quic`, `QuicListenerFactory` and `QuicListener` serve QUIC over UDP with TLS 1.3
+  (`quinn` and `rustls`), turning each client-initiated bidirectional stream into a `Session`
+  and reporting `ListenAddr::Other("quic://...")`. `QuicServerConfig` supports PEM/DER
+  certificates, optional mutual TLS, ALPN, transport keep-alive/idle timeouts and bounded
+  handshake and pending-stream queues; active streams drain after `stop_accepting` and closing
+  waits up to `close_timeout` for final stream acknowledgements.
+- `QuicInfo` and `QuicInfoExt` (`session.quic_info()` and `connection_info.quic_info()`) expose
+  the QUIC connection ID, stream ID, negotiated ALPN protocol, SNI server name and peer
+  certificates, with `Session::is_secure` reporting `true`.
+- With the `client` feature, `QuicClientConfig` and `QuicConnector` open QUIC streams for
+  `EasyClient::builder(...).transport(...)`, and `QuicConnector::connect_connection` returns a
+  cloneable `QuicConnection` (`Connector`) that multiplexes multiple `EasyClient` streams over
+  a single QUIC connection without head-of-line blocking across streams. See the
+  `quic_echo_server` and `quic_echo_client` examples.
+
 ### HTTP (`supersocket-http`, feature `http`)
 
 - Start a streaming response with an explicit end and prepare an SSE writer

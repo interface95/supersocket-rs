@@ -62,6 +62,9 @@ async fn main() -> Result<(), supersocket::Error> {
   commands and middleware work over UDP too.
 - **KCP** provides reliable, ordered byte streams over UDP with standard KCP or the
   SuperSocket.Kcp hello handshake.
+- **QUIC**: encrypted, multiplexed streams over UDP via `quinn` and TLS 1.3 (`rustls`), where
+  each bidirectional stream becomes a session and multiple clients can share one connection
+  without head-of-line blocking across streams.
 - **HTTP/1.1**: a request filter with keep-alive and chunked bodies, responses, and Server-Sent
   Events, for services that speak HTTP next to their own protocol.
 - **Configuration** from TOML or JSON files with environment overrides, **tracing** for logs,
@@ -73,7 +76,7 @@ Until the first release, depend on the repository:
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # optional features: "tls", "config", "client", "proxy", "websocket", "deflate", "gzip", "codec", "json", "udp", "kcp", "http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # optional features: "tls", "config", "client", "proxy", "websocket", "deflate", "gzip", "codec", "json", "udp", "kcp", "quic", "http"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -95,6 +98,8 @@ cargo run --example websocket_client --features websocket,client   # with websoc
 cargo run --example udp_echo_server --features udp     # nc -u 127.0.0.1 4040
 cargo run --example kcp_echo_server --features kcp
 cargo run --example kcp_echo_client --features kcp,client  # with kcp_echo_server running
+cargo run --example quic_echo_server --features quic
+cargo run --example quic_echo_client --features quic,client  # with quic_echo_server running
 cargo run --example http_server --features http        # curl -N http://127.0.0.1:8080/events
 cargo run --example switch_protocol    # the first line chooses TEXT or BINARY
 cargo run --example stdio_server       # commands on standard input and output
@@ -848,6 +853,77 @@ server.shutdown().await;
 - The listener limits pending sessions to 64 by default. A busy route can drop a datagram
   before KCP acknowledges it. Active streams keep receiving after `stop_accepting()`.
   A peer silent for three keep-alive intervals expires (90 seconds by default).
+
+### QUIC
+
+Enable `quic` for the server and add `client` for `QuicConnector` and `QuicConnection`. The
+prelude includes `QuicServerBuilderExt`, whose `.listen_quic(address, config)` registers a
+`QuicListenerFactory` and reports `ListenAddr::Other("quic://...")` from `start()`. Pass a
+pre-bound `QuicListener` (`bind`, `from_socket`, `from_std_socket`) to `.listener(...)` when you
+need `local_addr()` before startup. QUIC runs over UDP, so it can share a port number with TCP.
+
+```rust
+use supersocket::{
+    prelude::*,
+    quic::{QuicClientConfig, QuicConnector, QuicServerConfig},
+};
+
+let server_config = QuicServerConfig::new("cert.pem", "key.pem").alpn_protocols(["echo"]);
+let server = Server::builder(LineFilter::default)
+    .listen_quic("0.0.0.0:4433", server_config)
+    .on_package(async |session, package| {
+        session.send(format!("{}\r\n", package.text)).await?;
+        Ok(())
+    })
+    .build()?;
+server.start()?;
+
+let client_config = QuicClientConfig::new().alpn_protocols(["echo"]); // Mozilla roots
+let connection = QuicConnector::new(client_config)
+    .connect_connection("example.com:4433")
+    .await?;
+
+let mut first = EasyClient::builder(LineFilter::default)
+    .transport(connection.clone())
+    .connect("example.com:4433")
+    .await?;
+let second = EasyClient::builder(LineFilter::default)
+    .transport(connection)
+    .connect("example.com:4433")
+    .await?;
+first.send("hello\r\n").await?;
+let reply = first.receive().await?;
+first.close().await;
+second.close().await;
+server.shutdown().await;
+```
+
+- Each client-initiated bidirectional QUIC stream becomes a `Session`. As required by QUIC
+  (RFC 9000), the server observes a new stream once the client sends its first bytes (or `FIN`)
+  on it. Use the same application framing on both ends. `QuicServerConfig` bounds handshake and
+  stream admission with `max_concurrent_handshakes` and `max_pending_streams`.
+- Pass `QuicConnector::new(config)` directly to `EasyClient::builder(...).transport(...)` to
+  open a connection and stream in one step; `.server_name(...)` overrides the TLS server name
+  when dialing an IP address and `.local_addr(...)` selects the local UDP bind address. Call
+  `connect_connection(target)` for a cloneable `QuicConnection` (which also implements
+  `Connector`) so multiple `EasyClient` instances can open multiplexed bidirectional streams
+  over one QUIC connection and TLS 1.3 session without head-of-line blocking across streams.
+- Every connection is encrypted and authenticated with TLS 1.3 (`quinn`, `rustls` and `ring`).
+  Build `QuicServerConfig` with `new(cert, key)`, `from_der`, `with_rustls` or `with_quinn`,
+  and enable mutual TLS with `.client_ca(path)` and `.client_auth_optional(bool)`. Build
+  `QuicClientConfig` with `new()` (Mozilla roots), `with_root_certificates`, `from_pem_ca`,
+  `from_der_ca`, `with_rustls` or `with_quinn`. Both configs tune `handshake_timeout` and, unless
+  a pre-built `quinn` config is supplied via `with_quinn`, `alpn_protocols`, `max_idle_timeout`,
+  `keep_alive_interval` and `max_concurrent_bidi_streams`. Sessions report
+  `session.is_secure() == true`, and `QuicInfoExt`
+  (`session.quic_info()` and `connection_info.quic_info()`) exposes `QuicInfo`:
+  `connection_id()`, `stream_id()`, `alpn_protocol()`, `server_name()` and
+  `peer_certificates()`.
+- Shutting down a session or client finishes the QUIC send stream and waits up to
+  `close_timeout` for the peer to acknowledge the final bytes before closing; aborted or
+  timed-out streams reset the send stream instead of emitting a clean `FIN`. Calling
+  `stop_accepting()` stops accepting new QUIC handshakes and stops admitting new streams while
+  active stream sessions continue running.
 
 ### HTTP
 

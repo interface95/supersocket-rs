@@ -21,6 +21,7 @@ supersocket-server = { path = "crates/supersocket-server", version = "0.1.0" }
 supersocket-websocket = { path = "crates/supersocket-websocket", version = "0.1.0" }
 supersocket-udp = { path = "crates/supersocket-udp", version = "0.1.0" }
 supersocket-kcp = { path = "crates/supersocket-kcp", version = "0.1.0" }
+supersocket-quic = { path = "crates/supersocket-quic", version = "0.1.0" }
 supersocket-http = { path = "crates/supersocket-http", version = "0.1.0" }
 
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
@@ -28,6 +29,8 @@ awhile = { version = "0.9", default-features = false }
 bytes = "1.10"
 kcp-core = "0.3.1"
 memchr = "2.7"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 socket2 = "0.6"

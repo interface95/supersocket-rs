@@ -49,6 +49,7 @@ async fn main() -> Result<(), supersocket::Error> {
   让另一个协议接管。
 - **UDP**：一个监听器把数据报按发送方分成会话，过滤器、命令和中间件在 UDP 上照常工作。
 - **KCP** 在 UDP 上提供可靠有序的字节流，支持标准 KCP 和 SuperSocket.Kcp 的 Hello 握手。
+- **QUIC**：基于 `quinn` 和 TLS 1.3（`rustls`）在 UDP 上提供加密的多路复用字节流，每条双向流成为一个会话，多个客户端可以共用同一条连接而不会跨流队头阻塞。
 - **HTTP/1.1**：请求过滤器支持 keep-alive 和分块正文，附带响应类型和 Server-Sent Events，适合在自己的协议之外再提供 HTTP 接口。
 - **配置**可以从 TOML 或 JSON 文件读取，并用环境变量覆盖；日志用 **tracing**；收到 Ctrl+C 或 SIGTERM 时优雅关闭。
 
@@ -58,7 +59,7 @@ async fn main() -> Result<(), supersocket::Error> {
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"json"、"udp"、"kcp"、"http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"json"、"udp"、"kcp"、"quic"、"http"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -80,6 +81,8 @@ cargo run --example websocket_client --features websocket,client   # 先运行 w
 cargo run --example udp_echo_server --features udp     # nc -u 127.0.0.1 4040
 cargo run --example kcp_echo_server --features kcp
 cargo run --example kcp_echo_client --features kcp,client  # 先运行 kcp_echo_server
+cargo run --example quic_echo_server --features quic
+cargo run --example quic_echo_client --features quic,client  # 先运行 quic_echo_server
 cargo run --example http_server --features http        # curl -N http://127.0.0.1:8080/events
 cargo run --example switch_protocol    # 第一行选择 TEXT 或 BINARY
 cargo run --example stdio_server       # 在标准输入输出上跑命令
@@ -757,6 +760,67 @@ server.shutdown().await;
   关闭时请用 `close_timeout` 为未确认的数据留出时间。
 - 监听器默认最多缓存 64 个待接入会话。单个会话繁忙时，接收任务可在 KCP 确认前丢弃数据报。
   `stop_accepting()` 后已有会话继续收发。连续三个保活周期没有收到对端数据时会断开，默认共 90 秒。
+
+### QUIC
+
+服务端开启 `quic`，客户端再开启 `client` 即可使用 `QuicConnector` 和 `QuicConnection`。`prelude` 导出
+`QuicServerBuilderExt`，通过 `.listen_quic(address, config)` 注册 `QuicListenerFactory`，`start()` 会报告
+`ListenAddr::Other("quic://...")`。需要在启动前读取 `local_addr()` 时，可把预先绑定的 `QuicListener`（`bind`、
+`from_socket`、`from_std_socket`）传给 `.listener(...)`。QUIC 使用 UDP，可以与 TCP 共用同一个端口号。
+
+```rust
+use supersocket::{
+    prelude::*,
+    quic::{QuicClientConfig, QuicConnector, QuicServerConfig},
+};
+
+let server_config = QuicServerConfig::new("cert.pem", "key.pem").alpn_protocols(["echo"]);
+let server = Server::builder(LineFilter::default)
+    .listen_quic("0.0.0.0:4433", server_config)
+    .on_package(async |session, package| {
+        session.send(format!("{}\r\n", package.text)).await?;
+        Ok(())
+    })
+    .build()?;
+server.start()?;
+
+let client_config = QuicClientConfig::new().alpn_protocols(["echo"]); // 默认用 Mozilla 根证书校验
+let connection = QuicConnector::new(client_config)
+    .connect_connection("example.com:4433")
+    .await?;
+
+let mut first = EasyClient::builder(LineFilter::default)
+    .transport(connection.clone())
+    .connect("example.com:4433")
+    .await?;
+let second = EasyClient::builder(LineFilter::default)
+    .transport(connection)
+    .connect("example.com:4433")
+    .await?;
+first.send("hello\r\n").await?;
+let reply = first.receive().await?;
+first.close().await;
+second.close().await;
+server.shutdown().await;
+```
+
+- 客户端发起的每条 QUIC 双向流都会成为一个 `Session`。按 QUIC（RFC 9000）规范，客户端在流上发出首批字节（或 `FIN`）后，
+  服务端才会感知到这条新流。两端需要使用一致的业务分帧规则。`QuicServerConfig` 通过
+  `max_concurrent_handshakes` 和 `max_pending_streams` 限制握手与待接入流的队列上限。
+- 把 `QuicConnector::new(config)` 直接传给 `EasyClient::builder(...).transport(...)` 可一步建立连接并打开双向流；
+  按 IP 地址拨号时用 `.server_name(...)` 指定校验用的 TLS 域名，用 `.local_addr(...)` 选择本地绑定的 UDP 地址。
+  调用 `connect_connection(target)` 则返回可克隆的 `QuicConnection`（同样实现了 `Connector`），让多个 `EasyClient`
+  实例在同一条 QUIC 连接和 TLS 1.3 会话上多路复用各自的双向流，避免跨流的队头阻塞。
+- 所有连接均通过 TLS 1.3（`quinn`、`rustls` 与 `ring`）加密和认证。`QuicServerConfig` 可由 `new(cert, key)`、
+  `from_der`、`with_rustls` 或 `with_quinn` 创建，并用 `.client_ca(path)` 和 `.client_auth_optional(bool)` 配置双向 TLS。
+  `QuicClientConfig` 支持 `new()`（Mozilla 根证书）、`with_root_certificates`、`from_pem_ca`、`from_der_ca`、
+  `with_rustls` 和 `with_quinn`。两端配置均可调整 `handshake_timeout`，在未使用 `with_quinn` 直接传入
+  `quinn` 配置时还可设置 `alpn_protocols`、`max_idle_timeout`、`keep_alive_interval` 和
+  `max_concurrent_bidi_streams`。会话的 `session.is_secure()` 返回 `true`，通过 `QuicInfoExt`
+  （`session.quic_info()` 与 `connection_info.quic_info()`）可读取 `QuicInfo` 的 `connection_id()`、`stream_id()`、
+  `alpn_protocol()`、`server_name()` 和 `peer_certificates()`。
+- 关闭会话或客户端时会结束 QUIC 发送流，并在关闭前最多等待 `close_timeout` 让对端确认最后的数据；中途异常终止或超时的流会发送
+  重置帧而非正常结束标志。调用 `stop_accepting()` 后不再接受新的 QUIC 握手，也不再放行新流，已建立的流会话继续运行。
 
 ### HTTP
 
