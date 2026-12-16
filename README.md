@@ -267,7 +267,7 @@ buffers back to thread-local pools.
 |---|---|
 | `supersocket` | Facade crate: re-exports, `prelude`, feature forwarding, examples, and integration tests |
 | `supersocket-proto` | `PipelineFilter` trait, built-in filters including `PackagePartsFilter`, `TextPackage` / `CommandPackage`, `PackageEncoder`, `ProtocolError` (**no `tokio` dependency by default**; optional `codec` feature pulls in `tokio-util`) |
-| `supersocket-connection` | Shared server/client I/O core: `PackageReader`, `SendQueue`, `send_fmt!`, `catch_panic`, `Rewind`, gzip |
+| `supersocket-connection` | Shared server/client I/O core: `PackageReader`, `SendQueue` / `QueueWriter`, `Rewind`, `send_fmt!`, `catch_panic`, gzip |
 | `supersocket-server` | `Server` / `ServerBuilder`, `Session`, `Commands`, `Middleware`, `StreamLayer`, PROXY protocol, TLS, `ServerOptions`, `Bootstrap` / `ServerHost` |
 | `supersocket-client` | `EasyClient`, `UdpClient`, `Connector` / `ConnectorChain`, proxy connectors, `TypedClientSender` |
 | `supersocket-macros` | `#[command]` procedural macro for attribute-based command discovery (`command-discovery` feature) |
@@ -888,6 +888,50 @@ tokio::spawn(async move {
 });
 ```
 
+`session.detach()` builds on the low-level detach primitives in `supersocket::connection`
+(`supersocket-connection`), which you can also use directly when writing a custom connection loop
+or protocol-switching client:
+
+- `SendQueue::seal()` rejects new sends and wakes senders waiting for buffer space while letting
+  an already-admitted encoder finish and keeping the writer running until `close()` or `detach()`.
+- `SendQueue::detach()` stops accepting new sends like `close()`, wakes the writer and waiting
+  senders, drains queued batches, and leaves the underlying `AsyncWrite` transport open (skipping
+  `poll_shutdown`).
+- Drive draining with `SendQueue::writer(write_half, send_timeout)` (`QueueWriter::poll_drain` or
+  `QueueWriter::finish().await`), then call `QueueWriter::into_inner()` to recover `Option<W>`
+  (`None` if a write, flush, timeout, or shutdown error already dropped it). Use `writer(...)`
+  rather than `run_writer(...)` when you need the transport back.
+- `PackageReader::into_parts()` returns `(reader, buffered)` containing the underlying `AsyncRead`
+  and any bytes already read from the socket but not yet consumed by the filter.
+- `Rewind::new(buffered.freeze(), stream)` places those unconsumed bytes back in front of the
+  stream (releasing the prefix buffer as soon as it is empty or consumed) while forwarding writes
+  directly to the underlying stream.
+
+```rust
+use supersocket::{
+    connection::{PackageReader, ReadOptions, Rewind, SendQueue},
+    prelude::*,
+};
+
+let (read_half, write_half) = tokio::io::split(stream);
+let reader = PackageReader::new(
+    read_half,
+    Box::new(LineFilter::default()),
+    ReadOptions::default(),
+);
+let queue = SendQueue::new(64 * 1024);
+let mut writer = queue.writer(write_half, None);
+
+// Drain queued replies without shutting down the transport, then recover both halves.
+queue.detach();
+writer.finish().await?;
+let (read_half, buffered) = reader.into_parts();
+let Some(write_half) = writer.into_inner() else {
+    return Ok(());
+};
+let stream = Rewind::new(buffered.freeze(), read_half.unsplit(write_half));
+```
+
 #### Stream Layers and Per-Listener Setup
 
 A `StreamLayer` wraps every connection after the TLS handshake (like SuperSocket's
@@ -1355,7 +1399,11 @@ custom socket options on your opener directly.
 SuperSocket's `SuperSocket.Client.Proxy`: `ProxyConnector` runs `validate_target`, opens the
 connection to the proxy via `create_default_connector`, and delegates the handshake to
 `connect_proxy` over a `ProxyConnection` (which reuses pipeline filters, `next_filter`,
-`receive_step`, and `detach()` while preserving any bytes already read past the proxy reply).
+`receive_step`, and `detach()`, built on `supersocket::connection`'s `PackageReader::into_parts()`
+and `Rewind` to preserve any bytes already read past the proxy reply). `EasyClient` itself does
+not expose a `detach()` method; for client-side connection handover outside a proxy handshake,
+use the `supersocket::connection` detach primitives shown in
+[External Connections and Protocol Handover](#external-connections-and-protocol-handover).
 
 A `ClientBuilder` is cloneable and reusable for reconnect loops or connection pools; a fresh
 pipeline filter is created for each connection.
