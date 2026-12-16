@@ -22,6 +22,8 @@
 //! # }
 //! ```
 
+#[cfg(feature = "config")]
+mod bootstrap;
 mod command;
 #[cfg(feature = "config")]
 mod config;
@@ -47,12 +49,14 @@ mod session;
 #[cfg(feature = "tls")]
 mod tls;
 
+#[cfg(feature = "config")]
+pub use bootstrap::{Bootstrap, BootstrapError, HostedServer, ServerHost};
 pub use command::{
     AsyncCommand, AsyncCommandExt, CommandContext, CommandContextFilter, CommandFilter, Commands,
     ContextFiltered, Filtered, FnContextFilter, KeyedPackage,
 };
 #[cfg(feature = "config")]
-pub use config::ConfigError;
+pub use config::{ConfigError, ServerConfig};
 pub use connection_factory::{ConnectionFactory, ConnectionParts, ListenerSetup};
 pub use error::{BoxError, Error, HandlerResult};
 pub use extensions::Extensions;

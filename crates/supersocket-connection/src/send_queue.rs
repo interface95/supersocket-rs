@@ -15,7 +15,8 @@ use std::{
 use bytes::BytesMut;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::Notify,
+    sync::{Notify, watch},
+    time::Instant,
 };
 
 /// Data waiting to be sent on a connection.
@@ -41,13 +42,19 @@ use tokio::{
 /// # Ok(())
 /// # }
 /// ```
-pub struct SendQueue {
+pub struct SendQueue<T = ()> {
     state: Mutex<State>,
     /// Closing or handing over from inside an encoder must not lock the queue again.
     status: AtomicU8,
     data_available: Notify,
     drained: Notify,
     limit: usize,
+    live: Option<Box<LiveLimits<T>>>,
+}
+
+struct LiveLimits<T> {
+    options: watch::Receiver<T>,
+    limits: fn(&T) -> (usize, Option<Duration>),
 }
 
 #[derive(Default)]
@@ -105,6 +112,7 @@ impl SendQueue {
             data_available: Notify::new(),
             drained: Notify::new(),
             limit,
+            live: None,
         }
     }
 
@@ -119,6 +127,36 @@ impl SendQueue {
             ends: Vec::new(),
         }));
         queue
+    }
+
+    /// Uses the latest watched buffer limit for each enqueue and timeout for each batch,
+    /// including partially written batches. A changed timeout is relative to the original
+    /// write start. If the channel closes, the last settings remain in effect.
+    /// Without a receiver the original limit and the writer's timeout apply.
+    pub fn with_limits<T: Clone>(
+        self,
+        options: Option<watch::Receiver<T>>,
+        limits: fn(&T) -> (usize, Option<Duration>),
+    ) -> SendQueue<T> {
+        SendQueue {
+            state: self.state,
+            status: self.status,
+            data_available: self.data_available,
+            drained: self.drained,
+            limit: self.limit,
+            live: options.map(|options| Box::new(LiveLimits { options, limits })),
+        }
+    }
+}
+
+impl<T: Clone> SendQueue<T> {
+    fn buffer_limit(&self) -> usize {
+        let Some(live) = &self.live else {
+            return self.limit;
+        };
+
+        let snapshot = live.options.borrow().clone();
+        (live.limits)(&snapshot).0
     }
 
     /// Queues `data`. Waits while the limit is reached, and fails with
@@ -197,10 +235,10 @@ impl SendQueue {
         Ok(())
     }
 
-    fn is_full(&self, state: &State) -> bool {
+    fn is_full(state: &State, limit: usize) -> bool {
         // A peer that stopped reading leaves a batch in flight for good.
         let waiting = state.pending.len() + state.in_flight;
-        waiting != 0 && waiting >= self.limit
+        waiting != 0 && waiting >= limit
     }
 
     /// Runs `write` on the send buffer when there is room, taking it out of `write`; `Ok(false)`
@@ -211,20 +249,21 @@ impl SendQueue {
         &self,
         write: &mut Option<impl FnOnce(&mut BytesMut) -> Result<(), E>>,
     ) -> Result<bool, E> {
+        let limit = self.buffer_limit();
         let mut state = self.state.lock().unwrap();
         self.check_open()?;
-        if self.is_full(&state) {
+        if Self::is_full(&state, limit) {
             return Ok(false);
         }
         if state.pending.capacity() == 0 {
-            state.pending.reserve(BATCH_CAPACITY.min(self.limit));
+            state.pending.reserve(BATCH_CAPACITY.min(limit));
         }
         let before = state.pending.len();
         let write = write.take().expect("the writer is used once");
         let result = if state.packets.is_some() {
             // Isolate the encoder so it cannot alter earlier packets even on failure.
             if before != 0 && before == state.pending.capacity() {
-                state.pending.reserve(BATCH_CAPACITY.min(self.limit));
+                state.pending.reserve(BATCH_CAPACITY.min(limit));
             }
             let mut packet = state.pending.split_off(before);
             let result = catch_unwind(AssertUnwindSafe(|| write(&mut packet)));
@@ -263,13 +302,14 @@ impl SendQueue {
 
     /// Queues `parts` when there is room; `Ok(false)` means the limit is reached.
     fn enqueue(&self, parts: &[&[u8]]) -> io::Result<bool> {
+        let limit = self.buffer_limit();
         let mut state = self.state.lock().unwrap();
         self.check_open()?;
         let size: usize = parts.iter().map(|part| part.len()).sum();
         if let Some(packets) = &state.packets {
             packets.check(size)?;
         }
-        if self.is_full(&state) {
+        if Self::is_full(&state, limit) {
             return Ok(false);
         }
         if size == 0 {
@@ -285,9 +325,7 @@ impl SendQueue {
             // The writer took the previous batch, so this starts a new one. Give it room for a
             // batch of small messages at once instead of growing a few bytes at a time; the
             // buffer is freed again once written.
-            state
-                .pending
-                .reserve(size.max(BATCH_CAPACITY.min(self.limit)));
+            state.pending.reserve(size.max(BATCH_CAPACITY.min(limit)));
         } else {
             state.pending.reserve(size);
         }
@@ -405,12 +443,18 @@ impl SendQueue {
         mut writer: W,
         send_timeout: Option<Duration>,
     ) -> io::Result<()> {
+        let mut options = self.live.as_ref().map(|live| live.options.clone());
         loop {
             let (chunk, wake_senders) = {
                 let mut state = self.state.lock().unwrap();
-                let was_full = self.is_full(&state);
+
+                // A limit change can race a batch finishing, so live queues also wake
+                // senders that observed a different limit while the batch was in flight.
+                let completed = state.in_flight != 0;
+                let was_full = Self::is_full(&state, self.limit);
                 state.in_flight = 0;
-                let wake_senders = was_full && !self.is_full(&state);
+                let wake_senders = (completed && options.is_some())
+                    || (was_full && !Self::is_full(&state, self.limit));
                 if state.pending.is_empty() {
                     if self.is_closed() {
                         break;
@@ -460,11 +504,28 @@ impl SendQueue {
                 }
                 Pin::new(&mut writer).poll_flush(cx)
             });
-            let written = match send_timeout {
-                Some(limit) => tokio::time::timeout(limit, write)
-                    .await
-                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
-                None => write.await,
+            let written = if let (Some(live), Some(options)) = (&self.live, &mut options) {
+                let started = Instant::now();
+                let mut write = std::pin::pin!(write);
+                let mut timeout = std::pin::pin!(self.wait_timeout(started, options, live.limits));
+                poll_fn(|cx| {
+                    if let Poll::Ready(output) = write.as_mut().poll(cx) {
+                        return Poll::Ready(output);
+                    }
+
+                    timeout
+                        .as_mut()
+                        .poll(cx)
+                        .map(|()| Err(io::ErrorKind::TimedOut.into()))
+                })
+                .await
+            } else {
+                match send_timeout {
+                    Some(limit) => tokio::time::timeout(limit, write)
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                    None => write.await,
+                }
             };
             if let Err(error) = written {
                 self.close();
@@ -479,9 +540,43 @@ impl SendQueue {
         }
         writer.shutdown().await
     }
+
+    // Poll only while the current write is stalled. The write future and its partial
+    // progress survive every policy change. No watch guard crosses an await or wake.
+    async fn wait_timeout(
+        &self,
+        started: Instant,
+        options: &mut watch::Receiver<T>,
+        limits: fn(&T) -> (usize, Option<Duration>),
+    ) {
+        loop {
+            let snapshot = options.borrow_and_update().clone();
+            let deadline = limits(&snapshot)
+                .1
+                .and_then(|limit| started.checked_add(limit));
+            self.drained.notify_waiters();
+
+            let changed = match deadline {
+                Some(end) if end <= Instant::now() => return,
+                Some(end) => {
+                    let Ok(result) = tokio::time::timeout_at(end, options.changed()).await else {
+                        return;
+                    };
+                    result
+                }
+                None => options.changed().await,
+            };
+            if changed.is_err() {
+                return match deadline {
+                    Some(end) => tokio::time::sleep_until(end).await,
+                    None => std::future::pending().await,
+                };
+            }
+        }
+    }
 }
 
-impl fmt::Debug for SendQueue {
+impl<T: Clone> fmt::Debug for SendQueue<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // An encoder may log this queue while it holds the lock.
         let mut queue = f.debug_struct("SendQueue");
@@ -495,7 +590,7 @@ impl fmt::Debug for SendQueue {
 
         queue
             .field("closed", &self.is_closed())
-            .field("limit", &self.limit)
+            .field("limit", &self.buffer_limit())
             .finish()
     }
 }
@@ -507,6 +602,87 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn changing_send_limits_preserves_partial_writes_and_wakes_senders() {
+        let (updates, limits) = watch::channel((1, Some(Duration::from_secs(2))));
+        let queue = Arc::new(SendQueue::new(1).with_limits(Some(limits), |limits| *limits));
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let task = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.run_writer(writer, None).await }
+        });
+        queue.send(b"abc").await.unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), b'a');
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let sending = tokio::spawn({
+            let queue = queue.clone();
+            async move {
+                let mut send = std::pin::pin!(queue.send_with::<io::Error>(|buf| {
+                    buf.extend_from_slice(b"d");
+                    Ok(())
+                }));
+                tokio::select! {
+                    biased;
+                    result = &mut send => panic!("send should be blocked: {result:?}"),
+                    () = std::future::ready(()) => blocked.send(()).unwrap(),
+                }
+
+                send.await.unwrap();
+            }
+        });
+        waiting.await.unwrap();
+
+        updates.send_replace((32, None));
+        tokio::time::timeout(Duration::from_secs(1), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        updates.send_replace((0, None));
+        assert_eq!(
+            queue.try_send(b"x").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        queue.close();
+
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(bytes, b"bcd");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_watch_keeps_its_last_timeout_even_when_disabled() {
+        for disable in [false, true] {
+            let (updates, limits) = watch::channel(Some(Duration::from_millis(25)));
+            let queue = SendQueue::new(1).with_limits(Some(limits), |timeout| (1, *timeout));
+            let (writer, mut reader) = tokio::io::duplex(1);
+            queue.send(b"ab").await.unwrap();
+            queue.close();
+            let mut writing = std::pin::pin!(queue.run_writer(writer, None));
+            tokio::select! {
+                biased;
+                result = &mut writing => panic!("write should be stalled: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+
+            if disable {
+                updates.send_replace(None);
+            }
+
+            drop(updates);
+            let result = tokio::time::timeout(Duration::from_millis(100), &mut writing).await;
+            if !disable {
+                assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+                continue;
+            }
+
+            assert!(result.is_err());
+            assert_eq!(reader.read_u8().await.unwrap(), b'a');
+            writing.await.unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), b'b');
+        }
+    }
 
     #[tokio::test]
     async fn admitted_final_encoder_can_close_the_queue_and_still_drain_its_message() {

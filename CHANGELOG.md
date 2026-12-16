@@ -41,6 +41,19 @@ The first release.
 - TLS listeners with client certificates and custom rustls configurations (feature `tls`);
   PROXY protocol v1 and v2; TCP keepalive and socket buffer sizes per listener.
 - Configuration from TOML or JSON files with environment overrides (feature `config`).
+  `Bootstrap` starts named instances from one file and returns a `ServerHost` for typed
+  session access, draining and shutdown of individual servers or the whole group. A failed
+  startup shuts down the instances already started.
+  `Bootstrap::load_default` reads `servers.json` from the working directory. Hosts watch JSON
+  and TOML files and support explicit `reload`. Runtime `add`,
+  `update` and `remove` operations save to the original file before returning. Use `update` to
+  change options, rename an instance or switch its registered type in one operation.
+  Updates and same-name reloads apply new read, scheduling, write and timeout settings to
+  existing connections while preserving their transport and handlers. Use
+  `ServerInfo::current_options` to read the latest committed settings.
+  Earlier instances drain automatically and share the current connection limit.
+  Use `HostedServer::draining` to access their sessions.
+  `get` and `servers` now return owned handles to keep lookups valid across updates.
 - Little work per package: the handling timeout only sets up a timer once a handler actually
   waits, serial handling does not touch the task set of concurrent handling, and a send batch
   starts with room for several small messages instead of growing a few bytes at a time.

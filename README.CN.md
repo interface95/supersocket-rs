@@ -73,6 +73,7 @@ cargo run --example custom_protocol
 cargo run --example live_chat
 cargo run --example tls_echo_server --features tls
 cargo run --example config_server --features config
+cargo run --example bootstrap --features config         # 按名称管理多个服务
 cargo run --example echo_client --features client     # 先运行 echo_server
 cargo run --example proxy_client --features proxy -- 127.0.0.1:1080 example.com:80
 cargo run --example websocket_echo_server --features websocket
@@ -887,6 +888,155 @@ SUPERSOCKET__LISTENERS__0__ADDRESS=127.0.0.1:4041 SUPERSOCKET__SEND_TIMEOUT=30s 
 ```rust
 let options = ServerOptions::load("supersocket.toml")?;
 Server::builder(LineFilter::default).options(options)
+```
+
+#### 从配置启动并管理服务
+
+启用 `config` 后，用 `Bootstrap::load_default()?` 读取当前工作目录的 [servers.json](servers.json)。
+也可以用 `Bootstrap::load("conf/servers.json")?` 或 `Bootstrap::load("servers.toml")?` 指定路径。
+下面的 JSON 和 [TOML 示例](servers.toml) 都让两个实例复用程序注册的 `echo` 工厂，各自有独立的端口和会话。
+
+```json
+{
+  "servers": [
+    {
+      "name": "first",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4040" }]
+    },
+    {
+      "name": "second",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4041" }]
+    }
+  ]
+}
+```
+
+```rust
+use supersocket::{prelude::*, shutdown_signal};
+
+let host = Bootstrap::load_default()?
+    .register("echo", || {
+        Server::builder(LineFilter::default).on_package(async |session, package| {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+    })
+    .start()
+    .await?;
+
+// 启动回调已执行完毕，主程序可以继续做其他工作。
+if let Some(first) = host.get("first") {
+    println!("{} {:?} sessions={}", first.status(), first.addresses(), first.session_count());
+}
+
+let signal = shutdown_signal().await;
+host.shutdown().await;
+signal?;
+```
+
+每项都要有唯一的 `name` 和已注册的 `server_type`，其余字段沿用 `ServerOptions`。
+文件中的选项会替换构建器上的选项，包括 TCP 和 Unix 监听地址。TOML 使用同样的 `servers` 数组。
+可以用 `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050` 覆盖第一个地址。
+所有实例先构建，再按配置顺序启动。如果启动失败，已启动的实例会在返回错误前关闭。
+
+服务运行期间请保留 `host`。用 `host.servers()` 枚举实例，或用 `host.get(name)` 按名称查询。
+单个实例和整个 `host` 都支持 `stop_accepting()`（保留现有会话）和 `shutdown().await`（等待关闭完成）。
+对上面的回显服务，`first.as_server::<TextPackage, ()>()` 返回原类型的服务引用，
+可以通过 `server.info().sessions()` 查找会话、主动发送消息或关闭连接。类型不匹配时返回 `None`。
+
+#### 热重载与动态增删改
+
+默认每秒检查一次文件内容，TOML 和 JSON 都支持热重载。启动时捕获的环境变量覆盖会在每次读取时重新应用。
+用 `.reload_interval(Duration::from_secs(5))` 调整间隔，或用 `.reload_interval(Duration::ZERO)`
+只保留手动重载。编辑 `servers` 数组即可增加、修改或删除实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
+
+- 文件重载按名称匹配实例。修改同名服务后，已有连接会使用新的运行时设置，无需重连。
+  旧实例停止接收新连接，最后一条连接结束后自动关闭。仅调整顺序不会替换实例。
+- 在文件里删除服务会关闭它的所有连接。直接修改文件中的名称会被视为删除旧服务并新增服务。
+  需要保留连接时，请用 `host.update` 重命名。
+- 新旧连接共用 `max_connections` 额度。调低上限不会踢掉已有客户端。连接数降到新上限以下后，
+  等待名额的连接才会开始处理。
+- 新服务全部就绪后才接收连接。启动回调应避免等待新监听端口响应。文件无效、类型未注册或端口被占用时，
+  保持原服务运行。修正文件即可恢复，也可调用 `host.reload().await?` 重试同一份配置。
+- 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog` 或 TCP 套接字缓冲区大小需要先释放再绑定。
+  端口写为 `0` 时，替换实例会重新分配端口。
+
+`host.add`、`host.update` 和 `host.remove` 成功返回时，已按原格式将变更保存到启动时读取的文件，重启后仍然生效。
+写入时在同目录准备临时文件并原子替换，需有文件和目录写权限。启动或保存失败时，保留原有服务。
+运行时的环境变量覆盖值不会写回。JSON 保存时会重新排版。
+
+请在原 Tokio 运行时操作。同一份文件应由一个进程写入。若检测到外部修改，先用 `host.reload().await?` 加载有效配置再试。
+若修改与环境变量覆盖冲突，或删除导致按索引设置的环境变量改变其他服务，操作会被拒绝。并发修改返回 `BootstrapError::Busy` 时，
+请在本次更新完成后重试。`host.stop_accepting()` 和 `host.shutdown().await` 都会停止监听文件并禁止后续更新。
+
+`host.update` 按当前名称查找实例，把生效配置的副本交给闭包。可在一次调用中修改多个选项，也可通过
+`config.options.name` 重命名，或通过 `config.server_type` 切换到另一个已注册的类型。
+更新不会等待旧连接断开。配置不变时，直接返回原句柄并跳过文件写入。
+
+```rust
+let first = host.update("first", |config| {
+    config.options.max_connections = Some(200);
+    config.options.max_package_length = 8192;
+    config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
+}).await?;
+assert_eq!(first.options().max_connections, Some(200));
+```
+
+在会话回调里调用 `session.server().current_options()` 可取得最近一次成功生效的配置快照。
+需要新值时再次调用。`session.server().options()` 仍返回创建该实例时的配置。
+
+| 设置 | 对已有连接的影响 |
+|---|---|
+| `max_package_length`、`receive_buffer_size` | 新的读取设置用于后续读取。调小包长上限时，已开始解码的包可以按原上限完成，从下一个包开始使用新上限。 |
+| `package_handling`、`package_handling_timeout` | 新分发的包使用新策略。已开始的处理任务保留原期限。切换为串行时先等并发任务结束。 |
+| `idle_session_timeout`、`clear_idle_session_interval` | 可以在线启用、调整或取消空闲检查，空闲时长仍从最后一次收发计算。 |
+| `send_buffer_limit`、`send_timeout` | 排队发送和正在等待的写入也使用新限制。修改超时不会重发已写出的数据或重新开始计时。 |
+| `close_timeout` | 下次开始关闭会话时使用新期限。 |
+| 监听地址、套接字设置、TLS、握手超时、服务类型 | 只影响新连接。已有连接保留原来的传输、协议和处理函数。 |
+
+更新本身不会强制断线。如果客户端超过新包长上限或触发新超时，服务会按新规则处理并可能关闭该连接。
+
+用 `host.get(name)` 取得当前实例。`first.session_count()` 统计新旧实例的所有在线会话。
+`first.as_server::<TextPackage, ()>()` 只访问当前实例，`first.draining()` 可列出仍在处理旧连接或执行关闭回调的实例。
+如果需要立即停用旧协议或旧安全设置，可以逐个调用旧实例的 `shutdown().await`。
+对当前实例调用 `shutdown().await` 或删除该服务会关闭它的新旧连接。请在独立管理任务中执行这些操作，
+避免会话回调等待自身退出。
+
+也可以在运行时添加和删除实例。
+
+```rust
+let options = ServerOptions {
+    name: "third".into(),
+    listeners: vec![supersocket::ListenOptions::new("127.0.0.1:4042")],
+    ..ServerOptions::default()
+};
+let third = host.add("echo", options).await?;
+println!("{:?}", third.addresses());
+host.remove("third").await?;
+host.reload().await?;
+```
+
+在仓库根目录运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
+`status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
+用 `add "third" 127.0.0.1:4042` 和 `remove third` 增删并保存服务，用 `reload` 立即重载。
+下面的命令可逐行输入，依次修改第一个 TCP 监听地址、包长上限、连接上限，再取消连接上限并重命名。
+
+```text
+update "first" address 127.0.0.1:5050
+update "first" max_package_length 8192
+update "first" max_connections 200
+update "first" max_connections none
+update "first" name primary
+```
+
+`send "primary" hello` 会同时推送给改名前后连接的客户端。
+`drain`、`stop` 和 `quit` 只影响运行状态，不会删除文件中的配置。
+
+```sh
+cargo run --example bootstrap --features config
+cargo run --example bootstrap --features config -- servers.toml
 ```
 
 ## 性能

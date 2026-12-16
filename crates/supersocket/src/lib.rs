@@ -23,7 +23,8 @@
 //! # Features
 //!
 //! - `tls`: TLS through rustls, for listeners and, with `client`, for the client.
-//! - `config`: loading [`ServerOptions`] from TOML or JSON files with environment overrides.
+//! - `config`: load [`ServerOptions`] or manage named servers with `Bootstrap`, hot reload
+//!   and persistent runtime changes. The default file is `servers.json`. TOML is also supported.
 //! - `client`: the TCP and UDP clients, `EasyClient` and `UdpClient`, in the `client` module.
 //! - `proxy`: HTTP CONNECT, SOCKS4 and SOCKS5 proxy connectors for the client.
 //! - `websocket`: the WebSocket server in the `websocket` module, and with `client` the WebSocket
@@ -61,8 +62,6 @@ pub use supersocket_proto::{
 #[cfg(feature = "quic")]
 pub use supersocket_quic as quic;
 pub use supersocket_server as server;
-#[cfg(feature = "config")]
-pub use supersocket_server::ConfigError;
 #[cfg(feature = "gzip")]
 pub use supersocket_server::GzipLayer;
 pub use supersocket_server::{
@@ -73,6 +72,10 @@ pub use supersocket_server::{
     PackageHandler, PackageHandling, ProxyCommand, ProxyInfo, Server, ServerBuilder, ServerInfo,
     ServerOptions, ServerStatus, Session, SessionContainer, SessionState, SessionStatus, Stream,
     StreamLayer, TlsOptions, shutdown_signal,
+};
+#[cfg(feature = "config")]
+pub use supersocket_server::{
+    Bootstrap, BootstrapError, ConfigError, HostedServer, ServerConfig, ServerHost,
 };
 pub use supersocket_server::{
     ConnectionFactory, ConnectionParts, FilterContext, FilterFactory, ListenerSetup,
@@ -104,6 +107,8 @@ pub mod prelude {
     pub use supersocket_kcp::KcpServerBuilderExt;
     #[cfg(feature = "quic")]
     pub use supersocket_quic::QuicServerBuilderExt;
+    #[cfg(feature = "config")]
+    pub use supersocket_server::{Bootstrap, ServerConfig};
     #[cfg(feature = "udp")]
     pub use supersocket_udp::UdpServerBuilderExt;
 }

@@ -270,7 +270,7 @@ struct SessionInner<S> {
     closed: AtomicBool,
     /// Set by [`Session::detach`]: where to hand the connection over once the session is done.
     detaching: Mutex<Option<oneshot::Sender<Detached>>>,
-    send_queue: SendQueue,
+    send_queue: SendQueue<Arc<crate::ServerOptions>>,
     close_token: CancellationToken,
     close_reason: OnceLock<CloseReason>,
     extensions: Extensions,
@@ -327,7 +327,10 @@ impl<S: SessionState> Session<S> {
         let send_queue = match connection.datagram_limit {
             Some(size) => SendQueue::datagrams(limit, size.get() as usize),
             None => SendQueue::new(limit),
-        };
+        }
+        .with_limits(server.watch_options(), |options| {
+            (options.send_buffer_limit, options.send_timeout)
+        });
         Self {
             inner: Arc::new(SessionInner {
                 id,
@@ -852,6 +855,77 @@ mod tests {
 
     use super::*;
     use crate::Server;
+
+    #[cfg(feature = "config")]
+    #[tokio::test]
+    async fn an_existing_writer_observes_live_backpressure_and_timeout() {
+        use std::fs;
+
+        use supersocket_proto::TextPackage;
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        fs::write(
+            &path,
+            r#"{"servers":[{"name":"first","server_type":"echo","send_buffer_limit":1}]}"#,
+        )
+        .unwrap();
+        let (connected, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+        let host = crate::Bootstrap::load_with_env(&path, "APP", [])
+            .unwrap()
+            .reload_interval(Duration::ZERO)
+            .register("echo", move || {
+                let connected = connected.clone();
+                Server::builder(LineFilter::default).on_connected(move |session| {
+                    connected.send(session).unwrap();
+                    std::future::ready(())
+                })
+            })
+            .start()
+            .await
+            .unwrap();
+        let (mut peer, stream) = tokio::io::duplex(1);
+        host.get("first")
+            .unwrap()
+            .as_server::<TextPackage, ()>()
+            .unwrap()
+            .serve_connection(stream, ConnectionInfo::default())
+            .unwrap();
+        let wait = Duration::from_secs(2);
+        let session = timeout(wait, sessions.recv()).await.unwrap().unwrap();
+        session.send(b"blocked").await.unwrap();
+        assert_eq!(timeout(wait, peer.read_u8()).await.unwrap().unwrap(), b'b');
+        let mut sending = std::pin::pin!(session.send(b"also pending"));
+        assert!(
+            timeout(Duration::from_millis(10), &mut sending)
+                .await
+                .is_err()
+        );
+
+        host.update("first", |config| config.options.send_buffer_limit = 64)
+            .await
+            .unwrap();
+        session.try_send(b"more").unwrap();
+        timeout(wait, sending).await.unwrap().unwrap();
+
+        host.update("first", |config| config.options.send_buffer_limit = 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.try_send(b"x").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        host.update("first", |config| {
+            config.options.send_timeout = Some(Duration::from_millis(100));
+        })
+        .await
+        .unwrap();
+        timeout(wait, session.closed()).await.unwrap();
+        assert_eq!(session.close_reason(), Some(CloseReason::Timeout));
+        host.shutdown().await;
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]

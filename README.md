@@ -90,6 +90,7 @@ cargo run --example custom_protocol
 cargo run --example live_chat
 cargo run --example tls_echo_server --features tls
 cargo run --example config_server --features config
+cargo run --example bootstrap --features config         # manage several servers by name
 cargo run --example echo_client --features client     # with echo_server running
 cargo run --example proxy_client --features proxy -- 127.0.0.1:1080 example.com:80
 cargo run --example websocket_echo_server --features websocket
@@ -1001,6 +1002,174 @@ SUPERSOCKET__LISTENERS__0__ADDRESS=127.0.0.1:4041 SUPERSOCKET__SEND_TIMEOUT=30s 
 ```rust
 let options = ServerOptions::load("supersocket.toml")?;
 Server::builder(LineFilter::default).options(options)
+```
+
+#### Start and manage servers from a file
+
+With the `config` feature, `Bootstrap::load_default()?` reads [servers.json](servers.json)
+from the working directory. Pass a path with `Bootstrap::load("conf/servers.json")?` or
+`Bootstrap::load("servers.toml")?`. The [TOML example](servers.toml) and this JSON use the
+same registered `echo` factory twice. Each instance has its own port and sessions.
+
+```json
+{
+  "servers": [
+    {
+      "name": "first",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4040" }]
+    },
+    {
+      "name": "second",
+      "server_type": "echo",
+      "listeners": [{ "address": "127.0.0.1:4041" }]
+    }
+  ]
+}
+```
+
+```rust
+use supersocket::{prelude::*, shutdown_signal};
+
+let host = Bootstrap::load_default()?
+    .register("echo", || {
+        Server::builder(LineFilter::default).on_package(async |session, package| {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+    })
+    .start()
+    .await?;
+
+// Startup hooks have finished. The application can keep working.
+if let Some(first) = host.get("first") {
+    println!("{} {:?} sessions={}", first.status(), first.addresses(), first.session_count());
+}
+
+let signal = shutdown_signal().await;
+host.shutdown().await;
+signal?;
+```
+
+Each entry needs a unique `name` and a registered `server_type`. The other fields are
+`ServerOptions`. File options replace the builder's options, including TCP and Unix listeners.
+TOML uses the same `servers` array. Set `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050`
+to override the first address. All instances are built before any start, then started in file
+order. If startup fails, previously started instances shut down before the error returns.
+
+Keep `host` alive while serving. List instances with `host.servers()` or look one up by name
+with `host.get(name)`. Both an instance and the whole host support `stop_accepting()` to drain
+existing sessions and `shutdown().await` to wait for shutdown. For the echo server above,
+`first.as_server::<TextPackage, ()>()` gives you the typed server. Use `server.info().sessions()`
+to look up sessions, push messages or close connections. A type mismatch returns `None`.
+
+#### Hot reload and runtime changes
+
+The host checks file contents once a second by default, for both TOML and JSON. It reapplies
+the environment overrides captured at startup. Set `.reload_interval(Duration::from_secs(5))`
+to change the interval or `.reload_interval(Duration::ZERO)` for manual reloads only.
+Edit the `servers` array to add, update or remove instances. Use `servers = []` or `{"servers":[]}`
+to stop all instances while continuing to watch the file.
+
+- Reloads match instances by name. Existing connections pick up new runtime settings without
+  reconnecting.
+  The old instance stops accepting and shuts down after its last connection finishes.
+  Reordering entries keeps the same instances.
+- Removing a name from the file closes all its connections. Editing a name in the file counts as
+  removing the old service and adding a new one. Use `host.update` to rename without disconnecting.
+- Old and new connections share the same `max_connections` limit. Lowering it lets existing
+  connections continue. Waiting peers are admitted once the count falls below the new limit.
+- New listeners accept after all replacements are ready. Startup hooks should avoid waiting
+  for a reply from a new listener. Invalid files, unknown types and bind failures leave the
+  old servers running. Edit the file or call `host.reload().await?` to retry a rejected update.
+- A replacement can take over a fixed TCP address or Unix path. Changing the listener backlog
+  or TCP socket buffer sizes on that address requires releasing and rebinding it first.
+  Replacements using port zero receive a fresh port.
+
+Successful `host.add`, `host.update` and `host.remove` calls save changes to the original JSON or
+TOML file before returning. Atomic replacement uses a temporary file in the same
+directory and requires write access to both. Startup or save failures leave existing servers in
+place. Environment overrides stay out of the file. Saving JSON reformats the document.
+
+Run updates on the original Tokio runtime and use one writer per file. If an external edit is
+detected, load the valid file with `host.reload().await?` before retrying. Edits that conflict
+with an environment override and removals that shift an override onto another server are
+rejected. On `BootstrapError::Busy`, retry when the current update finishes. Both
+`host.stop_accepting()` and `host.shutdown().await` stop file watching and prevent further updates.
+
+`host.update` finds the instance by its current name and passes a copy of its effective settings
+to the closure. Change multiple options at once, rename it with `config.options.name` or switch
+to another registered type with `config.server_type`. The update returns without waiting for
+old clients to disconnect. A no-op returns the same handle and skips writing the file.
+
+```rust
+let first = host.update("first", |config| {
+    config.options.max_connections = Some(200);
+    config.options.max_package_length = 8192;
+    config.options.idle_session_timeout = Some(std::time::Duration::from_secs(300));
+}).await?;
+assert_eq!(first.options().max_connections, Some(200));
+```
+
+In a handler, call `session.server().current_options()` for a snapshot of the latest committed
+settings. Call it again to see later changes. `session.server().options()` returns the original
+settings of the instance that accepted the connection.
+
+| Setting | Effect on existing connections |
+|---|---|
+| `max_package_length`, `receive_buffer_size` | Subsequent reads use the new settings. A package already being decoded can finish under its original limit before a smaller limit takes effect. |
+| `package_handling`, `package_handling_timeout` | Newly dispatched packages use the new policy. Running handlers keep their deadlines. Switching to serial waits for concurrent handlers to finish. |
+| `idle_session_timeout`, `clear_idle_session_interval` | Enable, adjust or disable idle checks. Idle time still counts from the last send or receive. |
+| `send_buffer_limit`, `send_timeout` | Waiting sends and stalled writes observe the new limits. Timeout changes preserve partial writes and the original start time. |
+| `close_timeout` | The next shutdown of a session uses the new deadline. |
+| Listener address, socket settings, TLS, handshake timeout, registered type | Apply to new connections. Existing connections keep their transport, protocol and handlers. |
+
+An update does not force a disconnect. Exceeding a new package limit or timeout can still close
+the connection.
+
+Use `host.get(name)` for the current instance. Its `session_count()` includes all connected
+sessions. `first.as_server::<TextPackage, ()>()` accesses only the current instance. Use
+`first.draining()` to find older instances still serving clients or running shutdown hooks.
+To retire an old protocol or security setting immediately, call `shutdown().await` on each
+older instance. Shutting down the current instance or removing the service closes all its
+connections. Dispatch those operations to a management task so a session callback never waits
+for its own session to close.
+
+You can also add and remove instances at runtime.
+
+```rust
+let options = ServerOptions {
+    name: "third".into(),
+    listeners: vec![supersocket::ListenOptions::new("127.0.0.1:4042")],
+    ..ServerOptions::default()
+};
+let third = host.add("echo", options).await?;
+println!("{:?}", third.addresses());
+host.remove("third").await?;
+host.reload().await?;
+```
+
+Run the [console example](crates/supersocket/examples/bootstrap.rs) from the repository root, connect a client to port 4040,
+then type `status`, `send "first" hello`, `drain first` and `stop first` in the server console.
+Port 4041 still accepts connections. Type `quit` to shut down all instances.
+Try `add "third" 127.0.0.1:4042` and `remove third` to save changes, or `reload` to reload immediately.
+Enter these commands one at a time to change the first TCP address and package limit, set
+and clear a connection limit, and rename the instance.
+
+```text
+update "first" address 127.0.0.1:5050
+update "first" max_package_length 8192
+update "first" max_connections 200
+update "first" max_connections none
+update "first" name primary
+```
+
+`send "primary" hello` reaches clients that connected both before and after the rename.
+`drain`, `stop` and `quit` affect running instances only and leave their file entries intact.
+
+```sh
+cargo run --example bootstrap --features config
+cargo run --example bootstrap --features config -- servers.toml
 ```
 
 ## Performance

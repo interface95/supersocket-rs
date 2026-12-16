@@ -1,11 +1,12 @@
 use std::{
     any::{Any, TypeId},
+    borrow::Borrow,
     collections::HashMap,
     fmt,
     future::Future,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,7 @@ use supersocket_connection::{Stream, catch_panic, catch_panic_sync};
 use supersocket_proto::PipelineFilter;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -29,11 +30,23 @@ use crate::{
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
 };
 
+mod admission;
+#[cfg(feature = "config")]
+pub(crate) use admission::Admission;
+pub(crate) use admission::Permit;
+
+#[cfg(feature = "config")]
+mod hosted;
+#[cfg(feature = "config")]
+pub(crate) use hosted::SharedListeners;
+
 /// Information about a server, available to every session through [`Session::server`].
 pub struct ServerInfo<S = ()> {
     lifecycle: Mutex<Lifecycle>,
     accepting: CancellationToken,
-    options: ServerOptions,
+    options: Arc<ServerOptions>,
+    #[cfg(feature = "config")]
+    live: Option<watch::Sender<Arc<ServerOptions>>>,
     sessions: SessionContainer<S>,
     services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
@@ -56,9 +69,32 @@ impl<S> ServerInfo<S> {
         &self.options.name
     }
 
-    /// Options the server was built with.
+    /// Options this instance was built with, including its original listener settings.
+    /// Use [`current_options`](Self::current_options) for updated runtime settings.
     pub fn options(&self) -> &ServerOptions {
         &self.options
+    }
+
+    /// A snapshot of the latest committed options for this service. A retained snapshot
+    /// does not change. Call again to see later updates, including on an existing session.
+    /// Listener and handshake settings describe new connections and cannot change a
+    /// transport or protocol already negotiated. Standalone servers keep their initial options.
+    pub fn current_options(&self) -> Arc<ServerOptions> {
+        #[cfg(feature = "config")]
+        if let Some(live) = &self.live {
+            return live.borrow().clone();
+        }
+
+        self.options.clone()
+    }
+
+    pub(crate) fn watch_options(&self) -> Option<watch::Receiver<Arc<ServerOptions>>> {
+        #[cfg(feature = "config")]
+        if let Some(live) = &self.live {
+            return Some(live.subscribe());
+        }
+
+        None
     }
 
     /// The connected sessions.
@@ -483,9 +519,11 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
         self
     }
 
-    /// Runs after a successful start, in registration order. Listeners are already
-    /// active. Use [`Server::start_async`] to wait for these callbacks. Shutdown
-    /// cancels a pending startup callback. Panics are logged and isolated.
+    /// Runs in registration order after binding. Use [`Server::start_async`] to wait for these
+    /// callbacks. During initial startup the listeners already accept connections. When a host
+    /// adds or replaces instances, their listeners wait for all startup callbacks in that
+    /// update to complete. Avoid waiting for a response from those listeners in a callback.
+    /// Shutdown cancels a pending startup callback. Panics are logged and isolated.
     pub fn on_started<F, Fut>(mut self, callback: F) -> Self
     where
         F: Fn(Arc<ServerInfo<S>>) -> Fut + Send + Sync + 'static,
@@ -705,7 +743,9 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 info: Arc::new(ServerInfo {
                     lifecycle: Mutex::new(Lifecycle::Idle(self.listeners)),
                     accepting: CancellationToken::new(),
-                    options: self.options,
+                    options: Arc::new(self.options),
+                    #[cfg(feature = "config")]
+                    live: None,
                     sessions: self.sessions.unwrap_or_default(),
                     services: self.services,
                 }),
@@ -725,11 +765,12 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 scheduler: self.scheduler,
                 session_factory: self.session_factory,
                 endpoints,
-                connection_limit,
+                connection_limit: ConnectionLimit::Standalone(connection_limit),
                 next_session_id: AtomicU64::new(1),
                 stopped: CancellationToken::new(),
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
+                idle_scan: OnceLock::new(),
             }),
         })
     }
@@ -791,6 +832,12 @@ enum Lifecycle {
     Stopped,
 }
 
+enum ConnectionLimit {
+    Standalone(Option<Arc<Semaphore>>),
+    #[cfg(feature = "config")]
+    Hosted(Arc<Admission>),
+}
+
 pub(crate) struct ServerInner<P, S> {
     pub(crate) info: Arc<ServerInfo<S>>,
     pub(crate) filter_factory: Box<dyn FilterFactory<P>>,
@@ -809,12 +856,15 @@ pub(crate) struct ServerInner<P, S> {
     pub(crate) session_factory: SessionFactory<S>,
     /// The listeners of the options: TCP and Unix sockets.
     endpoints: Vec<Arc<Endpoint>>,
-    connection_limit: Option<Arc<Semaphore>>,
-    pub(crate) next_session_id: AtomicU64,
+    connection_limit: ConnectionLimit,
+    next_session_id: AtomicU64,
     stopped: CancellationToken,
     ready: CancellationToken,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tracker: TaskTracker,
+    // The idle scanner must run while a replaced server drains, but cannot itself keep
+    // the drain open. Shutdown waits for it separately before finalizing middleware.
+    idle_scan: OnceLock<TaskTracker>,
 }
 
 impl<P, S> ServerInner<P, S> {
@@ -1159,6 +1209,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// wait does not detach the hooks from the server's task tracker.
     pub async fn start_async(&self) -> Result<Vec<ListenAddr>, Error> {
         let addresses = self.start()?;
+        self.wait_for_startup().await?;
+        Ok(addresses)
+    }
+
+    async fn wait_for_startup(&self) -> Result<(), Error> {
         if !self.inner.on_started.is_empty() {
             tokio::select! {
                 biased;
@@ -1166,7 +1221,8 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 () = self.inner.shutdown.cancelled() => return Err(Error::NotRunning),
             }
         }
-        Ok(addresses)
+
+        Ok(())
     }
 
     /// Binds all listeners and starts accepting connections. Returns where they listen, in the
@@ -1175,6 +1231,14 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// If shutdown interrupts startup, started middleware is shut down in reverse order and
     /// the server cannot be restarted.
     pub fn start(&self) -> Result<Vec<ListenAddr>, Error> {
+        self.start_with(|endpoint| endpoint.bind(), None)
+    }
+
+    fn start_with<B: Borrow<Bound> + Send + 'static>(
+        &self,
+        mut bind: impl FnMut(&Arc<Endpoint>) -> Result<B, Error>,
+        activate: Option<&CancellationToken>,
+    ) -> Result<Vec<ListenAddr>, Error> {
         let server = &self.inner;
 
         // Shutdown must wait for synchronous startup, including rollback and the registration
@@ -1195,11 +1259,11 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             let bound = server
                 .endpoints
                 .iter()
-                .map(|endpoint| Ok((endpoint.bind()?, endpoint.clone())))
+                .map(|endpoint| Ok((bind(endpoint)?, endpoint.clone())))
                 .collect::<Result<Vec<_>, Error>>()?;
             let mut addresses = bound
                 .iter()
-                .map(|(bound, _)| bound.local_addr())
+                .map(|(bound, _)| bound.borrow().local_addr())
                 .collect::<io::Result<Vec<_>>>()?;
 
             // Keep factory results local to this attempt, so rollback only retains registrations.
@@ -1285,9 +1349,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         for ((bound, endpoint), address) in bound.into_iter().zip(&addresses) {
             tracing::info!(server = server.info.name(), %address, tls = endpoint.is_secure(), "listening");
-            server
-                .tracker
-                .spawn(accept_loop(server.clone(), bound, endpoint));
+            self.spawn_listener(activate, accept_loop(server.clone(), bound, endpoint));
         }
 
         let mut fresh = created.into_iter();
@@ -1302,15 +1364,20 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 }
             };
             tracing::info!(server = server.info.name(), %address, "listening");
-            server
-                .tracker
-                .spawn(custom_accept_loop(server.clone(), listener, setup));
+            self.spawn_listener(
+                activate,
+                custom_accept_loop(server.clone(), listener, setup),
+            );
         }
 
-        if let Some(timeout) = server.info.options.idle_session_timeout {
+        // An initially disabled timeout may be enabled after a hosted instance has drained
+        // its listeners. Its existing sessions must still be checked.
+        let updates = server.info.watch_options();
+        if updates.is_some() || server.info.options.idle_session_timeout.is_some() {
             server
-                .tracker
-                .spawn(clear_idle_sessions(server.clone(), timeout));
+                .idle_scan
+                .get_or_init(TaskTracker::new)
+                .spawn(clear_idle_sessions(server.clone(), updates));
         }
 
         if !server.on_started.is_empty() {
@@ -1326,14 +1393,42 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         Ok(addresses)
     }
 
+    fn spawn_listener(
+        &self,
+        activate: Option<&CancellationToken>,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let server = &self.inner;
+        let Some(activate) = activate.filter(|gate| !gate.is_cancelled()) else {
+            server.tracker.spawn(task);
+            return;
+        };
+
+        // A replacement must not accept until every server has started and the old owners
+        // have stopped accepting. A failed reload shuts down the staged tasks instead.
+        let activate = activate.clone();
+        let shutdown = server.shutdown.clone();
+        let accepting = server.info.accepting.clone();
+        server.tracker.spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = accepting.cancelled() => return,
+                () = activate.cancelled() => {}
+            }
+
+            task.await;
+        });
+    }
+
     /// Runs a session on a connection that did not come through the server's listeners, such as
     /// a Unix socket, stdin and stdout joined with `tokio::io::join`, a connection an HTTP server
     /// upgraded, or an in-memory pipe in a test. The session is like any other: the accept hook
     /// and middleware see it, stream layers wrap it, it joins the session container, and shutting
-    /// down closes it. `connection` tells its addresses. Fails with [`Error::NotRunning`] until
-    /// [`start`](Self::start) succeeds and once [`shutdown`](Self::shutdown) begins, and with
-    /// [`Error::ConnectionLimit`] at [`max_connections`](ServerOptions::max_connections). Must be
-    /// called from within a Tokio runtime.
+    /// down closes it. `connection` tells its addresses. Must be called from a Tokio runtime.
+    /// Returns [`Error::NotRunning`] before [`start`](Self::start) succeeds, after a host replaces
+    /// this instance, or once [`shutdown`](Self::shutdown) begins. At the
+    /// [`max_connections`](ServerOptions::max_connections) limit, returns [`Error::ConnectionLimit`].
     pub fn serve_connection(
         &self,
         stream: impl Stream,
@@ -1380,18 +1475,22 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     ) -> Result<(), Error> {
         let server = &self.inner;
         let lifecycle = server.info.lifecycle.lock().unwrap();
-        if !matches!(*lifecycle, Lifecycle::Running) {
+        if !matches!(*lifecycle, Lifecycle::Running) || server.tracker.is_closed() {
             return Err(Error::NotRunning);
         }
 
         let permit = match &server.connection_limit {
-            Some(limit) => Some(
+            ConnectionLimit::Standalone(None) => None,
+            ConnectionLimit::Standalone(Some(limit)) => Some(Permit::standalone(
                 limit
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| Error::ConnectionLimit)?,
-            ),
-            None => None,
+            )),
+            #[cfg(feature = "config")]
+            ConnectionLimit::Hosted(admission) => {
+                Some(admission.try_acquire().ok_or(Error::ConnectionLimit)?)
+            }
         };
 
         // Register before shutdown can close the tracker. Spawn outside the lock.
@@ -1444,6 +1543,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         // Drop any listeners of an idle server outside the lock, before other waiters finish.
         drop(previous);
         server.tracker.wait().await;
+        if let Some(scan) = server.idle_scan.get() {
+            scan.close();
+            scan.wait().await;
+        }
 
         // Any waiter can finish shutdown if an earlier waiter was cancelled.
         let finalize = {
@@ -1471,7 +1574,7 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             let owner = self.clone();
             tokio::spawn(async move {
                 let server = &owner.inner;
-                run_hooks(server.on_shutdown.iter().rev(), &server.info).await;
+                server.run_shutdown_hooks().await;
                 owner.finish_shutdown();
             });
             server.stopped.cancelled().await;
@@ -1523,15 +1626,16 @@ impl<P, S> fmt::Debug for Server<P, S> {
 /// Accepts connections on a listener of the options until the server stops accepting.
 async fn accept_loop<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
-    bound: Bound,
+    bound: impl Borrow<Bound>,
     endpoint: Arc<Endpoint>,
 ) {
-    loop {
+    let mut listener = Some(bound);
+    while let Some(bound) = listener.as_ref() {
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => break,
             _ = server.info.accepting.cancelled() => break,
-            accepted = bound.accept() => accepted,
+            accepted = bound.borrow().accept() => accepted,
         };
         let accepted = match accepted {
             Ok(accepted) => accepted,
@@ -1542,7 +1646,7 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
                 continue;
             }
         };
-        let Some(permit) = acquire_permit(&server).await else {
+        let Some(permit) = acquire_permit(&server, &mut listener).await else {
             break;
         };
         // The TLS handshake and session setup run in the connection's own task, so a slow
@@ -1592,10 +1696,11 @@ async fn accept_loop<P: Send + 'static, S: SessionState>(
 /// accepting.
 async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
-    mut listener: Box<dyn DynListener>,
+    listener: Box<dyn DynListener>,
     setup: Option<Arc<ListenerSetup>>,
 ) {
-    loop {
+    let mut incoming = Some(listener);
+    while let Some(listener) = incoming.as_mut() {
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => return,
@@ -1614,7 +1719,7 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
                 continue;
             }
         };
-        let Some(permit) = acquire_permit(&server).await else {
+        let Some(permit) = acquire_permit(&server, &mut incoming).await else {
             return;
         };
         server.tracker.spawn(connection::serve_stream(
@@ -1630,41 +1735,110 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
 
 /// Waits for a connection slot when there is a connection limit. Idle listeners must not reserve
 /// capacity: each one holds at most one accepted connection while waiting, and accepts no more
-/// until a session ends. `None` means the server stopped accepting meanwhile, which drops the
-/// connection too.
-async fn acquire_permit<P, S>(
+/// until a session ends. A replaced server gives up the listener but keeps an accepted stream.
+async fn acquire_permit<P, S, L>(
     server: &ServerInner<P, S>,
-) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
-    let Some(limit) = &server.connection_limit else {
-        // The listener can finish an accept while cancellation is already in progress.
-        return (!server.info.accepting.is_cancelled() && !server.shutdown.is_cancelled())
-            .then_some(None);
+    listener: &mut Option<L>,
+) -> Option<Option<Permit>> {
+    let permit = match &server.connection_limit {
+        ConnectionLimit::Standalone(None) => {
+            // The listener can finish an accept while cancellation is already in progress.
+            return (!server.info.accepting.is_cancelled() && !server.shutdown.is_cancelled())
+                .then_some(None);
+        }
+        ConnectionLimit::Standalone(Some(limit)) => {
+            wait_for_permit(server, listener, async {
+                let permit = limit.clone().acquire_owned().await;
+                Permit::standalone(permit.expect("the connection limit is never closed"))
+            })
+            .await
+        }
+        #[cfg(feature = "config")]
+        ConnectionLimit::Hosted(admission) => {
+            wait_for_permit(server, listener, admission.acquire()).await
+        }
     };
 
+    permit.map(Some)
+}
+
+async fn wait_for_permit<P, S, L>(
+    server: &ServerInner<P, S>,
+    listener: &mut Option<L>,
+    acquire: impl Future<Output = Permit>,
+) -> Option<Permit> {
+    tokio::pin!(acquire);
+    tokio::select! {
+        biased;
+        _ = server.shutdown.cancelled() => return None,
+        _ = server.info.accepting.cancelled() => {}
+        permit = &mut acquire => return Some(permit),
+    }
+
+    // Ordinary stop_accepting leaves the tracker open. A replacement retires the old
+    // tracker first, so its accepted connection can still take a shared slot later.
+    if !server.tracker.is_closed() {
+        return None;
+    }
+
+    drop(listener.take());
     tokio::select! {
         biased;
         _ = server.shutdown.cancelled() => None,
-        _ = server.info.accepting.cancelled() => None,
-        permit = limit.clone().acquire_owned() => {
-            Some(Some(permit.expect("the connection limit is never closed")))
-        }
+        permit = acquire => Some(permit),
     }
 }
 
 async fn clear_idle_sessions<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
-    timeout: Duration,
+    mut updates: Option<watch::Receiver<Arc<ServerOptions>>>,
 ) {
-    let interval = server.info.options.clear_idle_session_interval;
-    let mut tick = tokio::time::Instant::now();
+    fn policy(options: &ServerOptions) -> Option<(Duration, Duration)> {
+        options
+            .idle_session_timeout
+            .map(|timeout| (timeout, options.clear_idle_session_interval))
+    }
 
-    // Keep a fixed cadence, even when a scan takes time. An interval near the clock's
-    // limit may no longer fit by the time startup finishes.
-    while let Some(next) = checked_deadline(tick, interval) {
-        tokio::select! {
-            _ = server.shutdown.cancelled() => return,
-            _ = tokio::time::sleep_until(next) => tick = next,
-        }
+    let mut tick = tokio::time::Instant::now();
+    loop {
+        let current = policy(&server.info.current_options());
+        let changed = async {
+            let Some(updates) = &mut updates else {
+                return std::future::pending().await;
+            };
+
+            updates
+                .wait_for(|options| policy(options) != current)
+                .await
+                .is_ok()
+        };
+
+        // Only a change in idle policy resets the cadence. When disabled, wait solely
+        // for a new policy or shutdown. Never hold a watch borrow during a scan.
+        let next_scan = async {
+            let Some((timeout, next)) = current.and_then(|(timeout, interval)| {
+                checked_deadline(tick, interval).map(|next| (timeout, next))
+            }) else {
+                return std::future::pending().await;
+            };
+
+            tokio::time::sleep_until(next).await;
+            (timeout, next)
+        };
+        let (timeout, next) = tokio::select! {
+            biased;
+            () = server.shutdown.cancelled() => return,
+            open = changed => {
+                if !open {
+                    return;
+                }
+
+                tick = tokio::time::Instant::now();
+                continue;
+            }
+            next = next_scan => next,
+        };
+        tick = next;
 
         let now = Instant::now();
         for session in server
@@ -1672,6 +1846,20 @@ async fn clear_idle_sessions<P: Send + 'static, S: SessionState>(
             .sessions
             .find_locked(|session| now.duration_since(session.last_active_time()) >= timeout)
         {
+            // A scan can outlive its policy, and a candidate can wake up while the store
+            // is being visited. Recheck both before acting on the collected snapshot.
+            if updates
+                .as_ref()
+                .is_some_and(|rx| policy(&rx.borrow()) != current)
+            {
+                tick = tokio::time::Instant::now();
+                break;
+            }
+
+            if now.duration_since(session.last_active_time()) < timeout {
+                continue;
+            }
+
             tracing::debug!(session = session.id(), "closing idle session");
             session.close(CloseReason::Timeout);
         }
