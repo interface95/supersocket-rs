@@ -451,3 +451,97 @@ async fn composes_gzip_layer_and_gzip_connector_over_quic() {
     quic_conn.close(0, b"done");
     timeout(WAIT, server.shutdown()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_timeout_resets_truncated_stream_as_socket_error_while_client_stays_alive() {
+    use std::time::Duration;
+    use supersocket::quic::{quinn, rustls};
+
+    let id = TestIdentity::generate();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![id.cert_der.clone()], id.private_key())
+        .unwrap();
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let mut quinn_server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(1024u32.into());
+    quinn_server.transport_config(Arc::new(transport));
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_handler = entered.clone();
+    let release_handler = release.clone();
+
+    let listener = QuicListener::bind(
+        LOCAL.parse().unwrap(),
+        QuicServerConfig::with_quinn(quinn_server),
+    )
+    .unwrap();
+    let addr = listener.local_addr();
+
+    let (builder, mut reasons) =
+        track_close_reasons(Server::builder(LineFilter::default).listener(listener));
+    let server = builder
+        .on_package(move |_session, _package| {
+            let entered = entered_handler.clone();
+            let release = release_handler.clone();
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    let quic_conn = timeout(
+        WAIT,
+        QuicConnector::new(QuicClientConfig::from_der_ca([id.cert_der.clone()]).unwrap())
+            .server_name("localhost")
+            .connect_connection(addr),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let client = timeout(
+        WAIT,
+        EasyClient::builder(LineFilter::default)
+            .transport(quic_conn.clone())
+            .configure(|options| {
+                options.send_timeout = Some(Duration::from_millis(60));
+            })
+            .connect(addr),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Stall the server session after its first line so it stops draining `RecvStream`.
+    client.send("stall\r\n").await.unwrap();
+    timeout(WAIT, entered.notified()).await.unwrap();
+
+    // Queue a 32 KiB line exceeding the 1 KiB QUIC stream receive window so the client writer
+    // hits `send_timeout` mid-batch while `client` (owning `ReadHalf`) remains in scope.
+    let huge = format!("{}\r\n", "x".repeat(32 * 1024));
+    client.send(huge).await.unwrap();
+    timeout(WAIT, client.closed()).await.unwrap();
+    assert_eq!(
+        client.close_reason(),
+        Some(supersocket::client::ClientCloseReason::SendTimeout)
+    );
+
+    // Now let the server resume reading: it must observe `SocketError` (`RESET_STREAM`),
+    // never a clean `RemoteClosed` at the truncated offset, even while `client` is still alive.
+    release.notify_one();
+    assert_eq!(next_reason(&mut reasons).await, CloseReason::SocketError);
+
+    drop(client);
+    quic_conn.close(0, b"done");
+    timeout(WAIT, server.shutdown()).await.unwrap();
+}

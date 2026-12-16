@@ -16,6 +16,7 @@ pub(crate) struct QuicStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     wrote_data: bool,
+    write_incomplete: bool,
     shutdown_complete: bool,
     stopping: Option<StoppingFuture>,
 }
@@ -26,6 +27,7 @@ impl QuicStream {
             send,
             recv,
             wrote_data: false,
+            write_incomplete: false,
             shutdown_complete: false,
             stopping: None,
         }
@@ -61,8 +63,20 @@ impl AsyncWrite for QuicStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let poll = AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf);
-        if matches!(poll, Poll::Ready(Ok(written)) if written > 0) {
-            self.wrote_data = true;
+        match &poll {
+            Poll::Ready(Ok(written)) => {
+                if *written > 0 {
+                    self.wrote_data = true;
+                }
+                self.write_incomplete = false;
+            }
+            Poll::Ready(Err(_)) => {
+                self.write_incomplete = true;
+            }
+            Poll::Pending if !buf.is_empty() => {
+                self.write_incomplete = true;
+            }
+            Poll::Pending => {}
         }
 
         poll
@@ -76,6 +90,15 @@ impl AsyncWrite for QuicStream {
         let this = &mut *self;
         if this.shutdown_complete {
             return Poll::Ready(Ok(()));
+        }
+
+        if this.write_incomplete {
+            let _ = this.send.reset(0u32.into());
+            this.shutdown_complete = true;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "QUIC stream shut down after an incomplete write",
+            )));
         }
 
         if this.stopping.is_none() {
@@ -284,5 +307,84 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::NotConnected);
 
         client_conn.close(0u32.into(), b"");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_after_cancelled_blocked_write_resets_while_stream_remains_alive() {
+        let id = TestIdentity::generate();
+        let mut quinn_server_cfg =
+            QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+                .build_quinn()
+                .unwrap();
+        let mut tiny_window = quinn::TransportConfig::default();
+        tiny_window.stream_receive_window(1024u32.into());
+        quinn_server_cfg.transport_config(std::sync::Arc::new(tiny_window));
+
+        let server =
+            quinn::Endpoint::server(quinn_server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(id.quinn_client_config(&[]));
+
+        let (client_res, server_res) =
+            tokio::join!(client.connect(addr, "localhost").unwrap(), async {
+                server.accept().await.unwrap().await
+            });
+        let client_conn = client_res.unwrap();
+        let server_conn = server_res.unwrap();
+
+        let (c_send, c_recv) = client_conn.open_bi().await.unwrap();
+        let mut client_stream = QuicStream::new(c_send, c_recv);
+
+        // Fill the 1 KiB stream receive window and then cancel a blocked write, mimicking
+        // `SendQueue::run_writer` hitting `send_timeout` while `ReadHalf` keeps `QuicStream` alive.
+        let large = vec![0x77; 16 * 1024];
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(40), client_stream.write_all(&large)).await;
+        assert!(timed_out.is_err());
+
+        let (_s_send, mut s_recv) = server_conn.accept_bi().await.unwrap();
+        let Poll::Ready(Err(shutdown_err)) =
+            std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut client_stream).poll_shutdown(cx)))
+                .await
+        else {
+            panic!("incomplete write shutdown must fail immediately");
+        };
+        assert_eq!(shutdown_err.kind(), ErrorKind::ConnectionAborted);
+
+        // Keep `client_stream` alive (do NOT drop it yet) and verify the server sees RESET_STREAM
+        // rather than a truncated clean EOF.
+        let read_outcome = s_recv.read_to_end(32 * 1024).await;
+        assert!(matches!(
+            read_outcome,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code == 0u32.into()
+        ));
+
+        drop(client_stream);
+        client_conn.close(0u32.into(), b"");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nonzero_application_close_during_shutdown_maps_to_connection_reset() {
+        let id = TestIdentity::generate();
+        let (server, addr, client) = endpoints(&id);
+
+        let (client_res, server_res) =
+            tokio::join!(client.connect(addr, "localhost").unwrap(), async {
+                server.accept().await.unwrap().await
+            });
+        let client_conn = client_res.unwrap();
+        let server_conn = server_res.unwrap();
+
+        let (c_send, c_recv) = client_conn.open_bi().await.unwrap();
+        let mut client_stream = QuicStream::new(c_send, c_recv);
+        client_stream.write_all(b"data").await.unwrap();
+
+        let (_s_send, _s_recv) = server_conn.accept_bi().await.unwrap();
+        server_conn.close(99u32.into(), b"abort");
+        let _ = client_conn.closed().await;
+
+        let error = client_stream.shutdown().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
     }
 }

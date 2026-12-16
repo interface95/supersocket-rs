@@ -499,4 +499,30 @@ mod tests {
         let (_accepted, info) = accept_task.await.unwrap().unwrap().unwrap();
         assert!(info.is_secure());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_listener_refuses_already_queued_incoming_handshakes() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key());
+        let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+
+        // Keep an active connection on a clone or start a handshake while `listener.accept()` has
+        // never been polled so `EndpointDriver` queues `Incoming` inside `recv_state.incoming`.
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(id.quinn_client_config(&[]));
+        let connecting = client.connect(addr, "localhost").unwrap();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(listener);
+
+        let refused = timeout(Duration::from_secs(1), connecting)
+            .await
+            .expect("queued incoming handshake must be refused promptly on listener drop")
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            quinn::ConnectionError::ConnectionClosed(_)
+        ));
+    }
 }

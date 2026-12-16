@@ -18,7 +18,6 @@ client = ["dep:supersocket-client", "dep:webpki-roots"]
 [dependencies]
 supersocket-server.workspace = true
 supersocket-client = { workspace = true, optional = true }
-bytes.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
