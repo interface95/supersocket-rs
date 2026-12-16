@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     pin::Pin,
-    sync::Mutex,
+    sync::{Mutex, atomic::AtomicBool},
     task::{Context, Poll},
 };
 use supersocket_client::{Connection, Endpoint, Stream};
@@ -28,9 +28,8 @@ async fn client_on(stream: impl Stream) -> WebSocketClient {
         .unwrap();
     let sender = WebSocketSender {
         sender: client.sender(),
-        close_sent: Arc::new(AtomicBool::new(false)),
         compression: None,
-        sending: Arc::new(tokio::sync::RwLock::new(())),
+        sending: Arc::new(Sending::default()),
     };
     WebSocketClient {
         client: Some(client),
@@ -143,6 +142,82 @@ async fn dropping_a_fragment_during_a_close_handshake_still_allows_the_reply() {
 }
 
 #[tokio::test]
+async fn transport_eof_prevents_starting_a_fragmented_message() {
+    let (stream, peer) = tokio::io::duplex(64);
+    let mut client = client_on(stream).await;
+    let sender = client.sender();
+    drop(peer);
+    assert!(client.receive().await.unwrap().is_none());
+    assert!(sender.is_closed());
+
+    let error = sender.send_fragmented(MessageKind::Text).await.unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn eof_wakes_fragment_waiters_before_the_writer_finishes() {
+    use std::{future::poll_fn, pin::pin};
+    use tokio::io::AsyncWriteExt;
+
+    let (stream, mut peer) = tokio::io::duplex(64);
+    let mut client = client_on(stream).await;
+    let sender = client.sender();
+    let writer = sender.send_fragmented(MessageKind::Binary).await.unwrap();
+    let mut waiting = pin!(sender.send_fragmented(MessageKind::Text));
+    peer.shutdown().await.unwrap();
+    let mut receive = pin!(client.receive());
+
+    // On the single-threaded runtime the writer cannot run between these polls.
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        assert!(receive.as_mut().poll(cx).is_pending());
+        assert!(sender.is_closed());
+        let Poll::Ready(Err(error)) = waiting.as_mut().poll(cx) else {
+            panic!("a sender is still waiting for the previous message");
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        Poll::Ready(())
+    })
+    .await;
+
+    drop(writer);
+    assert!(receive.await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn closing_wakes_sends_waiting_for_a_fragment_writer() {
+    use std::pin::pin;
+
+    let (stream, _peer) = tokio::io::duplex(64);
+    let client = client_on(stream).await;
+    let sender = client.sender();
+    let writer = sender.send_fragmented(MessageKind::Binary).await.unwrap();
+    let mut data = pin!(sender.send_text("late"));
+    let mut fragments = pin!(sender.send_fragmented(MessageKind::Text));
+    tokio::select! {
+        biased;
+        result = &mut data => panic!("unexpected send: {result:?}"),
+        result = &mut fragments => panic!("unexpected writer: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    sender.close(CloseCode::NORMAL, "").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert_eq!(
+            fragments.await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(data.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    })
+    .await
+    .unwrap();
+    drop(writer);
+}
+
+#[tokio::test]
 async fn sends_waiting_for_a_fragment_recheck_close_before_starting_a_message() {
     use std::pin::pin;
     use tokio::io::AsyncReadExt;
@@ -165,7 +240,7 @@ async fn sends_waiting_for_a_fragment_recheck_close_before_starting_a_message() 
 
     // Pause close() after it claims the handshake but before it seals the queue.
     // Dropping the writer while full cannot queue a final continuation.
-    sender.close_sent.store(true, Ordering::Release);
+    assert!(sender.sending.start_close());
     drop(writer);
     tokio::time::timeout(
         Duration::from_secs(1),

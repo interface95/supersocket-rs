@@ -362,10 +362,17 @@ impl SendQueue {
 
 impl fmt::Debug for SendQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.state.lock().unwrap();
-        f.debug_struct("SendQueue")
-            .field("pending", &state.pending.len())
-            .field("in_flight", &state.in_flight)
+        // An encoder may log this queue while it holds the lock.
+        let mut queue = f.debug_struct("SendQueue");
+        if let Ok(state) = self.state.try_lock() {
+            let (pending, in_flight) = (state.pending.len(), state.in_flight);
+            drop(state);
+            queue
+                .field("pending", &pending)
+                .field("in_flight", &in_flight);
+        }
+
+        queue
             .field("closed", &self.is_closed())
             .field("limit", &self.limit)
             .finish()
@@ -379,6 +386,30 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn debug_does_not_wait_for_the_encoder_lock() {
+        let queue = SendQueue::new(128);
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut output = None;
+
+        // Use a second thread so a regression releases the lock after the timeout.
+        std::thread::scope(|scope| {
+            queue
+                .try_send_with::<io::Error>(|buf| {
+                    scope.spawn(|| send.send(format!("{queue:?}")).unwrap());
+                    output = receive.recv_timeout(Duration::from_secs(2)).ok();
+                    buf.extend_from_slice(b"ok");
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        let output = output.expect("formatting waited for the queue lock");
+        assert!(output.contains("closed: false"));
+        assert!(output.contains("limit: 128"));
+        assert!(format!("{queue:?}").contains("pending: 2"));
+    }
 
     #[tokio::test]
     async fn a_batch_only_needs_one_writer_notification() {

@@ -125,7 +125,8 @@ Server::builder(FixedHeaderFilter::<MessageProtocol>::default)
 [`switch_protocol`](crates/supersocket/examples/switch_protocol.rs) 示例里，连接的第一行决定后面用文本协议还是二进制协议。
 
 内置过滤器的解码函数可以是带状态的闭包，比如带一个文本编码。启用 `codec` feature 后，`CodecFilter` 能把任何
-`tokio_util::codec::Decoder`（比如 `LengthDelimitedCodec`）当协议过滤器用。
+`tokio_util::codec::Decoder`（比如 `LengthDelimitedCodec`）当协议过滤器用。对端结束发送后，适配器反复调用 `decode_eof`，
+直到所有尾包都已取出。自定义协议可实现 `PipelineFilter::filter_eof`，默认仍丢弃不完整的包。
 
 需要按连接选择协议时，用 `Server::builder_with_context`。服务端先创建会话状态，再调用过滤器工厂。
 工厂可以读取 `ctx.session_id()`、`ctx.connection()` 和 `ctx.state::<S>()`。如果需要返回不同类型的
@@ -391,9 +392,12 @@ WebSocketServer::builder()
     .await
 ```
 
-`session.close(CloseCode::NORMAL, "bye")` 发起关闭握手；服务端关闭时会给每个客户端发 1001（going away）。
+请在 `on_connected` 中发送欢迎消息。握手验证期间发送会返回 `NotConnected`。
+`session.close(CloseCode::NORMAL, "bye")` 发起关闭握手并唤醒等待 `closed()` 的任务。
+服务端关闭时会给每个客户端发 1001（going away）。
 `max_package_length` 同时限制单帧大小和分片拼接后的消息大小。`ping_interval` 定时给每个客户端发 ping，
-`pong_timeout` 关掉一直没有回应的连接，这样对端消失了也能及时发现：
+`pong_timeout` 关掉一直没有回应的连接。两者均要求正时长。只设置 `pong_timeout` 时，
+默认心跳间隔是其一半。若最终间隔为零或超出时钟范围，`build()` 会返回错误。
 
 ```rust
 WebSocketServer::builder()
@@ -682,7 +686,10 @@ server.shutdown().await;
 
 开启 `http` feature 后，`HttpFilter` 把连接切成一个个 `HttpRequest`（含正文），支持 keep-alive 和分块正文，对应 SuperSocket 的
 `SuperSocket.Http`。`respond` 用 `HttpResponse` 应答，双方都允许时保持连接；`start_sse` 打开一条 Server-Sent Events 流，
-可以带心跳，心跳只在没有其他数据发出时才发。间隔为零时禁用心跳。普通定长响应使用正文的实际字节数和最终的连接复用决定，
+可以带心跳，心跳只在没有其他数据发出时才发。间隔为零时禁用心跳。
+握手完成后才能启动 SSE。启动后该连接只发送事件并监测断开，后续 HTTP 请求不再分发。
+请使用默认的串行处理，避免其他请求提前进入处理器。重复设置 `Content-Type` 时仅保留最后一个值，
+SSE 始终使用 `text/event-stream`。普通定长响应使用正文的实际字节数和最终的连接复用决定，
 即使手填的响应头与之冲突也一样。要关闭连接请用 `keep_alive(false)`。对于 `HEAD` 请求，`respond` 会省略正文。
 编码 `204 No Content` 响应时，即使应用显式设置了正文、
 `Content-Length` 或 `Transfer-Encoding`，编码器也会省略它们。正文定界有歧义的请求（比如同时带 `Transfer-Encoding` 和 `Content-Length`）

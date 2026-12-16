@@ -1,13 +1,108 @@
 //! Sending a message in fragments; see [`FragmentWriter`].
 
-use std::{fmt, future::Future, io, pin::Pin};
+use std::{
+    fmt,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use tokio::sync::RwLockWriteGuard;
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
     MessageKind,
     frame::{FIN, OP_CONTINUATION},
 };
+
+/// Message sends share the lock. A fragmented message owns it exclusively. Control frames
+/// bypass it, so a close can wake senders without waiting for the current message to finish.
+#[derive(Default)]
+pub(crate) struct Sending {
+    messages: RwLock<()>,
+    closing: AtomicBool,
+    started: Notify,
+}
+
+impl Sending {
+    /// Returns true to the caller responsible for sending the close frame.
+    pub(crate) fn start_close(&self) -> bool {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+
+        self.started.notify_waiters();
+        true
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn closed(&self, transport_closed: impl Future<Output = ()>) {
+        // Register before checking so a concurrent start_close cannot be lost.
+        let started = self.started.notified();
+        if self.is_closing() {
+            return;
+        }
+
+        tokio::select! {
+            () = started => {}
+            () = transport_closed => {}
+        }
+    }
+
+    pub(crate) fn try_read(&self) -> io::Result<RwLockReadGuard<'_, ()>> {
+        if self.is_closing() {
+            return Err(closing());
+        }
+
+        self.messages
+            .try_read()
+            .map_err(|_| io::ErrorKind::WouldBlock.into())
+    }
+
+    pub(crate) async fn read(
+        &self,
+        transport_closed: impl Future<Output = ()>,
+    ) -> io::Result<RwLockReadGuard<'_, ()>> {
+        self.acquire(self.messages.read(), transport_closed).await
+    }
+
+    pub(crate) async fn write(
+        &self,
+        transport_closed: impl Future<Output = ()>,
+    ) -> io::Result<RwLockWriteGuard<'_, ()>> {
+        self.acquire(self.messages.write(), transport_closed).await
+    }
+
+    async fn acquire<T>(
+        &self,
+        lock: impl Future<Output = T>,
+        transport_closed: impl Future<Output = ()>,
+    ) -> io::Result<T> {
+        // Poll the uncontended lock first so ordinary sends never register a close waiter.
+        let guard = tokio::select! {
+            biased;
+            guard = lock => guard,
+            () = self.closed(transport_closed) => return Err(closing()),
+        };
+
+        // A close can start while waiting for the lock, before the close frame seals the queue.
+        if self.is_closing() {
+            return Err(closing());
+        }
+
+        Ok(guard)
+    }
+}
+
+pub(crate) fn closing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the WebSocket connection is closing",
+    )
+}
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

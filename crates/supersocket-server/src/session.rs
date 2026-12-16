@@ -253,6 +253,7 @@ struct SessionInner<S> {
     last_received_ms: AtomicU64,
     last_sent_ms: AtomicU64,
     handshake_complete: AtomicBool,
+    dispatch_stopped: AtomicBool,
     connected: AtomicBool,
     closed: AtomicBool,
     /// Set by [`Session::detach`]: where to hand the connection over once the session is done.
@@ -320,6 +321,7 @@ impl<S: SessionState> Session<S> {
                 last_received_ms: AtomicU64::new(0),
                 last_sent_ms: AtomicU64::new(0),
                 handshake_complete: AtomicBool::new(handshake_complete),
+                dispatch_stopped: AtomicBool::new(false),
                 connected: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 detaching: Mutex::new(None),
@@ -575,6 +577,22 @@ impl<S> Session<S> {
     /// Completes once the session is closed or closing, for tasks that should stop with it.
     pub async fn closed(&self) {
         self.inner.close_token.cancelled().await;
+    }
+
+    /// Permanently stops dispatching incoming packages while keeping the writer open, for
+    /// one-way streams such as Server-Sent Events. The reader discards further input until
+    /// the peer disconnects. Returns true on the first successful call. Cannot be used
+    /// until the protocol handshake is complete.
+    ///
+    /// Use serial handling for an exact package boundary. Handlers already running in
+    /// concurrent mode are not cancelled.
+    pub fn stop_dispatching(&self) -> bool {
+        self.is_handshake_complete() && !self.inner.dispatch_stopped.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether [`stop_dispatching`](Self::stop_dispatching) has been called.
+    pub fn dispatch_stopped(&self) -> bool {
+        self.inner.dispatch_stopped.load(Ordering::Acquire)
     }
 
     /// Marks the handshake of the session as complete, on a server that requires one; see

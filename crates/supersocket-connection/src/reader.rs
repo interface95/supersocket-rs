@@ -83,6 +83,16 @@ pub struct PackageReader<R, P> {
     options: ReadOptions,
     /// Bytes consumed by the filter while the current package is still incomplete.
     consumed: usize,
+    end: End,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Reading,
+    /// A filter installed at EOF must see any leftover frames before its EOF hook.
+    Buffered,
+    Draining,
+    Finished,
 }
 
 impl<R, P> PackageReader<R, P>
@@ -114,29 +124,39 @@ where
             buf: buffered,
             options,
             consumed: 0,
+            end: End::Reading,
         }
     }
 
     /// Returns the next package, or `Ok(None)` once the connection has ended. An incomplete
-    /// package at the end is discarded.
+    /// package at the end is discarded unless the filter has an explicit EOF rule.
     ///
     /// This is cancel safe: if the future is dropped before it completes, no data is lost.
     pub async fn next(&mut self) -> Result<Option<P>, ReadError> {
         loop {
-            if let Some(package) = self.try_next()? {
-                return Ok(Some(package));
+            if !self.buf.is_empty() || self.is_eof() {
+                if let Some(package) = self.try_next()? {
+                    return Ok(Some(package));
+                }
+                if self.is_eof() {
+                    return Ok(None);
+                }
             }
-            if self.fill().await? == 0 {
-                return Ok(None);
-            }
+            self.fill().await?;
         }
     }
 
     /// Reads more data without decoding it, returning how many bytes arrived; `0` means the
     /// connection has ended. Use it after [`try_next`](Self::try_next) returned `Ok(None)`.
     ///
-    /// While nothing is buffered, nothing is allocated until data arrives. This is cancel safe.
+    /// On EOF, keep calling [`try_next`](Self::try_next) until it returns `Ok(None)` to drain
+    /// any final packages. While nothing is buffered, nothing is allocated until data arrives.
+    /// This is cancel safe.
+    #[inline]
     pub async fn fill(&mut self) -> Result<usize, ReadError> {
+        if self.is_eof() {
+            return Ok(0);
+        }
         let limit = self.options.max_package_length;
         let available = limit.saturating_sub(self.consumed);
         if self.buf.len() >= available {
@@ -145,17 +165,50 @@ where
 
         // Never buffer more than the limit, so that no package can exceed it.
         let room = available - self.buf.len();
-        Ok(read_some(
+        let read = read_some(
             &mut self.reader,
             &mut self.buf,
             self.options.receive_buffer_size,
             room,
         )
-        .await?)
+        .await?;
+        if read == 0 {
+            self.end = End::Draining;
+        }
+        Ok(read)
+    }
+
+    /// Whether the stream has ended. The filter may still yield final packages.
+    pub fn is_eof(&self) -> bool {
+        self.end != End::Reading
+    }
+
+    /// Discards buffered and subsequent input until the peer disconnects. Used by one-way
+    /// streams that have stopped dispatching packages but must still observe EOF.
+    pub async fn discard_until_eof(&mut self) -> io::Result<()> {
+        self.buf = BytesMut::new();
+        if !self.is_eof() {
+            poll_fn(|cx| {
+                // Keep scratch space off the suspended session. Yield after a full poll
+                // even when a custom reader always has more bytes immediately ready.
+                let mut stack = [MaybeUninit::uninit(); STACK_READ_SIZE];
+                let mut buf = ReadBuf::uninit(&mut stack);
+                std::task::ready!(Pin::new(&mut self.reader).poll_read(cx, &mut buf))?;
+                if buf.filled().is_empty() {
+                    return Poll::Ready(Ok::<_, io::Error>(()));
+                }
+
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await?;
+        }
+        self.end = End::Finished;
+        Ok(())
     }
 
     /// Returns the next package if it has already been received, without reading. `Ok(None)`
-    /// means more data is needed.
+    /// means more data is needed or all packages have been drained at EOF.
     pub fn try_next(&mut self) -> Result<Option<P>, ReadError> {
         self.try_next_with_context(None)
     }
@@ -167,7 +220,13 @@ where
         state: Option<&dyn Any>,
     ) -> Result<Option<P>, ReadError> {
         let limit = self.options.max_package_length;
-        while !self.buf.is_empty() {
+        if self.end == End::Finished {
+            return Ok(None);
+        }
+        while !self.buf.is_empty() || self.is_eof() {
+            if self.buf.is_empty() {
+                self.end = End::Draining;
+            }
             let available = limit.saturating_sub(self.consumed);
             if available == 0 {
                 return Err(ReadError::TooLarge { limit });
@@ -176,7 +235,9 @@ where
             // as fill(), keeping the rest out of reach until earlier bytes are consumed.
             let tail = (self.buf.len() > available).then(|| self.buf.split_off(available));
             let before = self.buf.len();
-            let step = catch_panic_sync(|| decode_step(&mut self.filter, &mut self.buf, state));
+            let step = catch_panic_sync(|| {
+                decode_step(&mut self.filter, &mut self.buf, state, &mut self.end)
+            });
             let remaining = self.buf.len();
             let more_buffered = tail.is_some();
             if let Some(tail) = tail {
@@ -190,6 +251,11 @@ where
                     return Ok(Some(package));
                 }
                 Step::Switched => self.consumed = 0,
+                Step::NeedMore if self.end == End::Buffered => self.end = End::Draining,
+                Step::NeedMore if self.end == End::Draining => {
+                    self.end = End::Finished;
+                    break;
+                }
                 Step::NeedMore => {
                     self.consumed += before.saturating_sub(remaining);
                     if remaining >= limit.saturating_sub(self.consumed) {
@@ -242,8 +308,13 @@ fn decode_step<P: Send + 'static>(
     filter: &mut BoxFilter<P>,
     buf: &mut BytesMut,
     state: Option<&dyn Any>,
+    end: &mut End,
 ) -> Result<Step<P>, ProtocolError> {
-    let package = filter.filter(buf)?;
+    let package = if *end == End::Draining {
+        filter.filter_eof(buf)?
+    } else {
+        filter.filter(buf)?
+    };
     let switched = match filter.next_filter() {
         Some(mut next) => {
             filter.reset();
@@ -252,6 +323,9 @@ fn decode_step<P: Send + 'static>(
             }
 
             *filter = next;
+            if *end == End::Draining {
+                *end = End::Buffered;
+            }
             true
         }
         None => false,
@@ -551,6 +625,109 @@ mod tests {
         assert_eq!(reader.try_next().unwrap().unwrap().text, "5678");
         let (_, rest) = reader.into_parts();
         assert_eq!(&rest[..], b"tail");
+    }
+
+    #[tokio::test]
+    async fn codec_eof_finishes_the_last_line_once() {
+        let mut reader = PackageReader::new(
+            &b"hello\nworld"[..],
+            Box::new(supersocket_proto::CodecFilter::new(
+                tokio_util::codec::LinesCodec::new(),
+            )),
+            ReadOptions::default(),
+        );
+        assert_eq!(reader.next().await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(reader.next().await.unwrap().as_deref(), Some("world"));
+        assert!(reader.next().await.unwrap().is_none());
+        assert!(reader.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn codec_eof_reports_truncation_and_preserves_native_filter_semantics() {
+        let mut reader = PackageReader::new(
+            &b"\0\0\0\x03ab"[..],
+            Box::new(supersocket_proto::CodecFilter::new(
+                tokio_util::codec::LengthDelimitedCodec::new(),
+            )),
+            ReadOptions::default(),
+        );
+        assert!(matches!(reader.next().await, Err(ReadError::Protocol(_))));
+        let mut native = lines(&b"hello"[..], ReadOptions::default());
+        assert!(native.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn eof_drains_decoder_state_even_without_buffered_bytes() {
+        struct Footer(u8);
+
+        impl tokio_util::codec::Decoder for Footer {
+            type Item = u8;
+            type Error = io::Error;
+
+            fn decode(&mut self, _: &mut BytesMut) -> io::Result<Option<u8>> {
+                Ok(None)
+            }
+
+            fn decode_eof(&mut self, buf: &mut BytesMut) -> io::Result<Option<u8>> {
+                assert!(buf.is_empty());
+                self.0 += 1;
+                assert!(self.0 <= 3, "polled after decoder finished");
+                Ok((self.0 < 3).then_some(self.0))
+            }
+        }
+
+        let mut reader = PackageReader::new(
+            tokio::io::empty(),
+            Box::new(supersocket_proto::CodecFilter::new(Footer(0))),
+            ReadOptions::default(),
+        );
+        assert_eq!(reader.fill().await.unwrap(), 0);
+        assert!(reader.is_eof());
+        assert_eq!(reader.try_next().unwrap(), Some(1));
+        assert_eq!(reader.next().await.unwrap(), Some(2));
+        assert_eq!(reader.next().await.unwrap(), None);
+        assert_eq!(reader.fill().await.unwrap(), 0);
+        assert_eq!(reader.try_next().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn eof_finalizes_a_wrapped_codec_before_switching() {
+        let codec = supersocket_proto::CodecFilter::new(tokio_util::codec::LinesCodec::new());
+        let mut reader = PackageReader::new(
+            &b"last"[..],
+            Box::new(codec.then_switch_to(|| {
+                Box::new(supersocket_proto::CodecFilter::new(
+                    tokio_util::codec::LinesCodec::new(),
+                ))
+            })),
+            ReadOptions::default(),
+        );
+        assert_eq!(reader.next().await.unwrap().as_deref(), Some("last"));
+        assert!(reader.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn eof_switch_preserves_complete_frames_for_the_next_filter() {
+        struct First;
+
+        impl PipelineFilter for First {
+            type Package = u8;
+
+            fn filter(&mut self, _: &mut BytesMut) -> Result<Option<u8>, ProtocolError> {
+                Ok(None)
+            }
+
+            fn filter_eof(&mut self, buf: &mut BytesMut) -> Result<Option<u8>, ProtocolError> {
+                Ok(Some(buf.split_to(1)[0]))
+            }
+        }
+
+        let filter = First.then_switch_to(|| Box::new(FixedSizeFilter::new(1, |b| Ok(b[0]))));
+        let mut reader = PackageReader::new(&b"ABC"[..], Box::new(filter), ReadOptions::default());
+        for byte in b"ABC" {
+            assert_eq!(reader.next().await.unwrap(), Some(*byte));
+        }
+        assert!(reader.next().await.unwrap().is_none());
     }
 
     #[tokio::test]

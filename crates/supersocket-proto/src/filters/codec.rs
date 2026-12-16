@@ -41,6 +41,12 @@ where
             .decode(buf)
             .map_err(|error| ProtocolError::new(error.to_string()).with_source(error))
     }
+
+    fn filter_eof(&mut self, buf: &mut BytesMut) -> Result<Option<D::Item>, ProtocolError> {
+        self.0
+            .decode_eof(buf)
+            .map_err(|error| ProtocolError::new(error.to_string()).with_source(error))
+    }
 }
 
 #[cfg(test)]

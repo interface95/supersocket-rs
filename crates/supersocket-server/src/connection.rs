@@ -16,6 +16,7 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
@@ -727,6 +728,12 @@ where
     connect(server, session, connected).await;
     let mut in_flight = JoinSet::new();
 
+    // A remote EOF must wake blocked error replies before we can join their tasks. Keep
+    // ordinary handlers alive to finish work already accepted, including a final response.
+    let read_done = (server.on_error.is_some()
+        && matches!(options.package_handling, PackageHandling::Concurrent { .. }))
+    .then(|| close_token.child_token());
+
     let reason = 'reading: loop {
         // Wait before decoding: a handler may detach, in which case the next package must
         // still be in the reader. Reaping takes a lock, so skip it for serial handling.
@@ -748,26 +755,51 @@ where
         // Packages already received are handled without waiting; only wait for more data (and
         // watch for the session closing) when none is complete.
         let package = loop {
+            // A stream can become one-way while fill() is pending. In that case even the
+            // bytes it just read must not be offered to the next request decoder.
+            if session.dispatch_stopped() {
+                break 'reading tokio::select! {
+                    biased;
+                    () = close_token.cancelled() => cancelled_reason(server),
+                    read = catch_panic(packages.discard_until_eof()) => match read {
+                        Ok(Ok(())) => CloseReason::RemoteClosed,
+                        Ok(Err(error)) => undecodable(ReadError::Io(error)),
+                        Err(panic) => reader_panicked(panic),
+                    }
+                };
+            }
+
             match packages.try_next_with_context(Some(session.state())) {
                 Ok(Some(package)) => break package,
+                Ok(None) if packages.is_eof() => break 'reading CloseReason::RemoteClosed,
                 Ok(None) => {}
                 Err(error) => break 'reading undecodable(error),
             }
 
-            let filling = pin!(packages.fill());
-            let read = tokio::select! {
-                biased;
-                () = close_token.cancelled() => break 'reading cancelled_reason(server),
-                read = catch_panic(filling) => read,
+            let read = {
+                let filling = pin!(packages.fill());
+                tokio::select! {
+                    biased;
+                    () = close_token.cancelled() => break 'reading cancelled_reason(server),
+                    read = catch_panic(filling) => read,
+                }
             };
             if let Err(reason) = received(session, read) {
                 break 'reading reason;
+            }
+
+            // EOF decoders can still produce a package that fills the last concurrent
+            // slot. Wake pending error replies before waiting for that slot again.
+            if packages.is_eof() {
+                if let Some(done) = &read_done {
+                    done.cancel();
+                }
             }
         };
 
         match options.package_handling {
             PackageHandling::Serial => {
-                handle_package(server, session, package, server.scheduler.as_deref()).await
+                handle_package(server, session, package, server.scheduler.as_deref(), None).await
             }
             PackageHandling::Concurrent { .. } => {
                 if close_token.is_cancelled() {
@@ -775,12 +807,28 @@ where
                 }
 
                 let (server, session) = (server.clone(), session.clone());
+                let read_done = read_done.clone();
                 in_flight.spawn(async move {
-                    handle_package(&server, &session, package, server.scheduler.as_deref()).await
+                    if session.dispatch_stopped() {
+                        return;
+                    }
+
+                    handle_package(
+                        &server,
+                        &session,
+                        package,
+                        server.scheduler.as_deref(),
+                        read_done.as_ref(),
+                    )
+                    .await
                 });
             }
         }
     };
+
+    if let Some(read_done) = read_done {
+        read_done.cancel();
+    }
 
     // Let packages still being handled finish; each one is bounded by the handling timeout.
     while in_flight.join_next().await.is_some() {}
@@ -803,11 +851,17 @@ where
     let close_token = session.close_token();
     let mut timeout = pin!(tokio::time::sleep_until(deadline));
     loop {
+        if close_token.is_cancelled() {
+            return Err(cancelled_reason(server));
+        }
+
         if session.is_handshake_complete() {
             return Ok(());
         }
+
         let package = match packages.try_next_with_context(Some(session.state())) {
             Ok(Some(package)) => package,
+            Ok(None) if packages.is_eof() => return Err(CloseReason::RemoteClosed),
             Ok(None) => {
                 let filling = pin!(packages.fill());
                 let read = tokio::select! {
@@ -821,14 +875,13 @@ where
             }
             Err(error) => return Err(undecodable(error)),
         };
+
         // The deadline also limits handling the handshake, such as a slow validation.
         tokio::select! {
             biased;
-            () = handle_package(server, session, package, None) => {}
+            () = close_token.cancelled() => return Err(cancelled_reason(server)),
+            () = handle_package(server, session, package, None, None) => {}
             () = &mut timeout => return timed_out(session),
-        }
-        if close_token.is_cancelled() {
-            return Err(cancelled_reason(server));
         }
     }
 }
@@ -850,13 +903,9 @@ fn received<S>(
 ) -> Result<(), CloseReason> {
     // A custom transport can panic in poll_read, including when a failed writer poisoned
     // the mutex shared by tokio::io::split. Still run the normal session cleanup.
-    let read = read.map_err(|panic| {
-        tracing::error!(%panic, "session reader panicked");
-        CloseReason::InternalError
-    })?;
-
-    match read {
-        Ok(0) => Err(CloseReason::RemoteClosed),
+    match read.map_err(reader_panicked)? {
+        // The filter gets a chance to decode final packages before the session closes.
+        Ok(0) => Ok(()),
         Ok(_) => {
             session.touch();
             Ok(())
@@ -866,6 +915,11 @@ fn received<S>(
             Err(CloseReason::SocketError)
         }
     }
+}
+
+fn reader_panicked(panic: String) -> CloseReason {
+    tracing::error!(%panic, "session reader panicked");
+    CloseReason::InternalError
 }
 
 /// The reason to close a session whose data could not be decoded.
@@ -901,6 +955,7 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
     session: &Session<S>,
     package: P,
     scheduler: Option<&dyn DynPackageHandlingScheduler<P, S>>,
+    read_done: Option<&CancellationToken>,
 ) {
     let Some(handler) = &server.package_handler else {
         return;
@@ -925,25 +980,51 @@ async fn handle_package<P: Send + 'static, S: SessionState>(
         return;
     };
 
-    // Closing takes priority on every poll, but only a pending callback needs a waiter.
+    // Closing takes priority. After EOF, still allow an immediately ready error reply.
     let mut callback = pin!(catch_panic(async {
         on_error(session.clone(), error).await
     }));
-    let mut closed = pin!(session.closed());
+    let end = read_done.unwrap_or_else(|| session.close_token());
+    let mut closed = pin!(end.cancelled());
+    let started = Instant::now();
+    let mut timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let action = poll_fn(|cx| {
         if session.is_closed() {
-            return Poll::Ready(Ok(ErrorAction::Continue));
+            return Poll::Ready(Some(Ok(ErrorAction::Continue)));
+        }
+
+        if let Some(timer) = timer.as_mut() {
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
         }
 
         match callback.as_mut().poll(cx) {
-            Poll::Ready(action) => Poll::Ready(action),
-            Poll::Pending => closed.as_mut().poll(cx).map(|()| Ok(ErrorAction::Continue)),
+            Poll::Ready(action) => Poll::Ready(Some(action)),
+            Poll::Pending if closed.as_mut().poll(cx).is_ready() => {
+                Poll::Ready(Some(Ok(ErrorAction::Continue)))
+            }
+            Poll::Pending if timer.is_some() => Poll::Pending,
+            Poll::Pending => {
+                // Serial or saturated readers cannot observe EOF while waiting here.
+                // Start the timer lazily but include synchronous work on the first poll.
+                let deadline = checked_deadline(started, limit).unwrap_or(started);
+                if Instant::now() >= deadline {
+                    return Poll::Ready(None);
+                }
+                let mut sleep = Box::pin(tokio::time::sleep_until(deadline));
+                let elapsed = sleep.as_mut().poll(cx);
+                timer = Some(sleep);
+                elapsed.map(|()| None)
+            }
         }
     })
     .await;
+
     match action {
-        Ok(ErrorAction::Close) => session.close(CloseReason::ApplicationError),
-        Ok(ErrorAction::Continue) => {}
-        Err(panic) => tracing::error!(%panic, "error handler panicked"),
+        None => session.close(CloseReason::Timeout),
+        Some(Ok(ErrorAction::Close)) => session.close(CloseReason::ApplicationError),
+        Some(Ok(ErrorAction::Continue)) => {}
+        Some(Err(panic)) => tracing::error!(%panic, "error handler panicked"),
     }
 }

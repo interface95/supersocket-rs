@@ -19,7 +19,8 @@ The first release.
   per-session limits and timeouts. Closing a session cancels queued work and blocked error callbacks.
 - Pipeline filters: lines, terminators, fixed size, fixed header with a length field, begin and
   end marks, and transparent; filters can switch mid-stream. Decoders may hold state.
-  `CodecFilter` runs `tokio_util::codec` decoders (feature `codec`).
+  `CodecFilter` runs `tokio_util::codec` decoders (feature `codec`), including `decode_eof`.
+  Custom filters can return final packages through `PipelineFilter::filter_eof`.
 - Sessions with typed state, created with `Default` or from the connection, extensions, batched
   writes with back-pressure, `try_send` for broadcasts, and no buffers while idle.
 - Commands dispatched by key with command filters; middleware; serial or concurrent package
@@ -76,6 +77,12 @@ The first release.
 - `ServerBuilder::listener_factory` accepts a `ListenerFactory` or closure, binds at startup
   and releases newly bound listeners on rollback. Pre-bound listeners remain available for retry.
 
+- Error callbacks that suspend have a separate package handling timeout. Concurrent
+  error replies no longer hold up session cleanup after EOF. Closing during registration
+  prevents buffered handshake packages from reaching the handler.
+- Unix listener cleanup checks that the path still identifies its own socket. An extension
+  callback panic leaves the session map usable. Formatting a busy send queue never waits.
+
 ### UDP (`supersocket-udp`, feature `udp`)
 
 - `UdpListener::expose_key` optionally forwards the routing key to the connection metadata.
@@ -86,7 +93,9 @@ The first release.
   and replies larger than `max_send_size` go out as several datagrams.
 - Busy sessions drop datagrams before copying. Each blocked writer waits independently on the
   shared socket. Existing sessions keep receiving after `Server::stop_accepting`.
-- A panicking session key callback drops only the affected datagram. When the receive task
+- A panic while selecting, cloning, hashing or comparing a session key drops the affected
+  datagram. Receive buffers and channel capacities are clamped to supported limits.
+  When the receive task
   exits, existing streams can drain queued datagrams and then observe EOF.
 - The UDP listener keeps existing sessions and accepts new peers after transient receive
   errors. It retries once immediately and backs off on consecutive errors.
@@ -115,7 +124,8 @@ The first release.
 - A 204 response omits the body and any Content-Length or Transfer-Encoding fields.
 - Fixed-length responses use the actual body length and keep-alive decision. Responses to
   HEAD omit the payload. SSE detection reads all Accept fields and a zero heartbeat interval
-  disables heartbeats.
+  disables heartbeats. SSE stops subsequent HTTP request dispatch on the connection.
+  Setting `Content-Type` replaces the previous value without affecting repeatable fields.
 
 ### Client (`supersocket-client`)
 
@@ -155,6 +165,8 @@ The first release.
   (`subprotocol`), like SuperSocket's `UseCommand` and `UseWebSocketMessageHandler(protocol, ..)`;
   with feature `json`, `JsonWebSocketCommand` for messages whose body is JSON.
 - Sending a message in fragments with `send_fragmented`, on the server and the client.
+  Closing wakes waiting senders and rejects new fragment writers. Public sends require
+  a successful handshake. Keepalive settings are validated before the server starts.
 - WebSocket clients mask small frames directly in the send queue. Payloads of 4 KiB or more
   are masked before taking the queue lock. The receiver reuses complete payloads and allocates
   the compression window scratch buffer only when needed.

@@ -143,7 +143,9 @@ connection chooses between a text and a binary protocol for the rest of it.
 
 The decoders of the built-in filters may be closures with state, such as a text encoding. With
 the `codec` feature, `CodecFilter` runs any `tokio_util::codec::Decoder`, such as
-`LengthDelimitedCodec`, as a pipeline filter.
+`LengthDelimitedCodec`, as a pipeline filter. At EOF the adapter calls `decode_eof` until it
+returns no more packages. Custom filters can implement `PipelineFilter::filter_eof`. The default
+discards an incomplete package.
 
 Use `Server::builder_with_context` to choose framing per connection. The server creates the
 session state first. The factory can read `ctx.session_id()`, `ctx.connection()` and
@@ -438,10 +440,12 @@ WebSocketServer::builder()
     .await
 ```
 
-`session.close(CloseCode::NORMAL, "bye")` starts the closing handshake, and shutting the server
-down sends 1001 (going away) to every client. `max_package_length` limits both frames and
+Send a welcome message from `on_connected`. Sending during handshake validation returns
+`NotConnected`. `session.close(CloseCode::NORMAL, "bye")` starts the closing handshake and wakes
+tasks waiting on `closed()`. Shutting the server down sends 1001 (going away) to every client. `max_package_length` limits both frames and
 messages joined from fragments. `ping_interval` pings every client and `pong_timeout` closes
-those that stay silent, so connections whose peer vanished are noticed:
+those that stay silent. Both must be positive. With only a pong timeout, the interval defaults
+to half of it. Building fails if the resulting interval is zero or exceeds the clock range.
 
 ```rust
 WebSocketServer::builder()
@@ -775,7 +779,10 @@ With the `http` feature, `HttpFilter` cuts a connection into `HttpRequest`s, bod
 with keep-alive and chunked bodies, like SuperSocket's `SuperSocket.Http`. `respond` answers
 with an `HttpResponse` and keeps the connection alive when both sides allow it, and `start_sse`
 opens a Server-Sent Events stream with an optional heartbeat, sent only while nothing else is.
-A zero interval disables the heartbeat. For an ordinary fixed-length response the encoder uses
+A zero interval disables the heartbeat. SSE requires a completed handshake. Starting the stream
+stops further HTTP request dispatch while still detecting disconnects. Use serial handling to
+avoid pipelined requests starting early. The last `Content-Type` replaces any earlier values.
+SSE always uses `text/event-stream`. For an ordinary fixed-length response the encoder uses
 the actual body length and the final keep-alive decision, even if you supplied conflicting headers.
 Use `keep_alive(false)` to request closure. For `HEAD`, `respond` omits the body.
 For `204 No Content`, the encoder omits the body, `Content-Length` and `Transfer-Encoding`,

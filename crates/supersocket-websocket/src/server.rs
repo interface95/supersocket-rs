@@ -4,10 +4,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -25,6 +22,7 @@ use crate::{
     commands::{MessageHandler, SubprotocolBuilder, WebSocketCommands, text_command},
     deflate::{Accepted, Encoder, Setup},
     filter::{Handshake, HeadFilter, Package, Role, WebSocketPackage},
+    fragments::{Sending, closing},
     frame::{FIN, MAX_CLOSE_FRAME, MAX_HEADER_SIZE, OP_PING, OP_PONG, close_frame, encode_header},
     handshake::{HeadError, accept_response, read_request},
 };
@@ -46,13 +44,8 @@ pub struct WebSocketState<S = ()> {
     pub(crate) handler: OnceLock<MessageHandler<S>>,
     /// Compresses outgoing messages, when the extension was negotiated.
     pub(crate) compression: OnceLock<Encoder>,
-    /// Whether a close frame has been sent; nothing but control frames may follow it.
-    pub(crate) close_sent: AtomicBool,
     pub(crate) close_frame: OnceLock<CloseFrame>,
-    /// Taken for writing while a fragmented message is sent and for reading by every other
-    /// message send, so that a fragmented message is not interleaved with another while plain
-    /// sends do not wait for each other; control frames do not take it.
-    pub(crate) sending: tokio::sync::RwLock<()>,
+    pub(crate) sending: Sending,
     pub(crate) user: S,
 }
 
@@ -63,9 +56,8 @@ impl<S> WebSocketState<S> {
             protocol: OnceLock::new(),
             handler: OnceLock::new(),
             compression: OnceLock::new(),
-            close_sent: AtomicBool::new(false),
             close_frame: OnceLock::new(),
-            sending: tokio::sync::RwLock::new(()),
+            sending: Sending::default(),
             user,
         }
     }
@@ -84,7 +76,7 @@ impl<S> fmt::Debug for WebSocketState<S> {
         f.debug_struct("WebSocketState")
             .field("path", &self.request.get().map(HandshakeRequest::path))
             .field("protocol", &self.protocol.get())
-            .field("close_sent", &self.close_sent.load(Ordering::Relaxed))
+            .field("close_sent", &self.sending.is_closing())
             .finish_non_exhaustive()
     }
 }
@@ -107,6 +99,46 @@ struct Keepalive {
     pong_timeout: Option<Duration>,
 }
 
+impl Keepalive {
+    fn from_options(
+        interval: Option<Duration>,
+        pong_timeout: Option<Duration>,
+    ) -> Result<Option<Self>, Error> {
+        if pong_timeout == Some(Duration::ZERO) {
+            return Err(Error::InvalidOptions(
+                "pong_timeout must be greater than zero".into(),
+            ));
+        }
+
+        // Only the final pong timeout sets the default. An explicit interval always wins.
+        let Some(ping_interval) = interval.or_else(|| pong_timeout.map(|timeout| timeout / 2))
+        else {
+            return Ok(None);
+        };
+        if ping_interval.is_zero() {
+            return Err(Error::InvalidOptions(
+                "ping_interval must be greater than zero".into(),
+            ));
+        }
+
+        // Allow for the timer rounding the first deadline up to the next millisecond.
+        if tokio::time::Instant::now()
+            .checked_add(ping_interval)
+            .and_then(|tick| tick.checked_add(Duration::from_nanos(999_999)))
+            .is_none()
+        {
+            return Err(Error::InvalidOptions(
+                "ping_interval exceeds the clock's range".into(),
+            ));
+        }
+
+        Ok(Some(Self {
+            ping_interval,
+            pong_timeout,
+        }))
+    }
+}
+
 impl WebSocketServer {
     /// Starts building a WebSocket server.
     pub fn builder() -> WebSocketBuilder {
@@ -118,7 +150,8 @@ impl WebSocketServer {
             install: None,
             deferred: Vec::new(),
             state_factory: Arc::new(|_| ()),
-            keepalive: None,
+            ping_interval: None,
+            pong_timeout: None,
         }
     }
 }
@@ -161,7 +194,9 @@ impl<S: Send + Sync + 'static> WebSocketServer<S> {
         // truly waits for everything, like the server's own tasks.
         let watchdog = self.watchdog.lock().unwrap().take();
         if let Some(watchdog) = watchdog {
-            let _ = watchdog.await;
+            if let Err(error) = watchdog.await {
+                tracing::error!(%error, "WebSocket keepalive task failed");
+            }
         }
         self.server.shutdown().await;
     }
@@ -220,7 +255,8 @@ pub struct WebSocketBuilder<S = ()> {
     // final.
     deferred: Vec<Deferred<S>>,
     state_factory: StateFactory<S>,
-    keepalive: Option<Keepalive>,
+    ping_interval: Option<Duration>,
+    pong_timeout: Option<Duration>,
 }
 
 impl WebSocketBuilder {
@@ -266,7 +302,8 @@ impl WebSocketBuilder {
             install: None,
             deferred: Vec::new(),
             state_factory: Arc::new(factory),
-            keepalive: self.keepalive,
+            ping_interval: self.ping_interval,
+            pong_timeout: self.pong_timeout,
         }
     }
 }
@@ -307,6 +344,8 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
     /// [`request`](WebSocketSession::request). Returning a [`Rejection`] answers with that HTTP
     /// error and closes the connection; an [`Accept`] may add header fields to the response,
     /// such as a cookie. The session can be given data here, such as the user it belongs to.
+    /// WebSocket frames cannot be sent until the handshake is accepted. Send a welcome
+    /// message from [`on_connected`](Self::on_connected).
     pub fn on_handshake<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(WebSocketSession<S>) -> Fut + Send + Sync + 'static,
@@ -318,30 +357,19 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
 
     /// Pings every connected client this often. Browsers answer with a pong, which counts as
     /// activity, so with [`pong_timeout`](Self::pong_timeout) connections whose peer vanished are
-    /// noticed and closed. Default: no pings.
+    /// noticed and closed. The interval must be positive. Default: no pings.
     pub fn ping_interval(mut self, interval: Duration) -> Self {
-        let keepalive = self.keepalive.get_or_insert(Keepalive {
-            ping_interval: interval,
-            pong_timeout: None,
-        });
-        keepalive.ping_interval = interval;
+        self.ping_interval = Some(interval);
         self
     }
 
     /// Closes connections from which nothing, not even a pong, arrived for this long, with close
     /// code 1001. Checked on every ping, so it takes effect with
     /// [`ping_interval`](Self::ping_interval), and should be at least twice the interval.
-    /// Default: never.
+    /// Without an explicit ping interval, half this timeout is used. Both durations must be
+    /// positive. Default: never.
     pub fn pong_timeout(mut self, timeout: Duration) -> Self {
-        match &mut self.keepalive {
-            Some(keepalive) => keepalive.pong_timeout = Some(timeout),
-            None => {
-                self.keepalive = Some(Keepalive {
-                    ping_interval: timeout / 2,
-                    pong_timeout: Some(timeout),
-                })
-            }
-        }
+        self.pong_timeout = Some(timeout);
         self
     }
 
@@ -545,6 +573,7 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
 
     /// Checks the options and builds the server.
     pub fn build(self) -> Result<WebSocketServer<S>, Error> {
+        let keepalive = Keepalive::from_options(self.ping_interval, self.pong_timeout)?;
         let max_size = self.options.max_package_length;
         let deflate = self.deflate;
         let settings = Settings {
@@ -568,7 +597,7 @@ impl<S: Send + Sync + 'static> WebSocketBuilder<S> {
         }
         Ok(WebSocketServer {
             server: builder.build()?,
-            keepalive: self.keepalive,
+            keepalive,
             stop: CancellationToken::new(),
             watchdog: std::sync::Mutex::new(None),
         })
@@ -662,7 +691,7 @@ where
                 };
             }
             Package::Ping(payload) => {
-                if !session.close_sent.load(Ordering::Acquire) {
+                if !session.sending.is_closing() {
                     let _ = send_frame(session, FIN | OP_PONG, &payload).await;
                 }
             }
@@ -671,7 +700,7 @@ where
                 if let Some(frame) = frame {
                     let _ = session.close_frame.set(frame);
                 }
-                if session.close_sent.swap(true, Ordering::AcqRel) {
+                if !session.sending.start_close() {
                     // The client answered our close frame: the closing handshake is complete.
                     session.close(CloseReason::LocalClosed);
                 } else {
@@ -682,7 +711,7 @@ where
             }
             Package::Violation(code, why) => {
                 tracing::debug!(%code, why, "WebSocket protocol violation");
-                if !session.close_sent.swap(true, Ordering::AcqRel) {
+                if session.sending.start_close() {
                     let _ = send_close(session, Some(code), why);
                 }
                 session.close(CloseReason::ProtocolError);
@@ -701,7 +730,7 @@ where
             CloseReason::ApplicationError | CloseReason::InternalError => CloseCode::INTERNAL_ERROR,
             _ => CloseCode::NORMAL,
         };
-        if !session.close_sent.swap(true, Ordering::AcqRel) {
+        if session.sending.start_close() {
             let _ = send_close(session, Some(code), "");
         }
     }
@@ -782,7 +811,7 @@ async fn run_keepalive<S: Send + Sync + 'static>(
         }
         let now = std::time::Instant::now();
         server.info().sessions().for_each(|session| {
-            if session.close_sent.load(Ordering::Acquire) {
+            if session.sending.is_closing() || session.is_closed() {
                 return;
             }
             let silent = now.saturating_duration_since(session.last_received_time());
@@ -811,10 +840,16 @@ pub(crate) fn try_send_frame<S>(session: &Session<S>, first: u8, payload: &[u8])
 
 /// Sends a frame with the first byte `first` without copying the payload into a buffer first.
 pub(crate) async fn send_frame<S>(
-    session: &Session<S>,
+    session: &Session<WebSocketState<S>>,
     first: u8,
     payload: &[u8],
 ) -> io::Result<()> {
+    // The transport can start closing while a send waits for fragments or compression.
+    // The shutdown hook uses send_close directly, before the queue is sealed.
+    if session.sending.is_closing() || session.is_closed() {
+        return Err(closing());
+    }
+
     let mut header = [0; MAX_HEADER_SIZE];
     let size = encode_header(first, payload.len(), None, &mut header);
     session.send_vectored(&[&header[..size], payload]).await

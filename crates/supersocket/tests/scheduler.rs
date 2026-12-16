@@ -271,3 +271,41 @@ async fn package_needs_neither_clone_nor_sync() {
     assert_eq!(client.bytes(4).await, b"test");
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn stopping_dispatch_during_admission_skips_the_handler() {
+    struct Stop;
+
+    impl PackageHandlingScheduler<TextPackage> for Stop {
+        async fn schedule(&self, task: PackageTask<'_, TextPackage>) -> HandlerResult {
+            task.session().stop_dispatching();
+            task.run().await
+        }
+    }
+
+    let (ran, mut called) = mpsc::unbounded_channel();
+    let server = Server::builder(LineFilter::default)
+        .package_handling_scheduler(Stop)
+        .on_package(move |_, _| {
+            ran.send(()).unwrap();
+            std::future::ready(Ok(()))
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    let (mut peer, stream) = tokio::io::duplex(128);
+    server
+        .serve_connection(stream, supersocket::ConnectionInfo::default())
+        .unwrap();
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    peer.write_all(b"tail\r\n").await.unwrap();
+    peer.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    timeout(WAIT, peer.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    server.shutdown().await;
+    assert!(called.try_recv().is_err());
+}

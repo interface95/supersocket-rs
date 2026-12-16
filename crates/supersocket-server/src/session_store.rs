@@ -211,6 +211,7 @@ impl<S> SessionContainer<S> {
     }
 
     /// A snapshot of all sessions.
+    #[inline]
     pub fn all(&self) -> Vec<Session<S>> {
         match &self.store {
             Store::Local(sessions) => sessions.read().unwrap().values().cloned().collect(),

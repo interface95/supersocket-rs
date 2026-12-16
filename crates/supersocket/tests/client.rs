@@ -703,3 +703,73 @@ async fn packages_arriving_while_closing_still_reach_the_handler() {
     timeout(WAIT, closing).await.unwrap().unwrap();
     assert!(sender.is_closed());
 }
+
+#[tokio::test]
+async fn both_ends_dispatch_the_final_package_before_remote_close() {
+    struct Tail;
+
+    impl PipelineFilter for Tail {
+        type Package = Bytes;
+
+        fn filter(
+            &mut self,
+            _: &mut BytesMut,
+        ) -> Result<Option<Bytes>, supersocket::ProtocolError> {
+            Ok(None)
+        }
+
+        fn filter_eof(
+            &mut self,
+            buf: &mut BytesMut,
+        ) -> Result<Option<Bytes>, supersocket::ProtocolError> {
+            Ok((!buf.is_empty()).then(|| buf.split().freeze()))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = EasyClient::builder(|| Tail)
+        .connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    peer.write_all(b"last").await.unwrap();
+    peer.shutdown().await.unwrap();
+    assert_eq!(
+        timeout(WAIT, client.receive())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some(b"last".as_slice())
+    );
+    assert!(client.receive().await.unwrap().is_none());
+
+    for handshake in [false, true] {
+        let mut builder = Server::builder(|| Tail).on_package(async |session, bytes| {
+            session.complete_handshake();
+            session.send(bytes).await?;
+            Ok(())
+        });
+        if handshake {
+            builder = builder.require_handshake();
+        }
+        let server = builder.build().unwrap();
+        server.start().unwrap();
+        let (mut peer, stream) = tokio::io::duplex(128);
+        server
+            .serve_connection(stream, supersocket::ConnectionInfo::default())
+            .unwrap();
+        peer.write_all(b"final").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        timeout(
+            WAIT,
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply, b"final");
+        server.shutdown().await;
+    }
+}
