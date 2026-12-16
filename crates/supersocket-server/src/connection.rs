@@ -568,10 +568,12 @@ where
             return None;
         }
     };
+
     if deadline_expired(deadline) {
         tracing::debug!("connection setup timed out");
         return None;
     }
+
     let limits = read_options(&server.info.current_options());
     let packages = PackageReader::with_buffered(reader, filter, limits, buffered);
     let session = Session::new(

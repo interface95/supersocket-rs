@@ -28,12 +28,14 @@ use crate::{
     BoxError, BoxFuture, Error, HandlerResult, connection,
     connection_factory::{ConnectionFactory, ListenerSetup},
     filter_factory::{FilterContext, FilterFactory},
+    handoff::WorkerHandoff,
     layer::{DynStreamLayer, StreamLayer},
     listener::{DynListener, ListenAddr, Listener, ListenerFactory},
     middleware::{DynMiddleware, Middleware},
     options::{ListenOptions, ServerOptions, checked_deadline},
     scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
+    worker_pool::WorkerPool,
 };
 
 mod admission;
@@ -367,6 +369,8 @@ pub struct ServerBuilder<P, S = ()> {
     scheduler: Option<Box<dyn DynPackageHandlingScheduler<P, S>>>,
     /// Listeners of other transports, besides those in the options.
     listeners: Vec<ListenerRegistration>,
+    worker_pool: Option<WorkerPool>,
+    worker_handoff: WorkerHandoff,
 }
 
 impl<P: Send + 'static> ServerBuilder<P> {
@@ -424,6 +428,8 @@ impl<P: Send + 'static> ServerBuilder<P> {
             sessions: None,
             scheduler: None,
             listeners: self.listeners,
+            worker_pool: self.worker_pool,
+            worker_handoff: self.worker_handoff,
         }
     }
 }
@@ -603,6 +609,25 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// listeners and [`Server::serve_connection`]. A listener-specific factory takes precedence.
     pub fn connection_factory(mut self, factory: impl ConnectionFactory) -> Self {
         self.setup = self.setup.connection_factory(factory);
+        self
+    }
+
+    /// Runs the connections this server accepts on the workers of `pool` instead of the runtime
+    /// that called [`Server::start`]: each TCP or Unix connection is assigned to one worker in
+    /// turn and stays there. The sessions of all workers share this server's session container,
+    /// connection limit and shutdown. Connections from custom listeners and
+    /// [`Server::serve_connection`] keep running on the caller's runtime, which drives their
+    /// I/O. See [`WorkerPool`] for what running on a worker means for handlers. Several servers
+    /// may share a pool; a server never shuts it down.
+    pub fn worker_pool(mut self, pool: WorkerPool) -> Self {
+        self.worker_pool = Some(pool);
+        self
+    }
+
+    /// Chooses how accepted sockets reach a worker. Unstable: for benchmarks and tests.
+    #[doc(hidden)]
+    pub fn worker_handoff(mut self, handoff: WorkerHandoff) -> Self {
+        self.worker_handoff = handoff;
         self
     }
 
@@ -799,6 +824,8 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
                 idle_scan: OnceLock::new(),
+                worker_pool: self.worker_pool,
+                worker_handoff: self.worker_handoff,
             }),
         })
     }
@@ -893,6 +920,11 @@ pub(crate) struct ServerInner<P, S> {
     // The idle scanner must run while a replaced server drains, but cannot itself keep
     // the drain open. Shutdown waits for it separately before finalizing middleware.
     idle_scan: OnceLock<TaskTracker>,
+    // The next step of this feature dispatches connection tasks to these workers.
+    #[allow(dead_code)]
+    pub(crate) worker_pool: Option<WorkerPool>,
+    #[allow(dead_code)]
+    pub(crate) worker_handoff: WorkerHandoff,
 }
 
 impl<P, S> ServerInner<P, S> {
@@ -1245,6 +1277,8 @@ impl<P: Send + 'static> Server<P> {
             scheduler: None,
             session_factory: Arc::new(|_| ()),
             listeners: Vec::new(),
+            worker_pool: None,
+            worker_handoff: WorkerHandoff::default(),
         }
     }
 }

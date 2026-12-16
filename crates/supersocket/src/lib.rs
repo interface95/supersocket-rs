@@ -68,6 +68,8 @@ pub use supersocket_quic as quic;
 pub use supersocket_server as server;
 #[cfg(feature = "gzip")]
 pub use supersocket_server::GzipLayer;
+#[doc(hidden)]
+pub use supersocket_server::WorkerHandoff;
 pub use supersocket_server::{
     AsyncCommand, AsyncCommandExt, BoxError, BoxStream, CloseReason, CommandContext,
     CommandContextFilter, CommandFilter, Commands, ConnectionInfo, ContextFiltered, Detached,

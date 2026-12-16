@@ -95,4 +95,6 @@ pub use tokio_rustls::rustls;
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+#[doc(hidden)]
+pub use handoff::WorkerHandoff;
 pub use worker_pool::{WorkerPool, WorkerPoolBuilder, WorkerPoolError};

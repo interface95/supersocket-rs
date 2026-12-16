@@ -12,6 +12,19 @@ use tokio::{
     runtime::Handle,
 };
 
+/// How a connection accepted on the caller's runtime reaches a worker's I/O driver. Unstable:
+/// both ways exist so that they can be compared, and one of them will be removed.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkerHandoff {
+    /// Registers the accepted socket with the worker while accepting.
+    #[default]
+    Enter,
+    /// Registers the socket with the accepting runtime first, then moves it to the worker.
+    Reregister,
+}
+
 /// Accepts one connection on `listener`, which stays registered with the runtime polling this
 /// future, and registers the accepted stream with `worker`'s I/O driver.
 ///
