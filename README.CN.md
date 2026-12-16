@@ -1,11 +1,11 @@
 # supersocket-rs
 
-[English](README.md)
+[English](README.md) | [更新日志](CHANGELOG.md)
 
 基于 [tokio](https://tokio.rs) 的 Rust 套接字服务器框架，架构参照 .NET 的
 [SuperSocket](https://github.com/kerryjiang/SuperSocket)。
 
-你只需要描述字节流怎么切成包、每个包怎么处理；接受连接、缓冲、分包、会话、超时、TLS 和优雅关闭都由
+你只需要描述字节流怎么切成包、每个包怎么处理；接受连接、缓冲、分包、会话、超时、TLS 与优雅关闭都由
 supersocket-rs 负责。
 
 ```rust
@@ -25,72 +25,216 @@ async fn main() -> Result<(), supersocket::Error> {
 }
 ```
 
-> **状态：** 早期开发阶段，还没有发布到 crates.io，API 仍可能调整。需要 Rust 1.85 或更高版本。
+> **状态：** 早期开发阶段，尚未发布到 crates.io，API 仍可能调整。需要 Rust 1.85 及以上版本（edition 2024），工作区在 `[workspace.lints.rust]` 中启用 `unsafe_code = "forbid"`。
 
-## 功能
+## 目录
 
-- **协议过滤器**把字节流切成包：按行、按结束符、定长、带长度字段的定长包头、首尾标记，也可以自己实现。
-  过滤器可以在连接中途切换到另一个过滤器。
-- **会话**是很轻的句柄，可以克隆到别的任务里随时发送。可以挂带类型的会话状态，也可以通过扩展表挂任意数据。
-- **命令**按 key 分发包，命令过滤器在命令执行前后运行；任意类型的包都能映射成带 key 的包再分发，命令正文还可以是 JSON。
-- **中间件**能看到会话的建立和关闭，也可以拒绝会话。
-- 每个会话的包可以**串行或并发**处理，有处理超时，出错时由错误回调决定会话是否继续。处理函数 panic 会被捕获并交给错误回调，不会拖垮服务。
-- **合并发送**：处理一批包期间排队的数据用一次系统调用发出；对方读得慢时 `send` 会等待，也可以设发送超时。
-  `send_with` 把回复直接编码进发送缓冲区。
-- **空闲会话不占缓冲区**，大量长期空闲的连接也很省内存。
-- **客户端**照 SuperSocket 的 `EasyClient` 设计：通过一串连接器建立连接（先 TCP 或 HTTP CONNECT、SOCKS4、SOCKS5 代理，再套 TLS），
-  复用服务端的协议过滤器和发送队列。
-- **WebSocket**（RFC 6455）服务端和客户端建在同一个核心上：握手过滤器读完升级请求后切换到帧过滤器，握手完成后会话才算连上。
-  分片、ping 和关闭握手都替你处理好了，大消息可以分片发送，并和 tungstenite 做过互通测试。
-- 通过 rustls 支持 **TLS**，包括客户端证书认证；部署在负载均衡后面时支持 **PROXY protocol** v1 和 v2；
-  每个监听地址可以单独设置 TCP keepalive 和 socket 收发缓冲区。
-- **任意传输层**：TCP 监听器旁边可以配 Unix 套接字监听器，自己的传输层实现 `Listener` 即可接入；stdin/stdout、
-  HTTP 升级后的连接也能交给服务端处理；连接还可以套上**流包装层**，比如内置的 gzip 压缩。会话也可以把连接交还出来，
-  让另一个协议接管。
-- **UDP**：一个监听器把数据报按发送方分成会话，过滤器、命令和中间件在 UDP 上照常工作。
-- **KCP** 在 UDP 上提供可靠有序的字节流，支持标准 KCP 和 SuperSocket.Kcp 的 Hello 握手。
-- **QUIC**：基于 `quinn` 和 TLS 1.3（`rustls`）在 UDP 上提供加密的多路复用字节流，每条双向流成为一个会话，多个客户端可以共用同一条连接而不会跨流队头阻塞。
-- **HTTP/1.1**：请求过滤器支持 keep-alive 和分块正文，附带响应类型和 Server-Sent Events，适合在自己的协议之外再提供 HTTP 接口。
-- **配置**可以从 TOML 或 JSON 文件读取，并用环境变量覆盖；日志用 **tracing**；收到 Ctrl+C 或 SIGTERM 时优雅关闭。
+- [功能特性](#功能特性)
+- [快速开始](#快速开始)
+  - [安装依赖](#安装依赖)
+  - [Feature 开关](#feature-开关)
+  - [运行示例](#运行示例)
+- [架构与工作区](#架构与工作区)
+  - [连接生命周期](#连接生命周期)
+  - [工作区 Crate 一览](#工作区-crate-一览)
+- [核心服务端指南](#核心服务端指南)
+  - [协议过滤器](#协议过滤器)
+  - [会话](#会话)
+  - [命令与过滤器](#命令与过滤器)
+  - [中间件](#中间件)
+  - [综合示例：自定义会话、命令与中间件](#综合示例自定义会话命令与中间件)
+  - [包处理、错误、超时与调度](#包处理错误超时与调度)
+  - [服务生命周期、限流与停机](#服务生命周期限流与停机)
+- [传输层、安全与流包装层](#传输层安全与流包装层)
+  - [TLS](#tls)
+  - [PROXY Protocol 与 TCP 套接字调优](#proxy-protocol-与-tcp-套接字调优)
+  - [Unix 套接字、自定义监听器与流包装层](#unix-套接字自定义监听器与流包装层)
+  - [UDP](#udp)
+  - [KCP](#kcp)
+  - [QUIC](#quic)
+- [应用层协议](#应用层协议)
+  - [WebSocket](#websocket)
+  - [HTTP/1.1 与 Server-Sent Events](#http11-与-server-sent-events)
+- [客户端](#客户端)
+  - [EasyClient](#easyclient)
+  - [连接器链、代理与自定义传输层](#连接器链代理与自定义传输层)
+  - [UDP 客户端](#udp-客户端)
+- [配置与多实例托管](#配置与多实例托管)
+  - [加载 ServerOptions](#加载-serveroptions)
+  - [多实例启动与托管](#多实例启动与托管)
+  - [热重载与持久化运行时变更](#热重载与持久化运行时变更)
+- [性能与调优](#性能与调优)
+- [路线图](#路线图)
+- [许可证](#许可证)
 
-## 开始使用
+## 功能特性
 
-在第一个版本发布之前，先直接依赖仓库：
+**核心服务端与分包**
+
+- **协议过滤器**：内置按行、按结束符、定长、定长包头带长度字段、首尾标记、透传、多阶段 `PackagePartsFilter` 以及复用 `tokio_util::codec` 的 `CodecFilter`（`codec` feature）；支持连接中途切换协议，以及通过 `builder_with_context` / `FilterFactory` 按连接选择过滤器。
+- **会话**：轻量可克隆的 `Session` 句柄，支持带类型的 `SessionState`、`Extensions` 扩展表、共享 `.service(T)`、自定义 `SessionStore` 以及认证后的业务键绑定（`bind_key` / `get_by_key`）。
+- **命令与过滤器**：按 key 分发的 `Commands`，支持前后 `CommandFilter`、单次调用上下文 `CommandContextFilter`、任意包映射（`commands_with`）、JSON 命令（`json` feature）以及基于 `#[command]` 属性宏的自动发现与分组注册（`command-discovery` feature）。
+- **中间件**：按 `order()` 排序的会话 `Middleware`，覆盖服务启停与会话建立/关闭生命周期，并可在准入阶段拒绝连接。
+- **包处理与容错**：每个会话支持串行或并发包处理、跨会话 `PackageHandlingScheduler`，内置包处理、空闲、握手、发送与关闭超时，以及 `on_error` / `on_error_with_context` 和全链路 panic 隔离（绝不拖垮服务）。
+- **低开销 I/O 与内存安全**：单任务内联批量写出与背压、发送超时、直接写入发送缓冲区（`send_with` / `send_fmt!` / `send_vectored`）、线程本地缓冲区复用、空闲会话零缓冲占用；全工作区零 `unsafe`（`unsafe_code = "forbid"`）。
+
+**传输层、安全与流包装层**
+
+- **TLS 与代理透传**：基于 `rustls` 的 TLS 与双向 TLS（`tls` feature）、负载均衡器后的 PROXY protocol v1/v2，以及每监听器独立的 TCP keepalive、收发缓冲区大小与 `SO_REUSEPORT`（`reuse_port`）。
+- **任意传输层与协议移交**：内置 Unix 域套接字、自定义 `Listener` / `ListenerFactory`、外部连接接入（`serve_connection`）、`session.detach()` 协议移交、`StreamLayer`（内置 `GzipLayer`）与自定义 `ConnectionFactory`。
+- **UDP / KCP / QUIC**：内置 UDP 会话路由（`udp` feature）、KCP 可靠有序流（`kcp` feature，支持标准模式与 .NET SuperSocket.Kcp Hello 握手）以及基于 `quinn` + `rustls` 的 TLS 1.3 多路复用 QUIC 双向流（`quic` feature）。
+
+**应用层协议**
+
+- **WebSocket（RFC 6455）**：建在同一个核心上的服务端与客户端，支持握手校验、子协议、命令分发、分片发送、`permessage-deflate` 压缩（`deflate` feature）、自定义扩展（`WebSocketExtensionFactory`）、接管已升级连接（`serve_upgraded`）及独立 `WebSocketCodec` / `WebSocketStream`，并与 `tokio-tungstenite` 做过互通测试。
+- **HTTP/1.1 与 SSE（`http` feature）**：轻量级 HTTP/1.1 服务端，支持 keep-alive、分块正文、RFC 9112 报文定界校验、关闭定界流式响应（`HttpStreamWriter`）以及带空闲心跳的 Server-Sent Events（`SseWriter`）。
+
+**客户端**
+
+- **EasyClient**：参照 SuperSocket `EasyClient` 设计，支持可复用 `ClientBuilder`、拉取与后台回调（`start_receive`）模式、`TypedClientSender` 与 `Connector` / `ConnectorChain`（TCP、HTTP CONNECT / SOCKS4 / SOCKS5 代理、TLS、Gzip，以及 KCP / QUIC 等自定义 `.transport(...)`）。
+- **数据报与 WebSocket 客户端**：`UdpClient` 与 `DatagramFilter`（位于 `client` feature 下），以及 `WebSocketClient`。
+
+**配置与运维**
+
+- **配置管理**：支持从 TOML / JSON 配置文件加载 `ServerOptions` 并通过 `SUPERSOCKET__*` 环境变量覆盖（`config` feature）。
+- **多实例托管与热重载**：`Bootstrap` 与 `ServerHost`（`config` feature）支持按名称托管多个实例、配置文件热重载、已有连接在线生效与优雅排空，以及持久化运行时 `add` / `update` / `remove`。
+- **可观测性与优雅停机**：集成 `tracing` 日志，内置 Ctrl+C / SIGTERM 优雅停机信号（`shutdown_signal`）。
+
+## 快速开始
+
+### 安装依赖
+
+在发布到 crates.io 之前，直接通过 Git 依赖仓库：
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }  # 可选 feature："tls"、"config"、"client"、"proxy"、"websocket"、"deflate"、"gzip"、"codec"、"command-discovery"、"json"、"udp"、"kcp"、"quic"、"http"
+supersocket = { git = "https://github.com/interface95/supersocket-rs" }
+# 按需启用可选 feature，例如：
+# supersocket = { git = "https://github.com/interface95/supersocket-rs", features = ["tls", "websocket", "config"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-`crates/supersocket/examples` 里有可以直接运行的示例：
+`supersocket` 默认不开启任何可选 feature。核心 TCP / Unix 服务端、内置协议过滤器、会话、命令、中间件与 PROXY protocol 无需额外 feature 即可使用；需要 TLS、客户端、WebSocket、配置、UDP/KCP/QUIC 或 HTTP 时按需开启对应 feature。
+
+### Feature 开关
+
+| Feature | 依赖 / 联动 | 说明 | `prelude` 导出 |
+|---|---|---|---|
+| `tls` | 服务端 TLS；配合 `client` 启用 `TlsConnector`，配合 `websocket,client` 启用 `wss://` | 基于 `rustls` 的 TLS 与双向认证（`TlsInfo`、`TlsOptions::with_config`） | — |
+| `config` | — | 从 TOML/JSON 与环境变量加载 `ServerOptions`；`Bootstrap` / `ServerHost` 热重载与运行时管理 | `Bootstrap`、`ServerConfig` |
+| `client` | 与 `websocket` / `kcp` / `quic` / `tls` / `gzip` 组合时解锁对应客户端能力 | `EasyClient`、`UdpClient`、`Connector` / `ConnectorChain`、`TypedClientSender` | `EasyClient`、`ClientSender` |
+| `proxy` | 自动开启 `client` | `HttpConnector`（CONNECT）、`Socks4Connector`、`Socks5Connector`、`ProxyConnector` | *（继承 `client`）* |
+| `websocket` | 可配合 `client` / `tls` / `deflate` / `json` / `command-discovery` | RFC 6455 `WebSocketServer`、子协议、命令、自定义扩展、`WebSocketUpgrade`、独立 `WebSocketCodec` / `WebSocketStream` | — |
+| `deflate` | 自动开启 `websocket` | RFC 7692 `permessage-deflate`（`CompressionOptions`），服务端与（配合 `client`）客户端均支持 | — |
+| `gzip` | 配合 `client` 解锁 `GzipConnector` | 连接双向 gzip 压缩（`GzipLayer`） | — |
+| `codec` | — | `CodecFilter`，将任意 `tokio_util::codec::Decoder` 作为协议过滤器运行 | — |
+| `command-discovery` | 配合 `websocket` 解锁 `WebSocketCommands::discover*` | `#[command]` 属性宏、`Commands::discover`、`Commands::discover_group` | `command`（`#[command]`） |
+| `json` | 配合 `websocket` 解锁 `JsonWebSocketCommand` | 正文为 JSON 的命令 `JsonCommand` / `Json` | — |
+| `udp` | 仅用于服务端（`UdpClient` 属于 `client`） | `UdpListener`、`UdpListenerFactory`、`SessionKey`、`RouteResolver` | `UdpServerBuilderExt` |
+| `kcp` | 配合 `client` 解锁 `KcpConnector` | UDP 上的可靠有序 KCP 流（`KcpListener`、`KcpConfig`、`KcpHandshake`） | `KcpServerBuilderExt` |
+| `quic` | 配合 `client` 解锁 `QuicClientConfig` / `QuicConnector` / `QuicConnection`（内置 `quinn` + `rustls`，不依赖 `tls` feature） | UDP 上的 TLS 1.3 多路复用 QUIC 流（`QuicListener`、`QuicServerConfig`、`QuicInfoExt`） | `QuicServerBuilderExt` |
+| `http` | — | HTTP/1.1 `HttpFilter`、`HttpRequest`、`HttpResponse`、`HttpStreamWriter`、`SseWriter` | — |
+
+### 运行示例
+
+[`crates/supersocket/examples`](crates/supersocket/examples) 里包含 22 个可直接运行的示例。基于行的示例（`LineFilter` / `CommandLineFilter`）要求以 `\r\n`（CRLF）结尾，可以用 `printf 'hello\r\n' | nc 127.0.0.1 4040` 测试：
+
+**核心服务端**
 
 ```sh
-cargo run --example echo_server        # nc 127.0.0.1 4040
+cargo run --example echo_server        # printf 'hello\r\n' | nc 127.0.0.1 4040
 cargo run --example command_server
 cargo run --example discovery_server --features command-discovery
-cargo run --example session_server    # 自定义会话、命令与中间件配合使用
+cargo run --example session_server     # 自定义会话、命令与中间件配合使用
 cargo run --example custom_protocol
 cargo run --example live_chat
-cargo run --example tls_echo_server --features tls
-cargo run --example config_server --features config
-cargo run --example bootstrap --features config         # 按名称管理多个服务
-cargo run --example echo_client --features client     # 先运行 echo_server
-cargo run --example proxy_client --features proxy -- 127.0.0.1:1080 example.com:80
-cargo run --example websocket_echo_server --features websocket
-cargo run --example websocket_chat --features websocket
-cargo run --example websocket_client --features websocket,client   # 先运行 websocket_echo_server
-cargo run --example udp_echo_server --features udp     # nc -u 127.0.0.1 4040
-cargo run --example kcp_echo_server --features kcp
-cargo run --example kcp_echo_client --features kcp,client  # 先运行 kcp_echo_server
-cargo run --example quic_echo_server --features quic
-cargo run --example quic_echo_client --features quic,client  # 先运行 quic_echo_server
-cargo run --example http_server --features http        # curl -N http://127.0.0.1:8080/events
 cargo run --example switch_protocol    # 第一行选择 TEXT 或 BINARY
 cargo run --example stdio_server       # 在标准输入输出上跑命令
 ```
 
-## 使用说明
+**安全与配置**
+
+```sh
+cargo run --example tls_echo_server --features tls                   # 未传参数时自动生成自签证书，也可传 -- cert.pem key.pem
+cargo run --example config_server --features config
+cargo run --example bootstrap --features config                      # 可选：-- servers.toml
+```
+
+**传输层**
+
+```sh
+cargo run --example udp_echo_server --features udp                   # printf 'hello\r\n' | nc -u 127.0.0.1 4040
+cargo run --example kcp_echo_server --features kcp                   # 追加 -- supersocket 使用 Hello 握手
+cargo run --example kcp_echo_client --features kcp,client            # 先运行 kcp_echo_server；可追加 -- supersocket
+cargo run --example quic_echo_server --features quic                 # 未传参数时自动生成自签证书，也可传 -- cert.pem key.pem
+cargo run --example quic_echo_client --features quic,client          # 先运行 quic_echo_server；可选：-- cert.pem
+```
+
+**应用层协议**
+
+```sh
+cargo run --example websocket_echo_server --features websocket       # 或 --features websocket,deflate
+cargo run --example websocket_chat --features websocket
+cargo run --example websocket_client --features websocket,client     # 先运行 websocket_echo_server；可加 ,deflate 或传入 URL 参数
+cargo run --example http_server --features http                      # curl -N http://127.0.0.1:8080/events
+```
+
+**客户端**
+
+```sh
+cargo run --example echo_client --features client                    # 先运行 echo_server
+cargo run --example proxy_client --features proxy -- 127.0.0.1:1080 example.com:80
+```
+
+此外，`bench_echo` 和 `bench_pipeline` 是压测用服务端，构建与运行方式见 [`tools/bench`](tools/bench/README.md)。
+
+## 架构与工作区
+
+### 连接生命周期
+
+每条进入服务端的连接按以下管线流转：
+
+```text
+Listener / accept（max_connections 名额）
+  -> TCP 选项与 configure_socket
+  -> PROXY protocol v1/v2
+  -> on_accept
+  -> TLS 握手
+  -> StreamLayer（全局 -> 单监听器）
+  -> ConnectionFactory（单监听器覆盖全局）
+  -> SessionState -> FilterFactory -> PipelineFilter::set_context
+  -> Middleware::register_session
+  -> [可选 require_handshake 直至 complete_handshake()]
+  -> SessionContainer + on_connected
+  -> PackageReader + PipelineFilter
+       -> [PackageHandlingScheduler]
+       -> PackageHandler / Commands
+       -> SendQueue（单任务内联批量写出）
+  -> closing 钩子 -> 排空发送队列 -> 移出 SessionContainer
+  -> Middleware::unregister_session -> on_closed
+```
+
+连接拿到名额后，`handshake_timeout` 统一约束从 PROXY protocol 头读取、TLS 握手、流包装层、`ConnectionFactory`、`Middleware::register_session` 到可选协议握手完成的全部阶段。所有用户回调均运行在 panic 隔离之下（`catch_panic` / `catch_panic_sync`），单个连接异常不会影响其他连接；会话空闲时自动释放读写缓冲区。
+
+### 工作区 Crate 一览
+
+| Crate / 目录 | 说明 |
+|---|---|
+| `supersocket` | 门面 crate，统一 re-export 核心类型、可选协议模块与 `prelude` |
+| `supersocket-proto` | 协议分包层（`PipelineFilter`、内置过滤器、`PackagePartsFilter`、`PackageEncoder`、`TextPackage`、`CommandPackage`、`ProtocolError`）——**默认不依赖 `tokio`**（仅可选 `codec` feature 引入 `tokio-util`） |
+| `supersocket-connection` | 底层连接读写器（`PackageReader`）、单任务内联批量 `SendQueue`、`Rewind`、可选 `gzip` 流、`send_fmt!` 与 panic 隔离 |
+| `supersocket-server` | 核心服务端、会话、命令、中间件、调度器、TLS、PROXY protocol、配置与 `Bootstrap` / `ServerHost` |
+| `supersocket-client` | `EasyClient`、`UdpClient`、`TypedClientSender`、`Connector` / `ConnectorChain` 与代理连接器 |
+| `supersocket-macros` | `#[command]` 过程宏，用于启动期命令自动发现（`command-discovery` feature） |
+| `supersocket-websocket` | RFC 6455 WebSocket 服务端、客户端、`permessage-deflate`、自定义扩展与独立编解码器 |
+| `supersocket-udp` | `UdpListener`、`UdpListenerFactory`、`SessionKey` 与异步 `RouteResolver` |
+| `supersocket-kcp` | 基于 UDP 的 KCP 监听器、连接器与 SuperSocket.Kcp Hello 握手 |
+| `supersocket-quic` | 基于 `quinn` + `rustls` 的 QUIC 监听器、连接器、`QuicInfoExt` 与多路复用 `QuicConnection` |
+| `supersocket-http` | 轻量级 HTTP/1.1 请求过滤器、响应编码、流式响应与 Server-Sent Events |
+| [`tools/bench`](tools/bench) | 压测客户端与对比工具（`supersocket-bench`） |
+| [`fuzz/`](fuzz) | 5 个 `cargo-fuzz` 目标：`proto_filters`、`proxy_protocol`、`websocket_handshake`、`websocket_server`、`websocket_client` |
+
+## 核心服务端指南
 
 ### 协议过滤器
 
@@ -98,15 +242,19 @@ cargo run --example stdio_server       # 在标准输入输出上跑命令
 |---|---|---|
 | `LineFilter` | 以 `\r\n` 结尾的行 | `TextPackage` |
 | `CommandLineFilter` | `KEY 参数1 参数2\r\n` | `CommandPackage` |
-| `TerminatorFilter` | 任意结束符 | 自定义 |
-| `FixedSizeFilter` | 固定长度 | 自定义 |
-| `FixedHeaderFilter` | 包头里带包体长度 | 自定义 |
+| `TerminatorFilter` | 任意字节结束符 | 自定义 |
+| `FixedSizeFilter` | 固定字节长度 | 自定义 |
+| `FixedHeaderFilter` | 定长包头里带包体长度 | 自定义 |
 | `BeginEndMarkFilter` | 首尾标记 | 自定义 |
-| `TransparentFilter` | 不分包 | `Bytes` |
+| `TransparentFilter` | 不分包（每次读取即为一个包） | `Bytes` |
+| `PackagePartsFilter` | 跨多个读取阶段组装同一个包 | 自定义 |
+| `CodecFilter`（`codec` feature） | 复用任意 `tokio_util::codec::Decoder` | 解码器 `Item` |
 
 带定长包头的二进制协议，实现 `FixedHeaderProtocol` 即可：
 
 ```rust
+use supersocket::{FixedHeaderFilter, FixedHeaderProtocol, bytes::Bytes, prelude::*};
+
 #[derive(Default)]
 struct MessageProtocol;
 
@@ -126,31 +274,73 @@ impl FixedHeaderProtocol for MessageProtocol {
 Server::builder(FixedHeaderFilter::<MessageProtocol>::default)
 ```
 
-多阶段协议可以实现 `PackagePartsProtocol`，再用 `PackagePartsFilter::new(protocol)` 驱动。
-各阶段共享一个尚未完成的包。`PartStep::NeedMore` 保留当前进度，`Next` 交给下一阶段，
-`Complete` 产出结果。`max_package_length` 累计各阶段消费的字节，`max_transitions` 限制
-连续不读数据的阶段切换。整个包至少要消费一个字节。
+多阶段协议可以实现 `PackagePartsProtocol`，再用 `PackagePartsFilter::new(protocol)` 驱动；也可以实现可复用的 `PackagePartReader`，通过 `PackagePartsFilter::from_parts(init, finish)` 动态串联各个读取阶段。各阶段共享一个尚未完成的包，通过 `PartContext` 检查剩余长度预算，并返回 `PartStep::NeedMore`（保留当前进度）、`PartStep::Next`（交给下一阶段）或 `PartStep::Complete`（产出完整包）。`PackagePartsOptions` 的 `max_package_length` 累计各阶段已消费的字节，`max_transitions`（默认 `32`）限制连续不读数据的阶段切换次数；整个包至少要消费 1 个字节。
 
-其他协议直接实现 `PipelineFilter`。在 `next_filter` 里返回另一个过滤器，连接就会切换过去，协议升级就是这么做的。
-[`switch_protocol`](crates/supersocket/examples/switch_protocol.rs) 示例里，连接的第一行决定后面用文本协议还是二进制协议。
+其他协议直接实现 `PipelineFilter`。在 `next_filter` 里返回另一个过滤器，连接就会切换过去，协议升级就是这么做的；单包后直接切换还可以用 `PipelineFilterExt::then_switch_to` 简化。[`switch_protocol`](crates/supersocket/examples/switch_protocol.rs) 示例里，连接的第一行决定后面用文本协议还是二进制协议。
 
-内置过滤器的解码函数可以是带状态的闭包，比如带一个文本编码。启用 `codec` feature 后，`CodecFilter` 能把任何
-`tokio_util::codec::Decoder`（比如 `LengthDelimitedCodec`）当协议过滤器用。对端结束发送后，适配器反复调用 `decode_eof`，
-直到所有尾包都已取出。自定义协议可实现 `PipelineFilter::filter_eof`，默认仍丢弃不完整的包。
+内置过滤器的解码函数可以是带状态的闭包（例如持有特定文本编码）。启用 `codec` feature 后，`CodecFilter` 能把任意 `tokio_util::codec::Decoder`（如 `LengthDelimitedCodec`）当作协议过滤器使用；对端关闭发送后，适配器会反复调用 `decode_eof` 直到取完所有尾包。自定义协议也可以实现 `PipelineFilter::filter_eof`，默认行为仍丢弃 EOF 处不完整的包。
 
-需要按连接选择协议时，用 `Server::builder_with_context`。服务端先创建会话状态，再调用过滤器工厂。
-工厂可以读取 `ctx.session_id()`、`ctx.connection()` 和 `ctx.state::<S>()`。如果需要返回不同类型的
-过滤器，实现 `FilterFactory<P>` 并使用 `Server::builder_with_factory`，所有过滤器产出相同的包类型 `P`。
-初始过滤器和 `next_filter` 选出的后续过滤器都会通过 `PipelineFilter::set_context` 收到同一份会话状态。
+需要按连接选择协议时，使用 `Server::builder_with_context`。服务端先创建会话状态，再调用过滤器工厂；工厂可从 `FilterContext` 读取 `ctx.session_id()`、`ctx.connection()` 和 `ctx.state::<S>()`。如果需要返回不同类型的过滤器，实现 `FilterFactory<P>` 并使用 `Server::builder_with_factory`，要求各过滤器产出相同的包类型 `P`。初始过滤器和 `next_filter` 选出的后续过滤器都会通过 `PipelineFilter::set_context` 收到同一份会话状态：
 
 ```rust
+use supersocket::TerminatorFilter;
+
 Server::builder_with_context(|ctx| {
     let end = if ctx.connection().local_addr().port() == 4040 { "##" } else { "\r\n" };
     TerminatorFilter::new(end, TextPackage::decode)
 })
 ```
 
-### 命令和命令过滤器
+### 会话
+
+`Session` 是很轻的可克隆句柄，可以克隆到其他任务里随时调用 `send`，并发发送的数据不会交错。会话状态是实现了 `SessionState` 的类型，其字段可通过解引用直接在会话上访问：
+
+```rust
+#[derive(Default)]
+struct Chatter {
+    name: Mutex<String>,
+}
+
+impl SessionState for Chatter {
+    async fn on_connected(session: &Session<Self>) {
+        *session.name.lock().unwrap() = format!("guest{}", session.id());
+    }
+}
+
+Server::builder(CommandLineFilter::default)
+    .session::<Chatter>() // 要在注册处理函数、命令、中间件、存储或调度器之前调用
+```
+
+会话状态可以用 `.session::<S>()` 按 `Default` 创建，也可以用 `.session_with(|connection| S { .. })` 根据连接信息（地址、PROXY protocol 信息、TLS 客户端证书等）创建。`ServerBuilder::on_connected` 与 `on_closed` 分别在 `SessionState` 的同名钩子之后运行。
+
+`session.server().sessions()` 返回当前服务端的会话容器，可用于查询和广播。广播不应被最慢的客户端拖住：`try_send` 有缓冲空间就立即入队，满了则返回 `WouldBlock`；`for_each` 持有容器锁快速遍历而不创建快照，回调中不可再回查容器：
+
+```rust
+session.server().sessions().for_each(|other| {
+    let _ = other.try_send(&line); // 不再读数据的客户端会被跳过
+});
+```
+
+`sessions().find(...)` 会先取得一份快照，因此在筛选回调里可以安全回查其他会话；只做快速遍历且无需回查容器时使用 `for_each`。选择会话状态后，可用 `.session_store(store)` 替换默认的内存存储。自定义 `SessionStore<S>` 提供同步的插入、移除、按 ID 查询和遍历操作，应保持短小且避免在其中执行阻塞 I/O；框架负责登记、计数与关闭清理。
+
+认证完成且会话已进入 `Connected` 状态后，可调用 `session.bind_key(device_id)` 绑定业务键，再通过 `server.info().sessions().get_by_key(device_id)` 查询。业务键区分大小写，传入空键或会话尚未处于 `Connected` 状态时返回 `false`。每个会话最多绑定一个键；新会话绑定同一个键时会直接接管映射而不会关闭旧会话，旧会话随后关闭也不会清除新绑定。会话关闭或 `detach` 时绑定会自动释放，也可调用 `session.unbind_key()` 主动解绑。
+
+直接编码进发送缓冲区可减少中间分配：`send_with` / `try_send_with` 对应 SuperSocket 带 `PipeWriter` 回调的 `SendAsync`，`send_vectored` / `try_send_vectored` 可无拼接地一次入队多个切片，`send_package(&encoder, &package)` 复用 `PackageEncoder`，而 `supersocket::send_fmt!`（位于 `supersocket::send_fmt`，不在 `prelude` 中）直接向发送缓冲区格式化文本，不经过中间 `String`：
+
+```rust
+use supersocket::send_fmt;
+
+session.send_with(|buf| encoder.encode(&reply, buf)).await?;
+send_fmt!(session, "OK {} items\r\n", items.len()).await?;
+```
+
+其他常用会话能力：
+
+- `session.extensions()` 提供按类型存取的扩展表（`insert`、`get`、`with`、`remove`、`contains`），适合中间件附加数据。
+- `.service(value)` 注册的服务级共享依赖，可在处理器或命令中通过 `session.server().service::<T>()` 取得。
+- `session.status()` 返回 `SessionStatus`（`Connecting`、`Connected`、`Closing`、`Closed`）；为会话 spawn 的后台任务可等待 `session.closed().await` 随会话一起退出；主动关闭调用 `session.close(CloseReason)`；单向推送流（如 SSE）可调用 `session.stop_dispatching()` 停止后续入站包分发同时保持写入端打开。
+
+### 命令与过滤器
 
 ```rust
 struct Add;
@@ -173,7 +363,7 @@ impl AsyncCommand<CommandPackage> for Add {
 Server::builder(CommandLineFilter::default).commands(|commands| {
     commands
         .add(Add)
-        .add(Secret.with_filter(RequireLogin)) // 只作用于一个命令的过滤器
+        .add(Secret.with_filter(RequireLogin)) // 只作用于单个命令的过滤器
         .filter(Timing);                        // 作用于所有命令的过滤器
     commands.on_unknown(async |session, package| {
         session.send(format!("unknown command {}\r\n", package.key)).await?;
@@ -182,17 +372,15 @@ Server::builder(CommandLineFilter::default).commands(|commands| {
 })
 ```
 
-`CommandFilter` 实现 `on_executing`（返回 `false` 跳过命令）和 `on_executed`（拿到命令的执行结果）。
+`CommandFilter` 实现 `on_executing` 和 `on_executed`：`on_executing` 返回 `false` 会跳过命令本身、后续过滤器以及 `on_executed`；放行后 `on_executed` 收到命令执行结果。
 
-需要在命令完成后读取本次调用的数据时，用 `commands.filter_with(project, after)`。
-`project` 在命令取得包的所有权之前返回 `Some(state)`，`after` 收到同一份状态和执行结果。
-返回 `None` 会跳过命令。单个命令可用 `command.with_projected_filter(project, after)`。
-需要异步钩子时实现 `CommandContextFilter`，通过 `filter_with_context` 或 `with_context_filter` 安装。
+需要在命令完成后读取本次调用的状态时，使用 `commands.filter_with(project, after)` 或单命令的 `command.with_projected_filter(project, after)`：`project` 在命令取得包所有权前借用包并返回 `Some(state)`，`after` 收到配对的同一份状态和执行结果；返回 `None` 则跳过命令。需要异步钩子时，实现 `CommandContextFilter` 并通过 `filter_with_context` 或 `with_context_filter` 安装。其回调接收 `CommandContext`（提供 `session()`、`key()`、`command_name()`、`command::<C>()`），且即使命令发生 panic，`on_executed` 仍会被调用以完成收尾。
 
-任意类型的包先经过一个映射函数变成带 key 的包，就能分发给命令，对应 SuperSocket `UseCommand` 的 `IPackageMapper`。
-开启 `json` feature 后，命令正文可以是 JSON，在命令运行前解码好，对应 `JsonAsyncCommand<T>`：
+通过 `commands_with` 可把任意包类型映射为实现了 `KeyedPackage` 的包再分发给命令，对应 SuperSocket `UseCommand` 的 `IPackageMapper`。开启 `json` feature 后，可使用 `supersocket::{Json, JsonCommand}` 在命令执行前自动反序列化 JSON 正文，对应 `JsonAsyncCommand<T>`（空正文或纯空白正文会按 JSON `null` 解码，因此 `Option<T>` 可直接接收）：
 
 ```rust
+use supersocket::{Json, JsonCommand, bytes::Bytes};
+
 #[derive(Deserialize)]
 struct Credentials {
     user: String,
@@ -222,10 +410,9 @@ Server::builder(LineFilter::default).commands_with(
 )
 ```
 
-### 自动发现命令
+#### 自动发现命令
 
-开启 `command-discovery`，在上面的 `Add` 和 `Secret` 结构体上分别加上属性，保留原来的
-`AsyncCommand` 实现。启动时就可以按组注册命令，无需逐个调用 `add`。
+开启 `command-discovery` feature 后，在 `Add` 和 `Secret` 结构体上加上 `#[command]`，保留原有的 `AsyncCommand` 实现，即可在启动时按组自动注册，无需逐个调用 `add`：
 
 ```rust
 use supersocket::prelude::*;
@@ -241,307 +428,20 @@ Server::builder(CommandLineFilter::default).commands(|commands| {
 })
 ```
 
-`discover()` 只加载未分组的命令。`discover_group("admin")` 只加载该组，分组本身不做鉴权。
-可以在同一闭包中用 `add` 注册需要传入依赖的命令。重复的 key 会在配置时触发 panic。
-只有编译并链接到程序中的模块才会参与发现，新文件仍需用 `mod` 引入。
-如果命令放在单独的 crate 中，启动程序没有直接使用其中的类型，可以用 `use my_commands as _;` 引入该 crate。
-见[可运行示例](crates/supersocket/examples/discovery_server.rs)。
-
-默认使用 `CommandPackage` 和会话状态 `()`。用 `#[command(package = MyPacket, state = MyState)]`
-指定其他类型，只有两者都匹配才会注册。带字段的命令需要实现 `Default`。
-`key = "SUM"` 可覆盖注册时的 key。开启对应 feature 后，`#[command(json)]` 适用于
-`JsonCommand`，`#[command(websocket)]` 适用于 `WebSocketCommand`，两者组合适用于
-`JsonWebSocketCommand`。
-
-### 会话
-
-`Session` 是很轻的句柄，可以克隆到别的任务里随时调用 `send`，并发发送的数据不会交错。会话状态是一个实现了
-`SessionState` 的类型，它的字段可以直接在会话上访问：
-
-```rust
-#[derive(Default)]
-struct Chatter {
-    name: Mutex<String>,
-}
-
-impl SessionState for Chatter {
-    async fn on_connected(session: &Session<Self>) {
-        *session.name.lock().unwrap() = format!("guest{}", session.id());
-    }
-}
-
-Server::builder(CommandLineFilter::default)
-    .session::<Chatter>() // 要在注册处理函数和命令之前调用
-```
-
-`session.server().sessions()` 列出当前所有会话，可以用来广播。`session.extensions()` 按类型存数据，适合中间件使用。
-用 `.service(value)` 注册的共享服务，可以通过 `session.server().service::<T>()` 取到。为会话 spawn 的任务可以等待
-`session.closed()`，在会话关闭时一起结束。
-
-广播不该等最慢的那个客户端：`try_send` 有空间就入队，没有就返回 `WouldBlock`；`for_each` 遍历会话时不做快照：
-
-```rust
-session.server().sessions().for_each(|other| {
-    let _ = other.try_send(&line); // 不再读数据的客户端会被跳过
-});
-```
-
-会话状态可以用 `.session::<S>()` 按 `Default` 创建，也可以用 `.session_with(|connection| S { .. })`
-根据连接信息（地址、TLS 客户端证书等）创建。
-
-选择会话状态后，可用 `.session_store(store)` 替换默认的内存存储。自定义 `SessionStore<S>` 提供
-同步的插入、移除、按 ID 查询和遍历操作，避免在其中执行阻塞 I/O。框架负责登记、统计和关闭清理。
-`sessions().find(...)` 先取得快照，筛选时可以回查其他会话。只做快速遍历且无需回查容器时，可用 `for_each`。
-认证完成且会话已连接后，调用 `session.bind_key(device_id)` 绑定业务标识，通过
-`server.info().sessions().get_by_key(device_id)` 查询。一个会话只能绑定一个标识，重复绑定时由新会话接管。
-旧连接关闭不会清除新绑定，也可以调用 `session.unbind_key()` 主动解绑。
-
-`send_with` 把回复直接编码进发送缓冲区，对应 SuperSocket 里带 `PipeWriter` 回调的 `SendAsync`；`send_fmt!` 在那里直接格式化，
-不经过中间的 `String`。`session.status()` 告诉你会话是正在连接、已连接、正在关闭还是已关闭。
-
-```rust
-session.send_with(|buf| encoder.encode(&reply, buf)).await?;
-send_fmt!(session, "OK {} items\r\n", items.len()).await?;
-```
-
-### 包处理、错误和超时
-
-```rust
-Server::builder(LineFilter::default)
-    .on_package(handler)
-    .on_error(async |session, error| match error {
-        PackageError::Timeout(_) => ErrorAction::Continue,
-        _ => ErrorAction::Close,
-    })
-    .configure(|options| {
-        options.package_handling_timeout = Duration::from_secs(10);
-        options.package_handling = PackageHandling::Concurrent { max_in_flight: 16 };
-        options.idle_session_timeout = Some(Duration::from_secs(300));
-        options.send_timeout = Some(Duration::from_secs(30));
-    })
-```
-
-默认每个会话的包按顺序一个一个处理。并发模式下，一个会话最多同时有 `max_in_flight` 个包在运行时的工作线程上处理。
-会话开始关闭时，`on_error` 可能被跳过，等待错误回包入队的回调也可能被取消。必须执行的清理工作请放在 `Drop` 中。
-
-如果错误回调需要知道出错的请求，使用 `on_error_with_context` 替换 `on_error`。提取器在调度前借用原包。
-每次调用有独立的数据，同一会话并发执行同名命令时也不会串用标识。只提取必要字段，避免复制整个包。
-
-```rust
-Server::builder(CommandLineFilter::default)
-    .on_package(handler)
-    .on_error_with_context(
-        |p| p.body.split_whitespace().next().map(str::to_owned),
-        async |session, error, request_id| {
-            tracing::warn!(session = session.id(), ?request_id, %error);
-            ErrorAction::Continue
-        },
-    )
-```
-
-用 `.package_handling_scheduler(policy)` 安装跨会话共享的 `PackageHandlingScheduler`，例如限制全服
-同时执行的处理器数量。调度器通过 `task.session()` 和 `task.package()` 做判断，调用 `task.run().await`
-执行一次原处理器。握手包跳过调度器。排队和处理共用 `package_handling_timeout`，会话关闭时取消排队。
-并发模式下，进入调度器的顺序可能与收包顺序不同。
-
-`idle_session_timeout` 关掉在这段时间里既没收到也没发出任何数据的会话，所以只往外推数据的会话（比如 Server-Sent Events 流）
-不会被当成空闲。`session.last_received_time()` 和 `last_sent_time()` 分别给出两者的时间。
-发送空数据或编码器没有追加任何字节时，空闲计时保持不变。
-
-### 接受连接、上限和关闭
-
-```rust
-Server::builder(LineFilter::default)
-    .on_accept(|connection| !banned(connection.remote_addr().ip())) // 在 TLS 之前，几乎不花代价
-    .configure(|options| {
-        options.max_connections = Some(10_000); // 限制正在服务的连接数
-        options.handshake_timeout = Duration::from_secs(10); // 从开始处理到连上的总时限
-    })
-```
-
-达到连接上限时，每个监听器最多暂存一个已接受、等待空位的连接，其余连接留在监听队列中。
-获得空位后，`handshake_timeout` 覆盖 PROXY protocol 头、TLS 握手、流包装层和协议握手；等待空位不计入这个时限。
-绑定监听器和启动中间件期间，`server.status()` 返回 `ServerStatus::Starting`。`serve_connection()` 从启动成功后
-才开始接受连接。若启动期间请求停机，`shutdown()` 会等待启动过程回滚。会话开始关闭时，仍在等待的
-`on_connected` 回调会被取消，跨 `await` 持有的资源应通过 `Drop` 释放。
-
-滚动重启时，`stop_accepting()` 先关掉监听器，让已有会话继续跑完。排空期间仍可用 `serve_connection()`
-交入连接。`run_until(signal)` 让服务端运行到你自己的 future 完成为止。`Server` 实现了 `Clone`，别的任务
-可以通过克隆的句柄查询状态和请求关闭。
-
-在会话或中间件里用 `ServerInfo::status()` 读取服务状态。`session.close_reason()` 返回已记录的第一个关闭原因。
-停机时 `session.closed().await` 可能先被唤醒，此时查询仍可能返回 `None`。
-
-`on_started` 在监听器启动后按注册顺序执行。`start()` 启动这些回调后返回，`start_async().await` 等待它们执行完毕。
-停机会取消未完成的启动回调。连接与中间件结束后，`on_shutdown` 按逆序执行，可用来等待后台任务完成。
-所有 `shutdown().await` 调用都会等待清理结束。请在回调内自行限制等待时间，避免递归等待同一服务停机。
-
-### 客户端
-
-开启 `client` feature。`EasyClient` 用协议过滤器把服务端发来的数据切成包，和服务端用的是同一套过滤器：
-
-```rust
-let mut client = EasyClient::builder(LineFilter::default)
-    .connect("127.0.0.1:4040")
-    .await?;
-client.send("hello\r\n").await?;
-let reply = client.receive().await?; // Some(TextPackage)，连接关闭后返回 None
-```
-
-也可以把每个包交给后台运行的处理函数，用返回的发送句柄继续发送和关闭：
-
-```rust
-let sender = client.start_receive(async |sender, package| {
-    let _ = sender.send(format!("got {}\r\n", package.text)).await;
-});
-sender.close().await; // 先把队列里的数据发完，最多等 close_timeout
-```
-
-如果只需要发起关闭，可调用 `sender.start_close()`，稍后再用 `sender.closed().await` 等待完成。
-丢弃最后一个发送句柄也会启动关闭流程。
-发送编码器内可以调用 `is_closed()` 和 `start_close()`。当前编码成功后，写入任务会排空这些数据。
-编码器执行时持有队列锁，请避免嵌套发送。客户端将 `receive_buffer_size` 设为零时使用默认的 4 KiB。
-
-连接由一串连接器建立，对应 SuperSocket 的 `IConnector`：第一个负责打开连接，后面的依次往外包一层。
-
-用 `.transport(opener)` 替换默认的 TCP 连接器，`.connector(...)` 注册的包装层仍按顺序执行。
-同时设置 `.transport(...)` 和 `.proxy(...)` 时，客户端会在拨号前返回 `InvalidInput`。
-构建器上的 `local_addr` 和 `no_delay` 只配置默认 TCP。自定义传输的套接字选项由连接器自己管理。
-
-```rust
-EasyClient::builder(LineFilter::default)
-    .proxy(Socks5Connector::new("127.0.0.1:1080")?.credentials("user", "secret")) // 需要 "proxy" feature
-    .tls(TlsConnector::new()) // 需要 "tls" feature，默认用 Mozilla 根证书校验
-    .connect("example.com:443")
-    .await?;
-```
-
-`HttpConnector`（CONNECT 方法）和 `Socks4Connector`（主机名用 SOCKS4a）用法一样；任何实现了 `Connector` 的类型都可以通过
-`.connector(...)` 加进来。`ConnectorChain` 把一串连接器变成一个 `Connector`，对应 SuperSocket 里
-`ConnectorBase` 通过 `NextConnector` 串起来、由 `BuildConnectors` 组装的链：
-`ConnectorChain::new(TcpConnector::new()).then(TlsConnector::new())` 就是 `ProxyConnector` 的
-`create_default_connector` 为了连上 HTTPS 代理要返回的东西。
-
-代理连接器的结构和 SuperSocket 的 `SuperSocket.Client.Proxy` 一致。`ProxyConnector` 相当于
-`ProxyConnectorBase`：先连上代理（`create_default_connector`，默认是 `TcpConnector`），握手交给
-`connect_proxy`。握手在 `ProxyConnection` 上进行：发送请求，用 pipeline filter 切分代理的回复（SOCKS5
-每一步通过 `next_filter` 切换过滤器），最后 detach 交出连接，代理在回复之后已经发来的数据也会保留。
-其他类型的代理照同样的方式实现 `ProxyConnector` 即可。
-
-`ClientBuilder` 可以留着、也可以克隆，用来重连或者做连接池；协议过滤器每次连接单独创建。
-
-队列接受数据时，底层写入可能尚未完成。使用 `sender.closed().await` 等待结束，再通过
-`sender.close_reason()` 区分对端关闭、本地主动关闭和读写错误。`client.typed_sender(encoder)`
-将编码器绑定到发送句柄，出站类型可以与入站类型不同。
-
-普通 UDP 客户端只需 `client` 特性。下面的例子保留每个数据报的内容，等待回复时由应用设置超时。
-服务端的 `udp` 特性独立启用。
-
-```rust
-use supersocket::client::{DatagramFilter, UdpClient};
-
-let mut client = UdpClient::builder(DatagramFilter::default)
-    .connect("127.0.0.1:4040").await?;
-client.send(b"hello").await?;
-let reply = tokio::time::timeout(std::time::Duration::from_secs(2), client.receive()).await??;
-```
-
-### WebSocket
-
-启用 `websocket` feature。WebSocket 服务端跑在同一个核心上：第一个协议过滤器读 HTTP 升级请求，读完切换到帧过滤器；
-握手完成后会话才算连上，所以广播不会发到还在升级的连接上。监听器配了 TLS 就是 `wss://`。
-
-使用 `listener_factory` 延迟创建监听器。为单条命令指定过滤器时用
-`commands.add_filtered(command, filter)`。`extension(factory)` 注册 `WebSocketExtensionFactory`，
-由工厂为每次握手协商扩展。同一连接上的扩展不能占用相同的 RSV 位。
-
-如果上游已经完成 HTTP 升级，服务端可通过 `serve_upgraded` 接入连接。把预读的帧字节交给
-`WebSocketUpgrade::server().buffered(tail)`，并提供握手中已选定的协议和扩展。
-即使没有预读数据，服务端也会立刻触发连接回调。调用方设置的 `transport_key` 会保留。
-单独使用帧编解码时，按当前端的角色选择 `server()` 或 `client()`，再调用 `build_codec()`。
-外部升级时按协商次序配置 `extension` 和 `compression`。自定义扩展需要整条消息，
-使用 `encode_fragmented` 或 `WebSocketStream::send_fragmented` 发送分片。此时
-`WebSocketSession::send_fragmented` 的逐块写入返回 `Unsupported`。
-
-`WebSocketBuilder` 也支持连接工厂、会话存储和包调度。它在构建时对最终监听列表执行
-`configure_listeners`。调度器只接收完整的文本和二进制消息，可以用 `task.package().message()`
-读取内容。握手、控制帧和未组装完的分片由协议层处理。
-
-```rust
-use supersocket::websocket::{Accept, Rejection, WebSocketServer};
-
-WebSocketServer::builder()
-    .subprotocols(["chat.v1"])
-    .on_handshake(async |session| match session.request().query() {
-        Some("token=secret") => Ok(Accept::new()),
-        _ => Err(Rejection::new(401, "log in first")),
-    })
-    .on_message(async |session, message| {
-        for other in session.sessions() {
-            let _ = other.try_send(&message); // 广播，读得慢的客户端会被跳过
-        }
-        Ok(())
-    })
-    .listen("0.0.0.0:4040")
-    .build()?
-    .run()
-    .await
-```
-
-请在 `on_connected` 中发送欢迎消息。握手验证期间发送会返回 `NotConnected`。
-`session.close(CloseCode::NORMAL, "bye")` 发起关闭握手并唤醒等待 `closed()` 的任务。
-服务端关闭时会给每个客户端发 1001（going away）。
-`max_package_length` 同时限制单帧大小和分片拼接后的消息大小。`ping_interval` 定时给每个客户端发 ping，
-`pong_timeout` 关掉一直没有回应的连接。两者均要求正时长。只设置 `pong_timeout` 时，
-默认心跳间隔是其一半。若最终间隔为零或超出时钟范围，`build()` 会返回错误。
-
-```rust
-WebSocketServer::builder()
-    .ping_interval(Duration::from_secs(30))
-    .pong_timeout(Duration::from_secs(90))
-```
-
-文本消息可以分发给命令，对应 SuperSocket WebSocket 的 `UseCommand`：消息的第一个词是 key，其余是参数。
-子协议可以有自己的处理器，对应 `UseWebSocketMessageHandler(protocol, ..)`；客户端也提供的第一个子协议会被选中：
-
-```rust
-WebSocketServer::builder()
-    .commands(|commands| {
-        commands.add(Add); // 一个 `WebSocketCommand<CommandPackage>`："ADD 1 2" 回 "3"
-        commands.add(Json(Join)); // "json" feature：`JsonWebSocketCommand`，处理 "JOIN {\"room\": \"lobby\"}"
-    })
-    .subprotocol("chat", |chat| chat.on_message(broadcast))
-    .subprotocol("calc", |calc| calc.commands(|commands| { commands.add(Add); }))
-```
-
-放不进内存或者边产生边发的大消息可以分片发送。其他消息会等它发完；ping、pong 和关闭帧不用等：
-
-```rust
-let mut message = session.send_fragmented(MessageKind::Binary).await?;
-for chunk in chunks {
-    message.write(&chunk).await?;
-}
-message.finish(b"").await?;
-```
-
-启用 `deflate` feature 后，`compression(CompressionOptions::default())` 向客户端提供逐消息压缩（RFC 7692
-`permessage-deflate`），浏览器和多数库都接受。默认两边都不在消息之间保留压缩窗口，所以空闲连接不占压缩状态，
-压缩器从池子里取、压完归还。短于 `threshold`（1 KiB）的消息和压了也不会变小的消息按原样发送；
-`max_package_length` 对解压后的消息同样生效。
-
-再启用 `client` feature，就可以用 `WebSocketClient`。它和 `EasyClient` 用同一套连接器，所以代理和 `wss://` 的用法也一样：
-
-```rust
-let mut client = WebSocketClient::connect("wss://example.com/chat").await?;
-client.send_text("hello").await?;
-let reply = client.receive().await?; // Some(Message)，连接关闭后返回 None
-client.close(CloseCode::NORMAL, "done").await?;
-```
-
-WebSocket 服务端用到的两个核心功能，别的协议也能用：一是 `PackageHandler` 类型，它的 `closing` 钩子可以在关闭前排一条告别消息；
-二是 `ServerBuilder::require_handshake`，在处理器调用 `session.complete_handshake()` 之前，会话不进会话容器，连接回调也先不触发。
+- `discover()` 只加载未分组的命令，`discover_group("admin")` 只加载对应分组，分组本身不做鉴权。
+- 可以在同一闭包里与 `add(...)` 混用，以注册需要传入运行时依赖的命令；重复的 key 会在配置时触发 panic。
+- 只有编译并链接进目标二进制的模块才会参与发现，新文件仍需通过 `mod` 引入；如果命令定义在独立 crate 中且启动程序没有直接引用其中类型，可用 `use my_commands as _;` 触发链接。完整示例见 [`discovery_server.rs`](crates/supersocket/examples/discovery_server.rs)。
+- `#[command]` 默认匹配 `package = CommandPackage` 和 `state = ()`，可用 `package = MyPacket, state = MyState` 指定其他类型，仅在两者均匹配时注册；单元结构体直接实例化，无需实现 `Default`，带字段的命令结构体则需要实现 `Default`。
+- 支持 `key = "SUM"`（字符串字面量或任意表达式）覆盖注册 key，开启对应 feature 后支持 `json`（`JsonCommand`）、`websocket`（`WebSocketCommand`）及两者组合（`JsonWebSocketCommand`），也支持用 `crate_path = ...` 指定重导出路径。`#[command]` 仅适用于不含泛型参数的具体结构体，结构体上的 `#[cfg(...)]` 条件编译属性会自动保留。
 
 ### 中间件
+
+`Middleware<S>` 可以介入服务端启停和每个会话的建立与关闭：
+
+- 多个中间件在 `start` 与 `register_session` 中按 `order()` 升序执行（默认 `0`）；`unregister_session` 与启动失败回滚按逆序执行；正常停机时 `shutdown` 在所有会话结束后执行。
+- `start(&ServerInfo)` 在监听器绑定之后运行，返回错误会中止启动并回滚已启动的中间件；`shutdown(&ServerInfo)` 在所有会话停止之后运行。
+- `register_session` 在 `handshake_timeout` 约束下运行，返回 `false` 会直接拒绝会话且不触发连接/关闭事件；若后续中间件拒绝、panic、超时或取消，已放行的前置中间件会按逆序收到 `unregister_session` 回滚。
+- 会话正常关闭时，所有已放行的中间件按逆序收到 `unregister_session`。
 
 ```rust
 struct ConnectionLimit {
@@ -565,9 +465,9 @@ impl<S: SessionState> Middleware<S> for ConnectionLimit {
 }
 ```
 
-会话是并发建立的，所以限流时要自己计数，不能依赖 `session_count()`。
+会话是并发建立的，因此限流中间件必须维护自己的原子计数，不能依赖 `session_count()`（它只统计已完成注册的会话）。
 
-### 自定义会话、命令与中间件的完整示例
+### 综合示例：自定义会话、命令与中间件
 
 [`session_server.rs`](crates/supersocket/examples/session_server.rs) 使用组合和 trait，把这些扩展点放在同一个可运行的服务中，无需额外 feature：
 
@@ -602,18 +502,101 @@ OK echo=hello
 BYE
 ```
 
-命令名使用大写；昵称允许 1–32 个 ASCII 字母、数字或下划线。`NAME` 只是设置当前连接的演示昵称，不做身份认证。
-未设置昵称时，`WHOAMI` 返回 `OK name=anonymous`；未知命令返回 `ERR unknown command`。`QUIT` 发完告别消息后关闭连接。
+命令名使用大写；昵称允许 1–32 个 ASCII 字母、数字或下划线。`NAME` 只是设置当前连接的演示昵称，不做身份认证。未设置昵称时，`WHOAMI` 返回 `OK name=anonymous`；未知命令返回 `ERR unknown command`；`QUIT` 发完告别消息后关闭连接。
 
-在三个终端分别执行 `nc 127.0.0.1 4040` 并保持连接，第三个会收到 `ERR server busy` 后断开。关闭任一已放行连接后，新连接又能进入。
-服务端日志可观察中间件准入、会话连接、命令过滤、名额释放和会话关闭；Ctrl+C 会优雅关闭整个服务。
-需要换端口时运行 `cargo run --example session_server -- 127.0.0.1:4041`，客户端使用相同端口。
+在三个终端分别执行 `nc 127.0.0.1 4040` 并保持连接，第三个会收到 `ERR server busy` 后断开；关闭任一已放行连接后，新连接又能进入。服务端日志可观察中间件准入、会话连接、命令过滤、名额释放和会话关闭；Ctrl+C 会优雅关闭整个服务。需要换端口时运行 `cargo run --example session_server -- 127.0.0.1:4041`，客户端使用相同端口。
+
+### 包处理、错误、超时与调度
+
+```rust
+use supersocket::{PackageHandling, prelude::*};
+
+Server::builder(LineFilter::default)
+    .on_package(handler)
+    .on_error(async |session, error| match error {
+        PackageError::Timeout(_) => ErrorAction::Continue,
+        _ => ErrorAction::Close,
+    })
+    .configure(|options| {
+        options.package_handling_timeout = Duration::from_secs(10);
+        options.package_handling = PackageHandling::Concurrent { max_in_flight: 16 };
+        options.idle_session_timeout = Some(Duration::from_secs(300));
+        options.send_timeout = Some(Duration::from_secs(30));
+    })
+```
+
+默认采用 `PackageHandling::Serial`，每个会话按收包顺序一次处理一个包；设为 `PackageHandling::Concurrent { max_in_flight }` 后，单个会话最多同时在工作线程上执行 `max_in_flight` 个处理器。未注册 `on_error` 时，处理器错误会记录日志并让会话继续运行；已注册的 `on_error` 自身也受 `package_handling_timeout` 限制。会话开始关闭时，`on_error` 可能被跳过，正在等待发送队列的错误回调也可能被取消，因此必须执行的清理逻辑请放在 `Drop` 中。
+
+如果错误回调需要知道出错的请求上下文，用 `on_error_with_context(extract, handler)` 替换 `on_error`。提取器在调度前借用原包，每次调用携带独立数据，同一会话并发执行同名命令时不会串用标识；请只提取必要字段，避免复制整个包。若提取器发生 panic，会话会以 `CloseReason::InternalError` 关闭：
+
+```rust
+Server::builder(CommandLineFilter::default)
+    .on_package(handler)
+    .on_error_with_context(
+        |p| p.body.split_whitespace().next().map(str::to_owned),
+        async |session, error, request_id| {
+            tracing::warn!(session = session.id(), ?request_id, %error);
+            ErrorAction::Continue
+        },
+    )
+```
+
+除了闭包处理器，也可以实现 `PackageHandler` trait（其 `closing` 钩子可在会话关闭前排入告别消息），并配合 `ServerBuilder::require_handshake()` 使用：在处理器调用 `session.complete_handshake()` 之前，会话不会加入会话容器，也不会触发 `on_connected`；握手包按串行方式处理并受 `handshake_timeout` 约束（WebSocket 等协议正是基于这两项能力构建）。
+
+用 `.package_handling_scheduler(policy)` 可以安装跨会话共享的 `PackageHandlingScheduler`（例如限制全服并发处理器数量）。调度器通过 `task.session()` 和 `task.package()` 做决策，并调用 `task.run().await` 执行原处理器。握手包会跳过调度器；排队与处理共用 `package_handling_timeout`；会话关闭时会取消排队；并发模式下，包到达调度器的顺序可能与收包顺序不同。
+
+`idle_session_timeout` 会关闭在指定时长内既未收到也未发出任何数据的会话，因此只向外推送数据的会话（如 Server-Sent Events）不会被误判为空闲。`session.last_received_time()` 和 `session.last_sent_time()` 分别记录两者的时间戳；发送空数据或编码器未写入任何字节时不会重置空闲计时。
+
+**`ServerOptions` 默认值速查表：**
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `name` | `"supersocket"` | 服务名称，用于日志与托管标识 |
+| `listeners` | `[]` | TCP / Unix 监听地址列表 |
+| `max_package_length` | `1 MiB` | 单包最大字节数（含帧头与分阶段已消费字节），必须大于 `0` |
+| `receive_buffer_size` | `4 KiB` | 单次读块大小；服务端会拒绝 `0` |
+| `package_handling_timeout` | `30s` | 单包处理（含调度排队）以及挂起中的 `on_error` 回调超时，必须大于 `0` |
+| `package_handling` | `Serial` | `Serial` 或 `Concurrent { max_in_flight }`（`max_in_flight > 0`） |
+| `idle_session_timeout` | `None` | 收发均沉默超过该时长后关闭会话 |
+| `clear_idle_session_interval` | `2m`（`120s`） | 开启空闲超时后的扫描间隔 |
+| `send_timeout` | `None` | 对端停止接收数据时关闭会话的超时 |
+| `send_buffer_limit` | `64 KiB` | 单会话发送队列背压阈值（`0` 表示一次只排一条） |
+| `close_timeout` | `5s` | 关闭时排空已排队数据的最长时间 |
+| `handshake_timeout` | `10s` | 拿到名额后完成接入与握手的整体超时 |
+| `max_connections` | `None` | 最大并发连接数（含握手中连接），`Some(0)` 非法 |
+
+### 服务生命周期、限流与停机
+
+```rust
+Server::builder(LineFilter::default)
+    .on_accept(|connection| !banned(connection.remote_addr().ip())) // 在 PROXY 解码后、TLS 之前执行
+    .configure(|options| {
+        options.max_connections = Some(10_000); // 限制正在服务的连接数
+        options.handshake_timeout = Duration::from_secs(10); // 拿到名额到完成握手的整体时限
+    })
+```
+
+`on_accept` 在 PROXY protocol 头解码之后、TLS 握手与流包装层之前运行，因此看到的 `remote_addr()` 已是客户端地址，且对 TCP、Unix、自定义监听器和 `serve_connection` 均生效。
+
+达到 `max_connections` 上限时，每个监听器最多暂存一条已接受、等待空位的连接，其余连接留在系统监听队列中；等待空位的时间不计入 `handshake_timeout`。一旦拿到名额，`handshake_timeout` 统一覆盖 PROXY protocol 头读取、TLS 握手、流包装层、`ConnectionFactory`、`Middleware::register_session` 以及可选的协议握手。
+
+`Server::status()` 返回 `ServerStatus`（`Idle`、`Starting`、`Running`、`Draining`、`Stopping`、`Stopped`）。在绑定监听器和启动中间件期间状态为 `Starting`，`serve_connection()` 在启动成功后才接受连接；若启动期间请求停机，`shutdown()` 会等待启动过程完成回滚。会话开始关闭时，仍在等待的 `on_connected` 会被取消，跨 `await` 持有的资源应通过 `Drop` 释放。
+
+滚动重启时，调用 `stop_accepting()` 关闭所有监听器（状态转为 `Draining`），让已有会话自然跑完，排空期间仍可通过 `serve_connection()` 交入外部连接。`run()` 在收到 `shutdown_signal()`（Ctrl+C 或 SIGTERM）后优雅停机，`run_until(signal)` 运行至自定义 future 完成。`Server` 实现了 `Clone`，其他任务可通过克隆句柄查询状态或触发关闭。
+
+在会话或中间件中可通过 `ServerInfo::status()`（`session.server().status()`）读取服务状态。`session.close_reason()` 返回首次记录的关闭原因；停机取消时 `session.closed().await` 可能先于连接任务记录原因被唤醒，此时查询仍可能返回 `None`。
+
+`on_started` 在监听器与中间件启动完成后按注册顺序执行：`start()` 与 `run()` 会在后台调度这些回调后返回，而 `start_async().await` 会等待全部启动回调执行完毕；停机会取消尚未完成的 `on_started` 回调。所有连接与中间件结束后，`on_shutdown` 按注册逆序执行，适合等待后台任务收尾；所有并发调用 `shutdown().await` 的调用方都会等待清理结束。请在清理回调内自行限制耗时，并避免递归等待同一服务停机。
+
+## 传输层、安全与流包装层
 
 ### TLS
 
-开启 `tls` feature，给监听地址配上 PEM 格式的证书链和私钥：
+开启 `tls` feature 后，为监听地址配置 PEM 格式的证书链与私钥即可启用 TLS（TCP 和 Unix 域套接字监听器均支持）：
 
 ```rust
+use supersocket::{ListenOptions, TlsOptions};
+
 .configure(|options| {
     options.listeners.push(ListenOptions {
         tls: Some(TlsOptions::new("cert.pem", "key.pem")),
@@ -622,102 +605,83 @@ BYE
 })
 ```
 
-TLS 握手在每个连接自己的任务里进行，慢客户端不会拖住接受新连接；它和建立连接的其他步骤一起受 `handshake_timeout` 限制。
+TLS 握手在每条连接自己的任务中执行，慢客户端不会阻塞接受新连接，并与其余建连步骤共享 `handshake_timeout`。
 
-要求客户端出示证书时，配上签发客户端证书的 CA；会话里可以拿到客户端发来的证书：
+需要双向 TLS（客户端证书认证）时，配置签发客户端证书的 CA；会话中可通过 `session.tls_info()` 读取 `TlsInfo` 的 `peer_certificates()`、`alpn_protocol()`、`server_name()` 和 `protocol_version()`：
 
 ```rust
 let tls = TlsOptions {
     client_ca: Some("clients.pem".into()),
-    client_auth_optional: false, // 设为 true 时，没有证书的客户端也接受
+    client_auth_optional: false, // 设为 true 时，未出示证书的客户端也会被接受
     ..TlsOptions::new("cert.pem", "key.pem")
 };
 // 处理函数里：session.tls_info().unwrap().peer_certificates()
 ```
 
-其他需求，比如 ALPN、按域名用不同证书，可以用 `TlsOptions::with_config(Arc::new(server_config))`
-直接传入完整的 rustls 配置。
+需要自定义 ALPN、按 SNI 选择证书或自定义校验器时，可用 `TlsOptions::with_config(Arc::new(server_config))` 传入完整的 `rustls::ServerConfig`。注意该方式不能同时设置 `cert`、`key`、`client_ca` 或 `client_auth_optional = true`（校验时会拒绝冲突配置）。
 
-### 部署在代理后面
+### PROXY Protocol 与 TCP 套接字调优
 
-放在 HAProxy、nginx 或 AWS Network Load Balancer 后面、并且代理会发 PROXY protocol 头时，给监听地址打开这个选项。
-这样 `session.remote_addr()` 就是客户端的地址而不是代理的地址，中间件一开始就能看到；头里的其他内容在
-`session.proxy_info()` 里。没有合法头的连接会被直接关闭，所以只在只能经由代理访问的监听地址上打开。
+部署在 HAProxy、nginx 或 AWS Network Load Balancer 后面并开启 PROXY protocol 时，在对应监听地址打开 `proxy_protocol: true`。服务端会同时识别 v1 与 v2 头，将客户端真实地址写入 `session.remote_addr()`（`on_accept` 与中间件一开始即可看到），并把完整头信息放在 `session.proxy_info()`（提供 `version()`、`command()`、`source()`、`destination()`、`proxy_addr()`、`tlvs()`）。缺少或携带非法头的连接会被直接关闭，请只在仅允许经代理访问的监听地址上启用。
 
 ```rust
 ListenOptions {
-    proxy_protocol: true,                        // 支持 v1 和 v2；同时开 TLS 时先读头再握手
-    keepalive: Some(Duration::from_secs(60)),    // TCP keepalive
+    proxy_protocol: true,                         // 支持 v1 和 v2；同时开 TLS 时先读头再握手
+    keepalive: Some(Duration::from_secs(60)),     // TCP keepalive
     socket_receive_buffer_size: Some(256 * 1024), // SO_RCVBUF；发送缓冲区用 socket_send_buffer_size
+    backlog: 1024,                                // 默认 1024
+    no_delay: true,                               // 默认 true（禁用 Nagle 算法）
     ..ListenOptions::new("0.0.0.0:4040")
 }
 ```
 
-`reuse_port: true` 会在绑定前设置 `SO_REUSEPORT`，这样多个服务端（比如每个单线程运行时各一个）可以监听同一个地址，
-由 Linux 把新连接分给它们。这个选项在 Solaris、illumos、Cygwin 和 NuttX 以外的 Unix 系统上生效，
-在其他系统上以及对 Unix 域套接字监听器都会被忽略。由于设置了它的套接字都能绑定这个端口，误启动的第二个服务端副本
-也会绑定成功，而不是以 `AddrInUse` 失败，内核还可能把新连接分给它。
-其他 socket 选项可以用 `ServerBuilder::configure_socket(|stream| ...)`，每个新连接都会调用。
+设置 `reuse_port: true` 会在绑定前开启 `SO_REUSEPORT`，允许多个服务端（如每核单线程运行时）监听同一个 TCP 地址，由内核（如 Linux）分发新连接。该选项在除 Solaris、illumos、Cygwin 和 NuttX 以外的 Unix 系统上生效，在其他平台以及 Unix 域套接字监听器上会被忽略。注意开启后误启动的第二个同端口副本也会绑定成功而不是报 `AddrInUse`，且内核可能将流量分给它。其他 TCP 选项可通过 `ServerBuilder::configure_socket(|stream| ...)` 在每条新连接上自定义设置。
 
-### 其他传输层和流包装层
+### Unix 套接字、自定义监听器与流包装层
 
-监听器不止 TCP。监听器可以是 Unix 域套接字，在 builder 或配置文件里都能配；任何传输层实现 `Listener` 就能成为监听器，
-对应 SuperSocket 的 `IConnectionListener`：它接入的连接和其他连接一样受连接上限和握手超时约束，`stop_accepting()`
-也会停掉它。`start()` 以 `ListenAddr` 的形式报告每个监听器的位置。之前运行留下的 Unix socket 文件会被替换；
-还有别的进程在服务的则不会，`start()` 以 `AddrInUse` 失败。监听器关闭时文件会被删掉。
+#### Unix 域套接字与自定义监听器
+
+除了 TCP，监听器还支持 Unix 域套接字以及任意实现了 `Listener`（对应 SuperSocket `IConnectionListener`）的自定义传输层：
 
 ```rust
 Server::builder(LineFilter::default)
     .listen("0.0.0.0:4040")
-    .listen_unix("/tmp/app.sock") // 配置文件里写 `path = "/tmp/app.sock"`
+    .listen_unix("/tmp/app.sock") // 配置文件中写 `path = "/tmp/app.sock"`
     .listener(my_listener)        // 任何实现了 `Listener` 的类型
 ```
 
-使用 `.listener_factory(factory)` 可以推迟到 `start()` 时再绑定端口。工厂可以实现 `ListenerFactory`，
-也可以是返回 `io::Result<L>` 的闭包。每次启动都会重新创建监听器。启动失败会释放本次创建的监听器，
-并保留通过 `.listener(...)` 传入的已绑定实例供下次重试。返回的地址列表先列出内置的 TCP 和 Unix 端点，
-随后按注册顺序列出自定义监听器。
+自定义监听器接入的连接同样受 `max_connections`、`handshake_timeout` 和 `stop_accepting()` 管理。`start()` 返回 `Vec<ListenAddr>`（`Tcp`、`Unix` 或 `Other`），先列出内置 TCP / Unix 端点，再按注册顺序列出自定义监听器。绑定 Unix 套接字时，旧进程遗留的失效 socket 文件会被自动替换，仍在被其他进程监听的文件则会以 `AddrInUse` 失败；监听器关闭时自动删除该文件。
 
-`listener_factory_with(bind, configure)` 会在每次启动时把最终的 `&ServerOptions` 交给 `bind`。
-通过 `configure` 为这个自定义监听器增加专属的 `ListenerSetup`。局部流包装层接在全局层之后，
-局部连接工厂只覆盖这个监听器使用的工厂。
+使用 `.listener_factory(factory)` 可将端口绑定推迟到 `start()` 时执行（接受 `ListenerFactory` 或返回 `io::Result<L>` 的闭包），每次启动都会重新创建；启动失败时会释放工厂创建的监听器，同时保留通过 `.listener(...)` 传入的预绑定实例供下次重试。需要依据最终生效的 `&ServerOptions` 动态绑定并通过 `ListenerSetup` 附加专属流包装层或连接工厂时，使用 `.listener_factory_with(bind, configure)`。
 
-连接也可以一个一个交给运行中的服务端，比如用 `tokio::io::join` 拼起来的 stdin/stdout（见
-[`stdio_server`](crates/supersocket/examples/stdio_server.rs) 示例），或者 HTTP 服务端升级后的连接。
-它会和其他会话一样：经过中间件、进入会话容器、随服务端关闭而关闭。服务端也可以完全不配置监听地址。
+#### 外部连接接入与协议移交
 
-```rust
-server.serve_connection(stream, ConnectionInfo::default())?; // 管道没有 IP 地址
-```
+运行中的服务端可以通过 `server.serve_connection(stream, ConnectionInfo::default())?` 逐条接管外部流，例如用 `tokio::io::join` 拼起来的 stdin/stdout（见 [`stdio_server`](crates/supersocket/examples/stdio_server.rs)）或外部 HTTP 服务升级后的连接；这类连接同样经过 `on_accept`、中间件、会话容器和优雅关闭，服务端甚至可以不配置任何监听器。若外部已完成协议握手（且服务端开启了 `require_handshake()`），可用 `serve_connection_with_handshake` 传入已解码的握手包、替换过滤器和预读字节。
 
-会话可以用 `session.detach()` 交还连接，对应 SuperSocket 的 `DetachAsync`。调用成功后，新的发送和仍在等待队列空位的
-发送都会返回 `BrokenPipe`。写任务先发完已经接收的数据，会话以 `CloseReason::Detached` 关闭。
-交接发生在处理函数返回之后，请在另一个任务中等待返回的 future。它会给出原始连接和提前读到的字节，交接失败时返回 `None`。
-如果必须从当前包结束处切换协议，请使用串行处理或将 `max_in_flight` 设为 1。更高的并发上限允许
-框架提前分派后续包，交接时只能保留尚未消费的字节。
+需要把连接移交给其他协议或另一个服务端时，调用 `session.detach()`（对应 SuperSocket `DetachAsync`）：
 
 ```rust
 let detaching = session.detach()?;
 tokio::spawn(async move {
     if let Some(connection) = detaching.await {
-        websocket_server.serve_connection(connection.into_stream(), ConnectionInfo::default())?;
+        let _ = websocket_server
+            .serve_connection(connection.into_stream(), ConnectionInfo::default());
     }
 });
 ```
 
-流包装层在 TLS 握手之后包住每个连接，对应 SuperSocket 的 `IConnectionStreamInitializer`。启用 `gzip` feature 后，
-`GzipLayer` 对连接双向压缩，客户端用 `GzipConnector` 配合：
+`detach()` 成功后，新发送以及仍在等待队列空间的发送会立即返回 `BrokenPipe`；写任务会在 `close_timeout` 内排空已入队数据，跳过 `PackageHandler::closing` 钩子，并以 `CloseReason::Detached` 关闭会话。实际移交在当前包处理器返回后发生，请务必在另一个任务中等待 `detaching.await`，否则会在处理器内死等。成功时返回包含读写半部与预读字节的 `Detached`（可调用 `into_stream()` 合并回单个流），移交失败时返回 `None`。若必须在当前包的精确边界切换协议，请使用串行处理或将 `max_in_flight` 设为 `1`；更高的并发上限允许框架提前分派后续包，交接时仅保留尚未消费的字节。
+
+#### 流包装层与单监听器定制
+
+`StreamLayer`（对应 SuperSocket `IConnectionStreamInitializer`）在 TLS 握手之后包装连接。开启 `gzip` feature 后，内置的 `GzipLayer` 提供双向 gzip 压缩，客户端配合 `GzipConnector` 使用：
 
 ```rust
 Server::builder(LineFilter::default).stream_layer(GzipLayer)
 EasyClient::builder(LineFilter::default).connector(GzipConnector)
 ```
 
-自己的包装层（比如流量统计、其他加密）实现 `StreamLayer` 即可。
-
-用 `.listen_with` 给单个端口添加包装层，或用 `.configure_listeners` 按现有 TCP 和 Unix 监听配置
-选择处理方式。TLS 握手后先运行全局层，再运行监听器自己的层，最后由 `ConnectionFactory` 创建读写两端。
-监听器自己的工厂优先于全局工厂，整个过程共用握手超时。全局工厂也适用于自定义监听器和 `serve_connection`。
+需要按监听端口差异化配置流包装层或 `ConnectionFactory` 时，可使用 `.listen_with` 或 `.configure_listeners`：
 
 ```rust
 Server::builder(LineFilter::default)
@@ -725,21 +689,11 @@ Server::builder(LineFilter::default)
     .listen("127.0.0.1:4041")
 ```
 
+TLS 握手完成后，先按注册顺序执行全局 `StreamLayer`，再执行该监听器的局部 `StreamLayer`，最后由 `ConnectionFactory` 生成读写两端（单监听器工厂优先于全局工厂，全局工厂同时覆盖自定义监听器与 `serve_connection`），全程共享 `handshake_timeout`。注意调用 `.options(options)` 会整体替换配置并清空之前通过 `.listen_with(...)` 注册的监听器设置，配置文件场景请在其后调用 `.configure_listeners(...)`。
+
 ### UDP
 
-开启 `udp` feature 后，`UdpListener` 把数据报当作会话来服务，对应 SuperSocket 的 `UseUdp()`：一个对端的第一个数据报打开一个会话，
-之后同一对端的数据报都交给它，会话发出的数据以数据报形式回到对端。哪些数据报属于同一个会话由 `SessionKey` 决定，默认按对端地址，
-对应 SuperSocket 的 `IUdpSessionIdentifierProvider`。UDP 上对端不会说再见，所以要设置 `idle_session_timeout` 关掉沉默的会话。
-
-在 `.keyed_by(...)` 后调用 `.expose_key()`，工厂就能通过 `ConnectionInfo::transport_key::<T>()`
-读取类型为 `T` 的路由键。路由键可能来自对端，只有业务认证通过后才能用它绑定会话。
-
-数据报由一个单独的任务接收，所以服务端为新对端等待连接名额时，已有会话照常收发；那个新对端的第一个数据报这时会丢掉，
-就像网络丢包一样。默认忽略空数据报，超过 `max_send_size`（默认 8 KiB）的回复会拆成多个数据报发出。
-监听器先按 `max_datagram_size` 截断收到的数据报，再计算会话键。Windows 上的接收缓冲区至少为 64 KiB，以便保留发送方地址。
-
-收包被中断，或收到对端重置、拒绝连接等错误时，监听器会保留已有会话并立即重试。连续失败时会逐步延长重试间隔，
-最长 100 ms。成功收包后，重试间隔重置。
+开启 `udp` feature 后，`UdpListener` 将无连接数据报按对端映射为会话（对应 SuperSocket `UseUdp()`），使协议过滤器、命令和中间件照常运行。UDP 没有断开握手，因此应配置 `idle_session_timeout` 清理沉默会话：
 
 ```rust
 Server::builder(LineFilter::default)
@@ -748,23 +702,13 @@ Server::builder(LineFilter::default)
     .listen_udp("0.0.0.0:4040")
 ```
 
-默认写入会合并多次发送，接收方应按业务协议分帧。需要每次发送独立成为一个数据报时，
-在 `UdpListener` 上设置 `.preserve_datagram_boundaries(true)`。每次非空发送只写一个报文，
-`send_vectored` 的多个切片仍组成一个报文。超过 `max_send_size` 时发送失败，之前的报文不受影响。
-此设置只管出站写入，入站数据仍由协议过滤器处理。
-
-`.keyed_by(...)` 可以同步提取候选键。需要等待会话索引时，使用 `.route_resolver(...)` 返回最终路由键，
-返回 `None` 可以丢弃数据报。路由键不代表已经完成身份认证。
-
-在 `keyed_by` 之后安装解析器。同一来源地址的查询按接收顺序执行，队列满时会丢弃后续报文。
-不同来源可以并发查询，默认最多 64 个，单次等待上限为 5 秒。如需全局按接收顺序处理，
-可设置 `route_resolve_concurrency(1)`，此时慢查询也会推迟其他对端的查询。
+- **数据报大小与出站边界**：所有 `UdpListener` 默认忽略空（0 字节）数据报。入站数据报按 `max_datagram_size`（默认 64 KiB）截断后再计算会话键（Windows 接收缓冲至少 64 KiB 以保留发送方地址）；繁忙会话默认最多排队 `queue_capacity`（64）个数据报，超出则丢弃。出站默认会合并批量写入，超过 `max_send_size`（默认 8 KiB）时拆分为多个数据报发出。若需要每次非空发送（含 `send_vectored` 的多个切片）严格对应单个数据报且超限时直接失败，可在 `UdpListener` 上开启 `.preserve_datagram_boundaries(true)`（仅控制出站，入站仍由协议过滤器分包）。
+- **自定义路由与异步解析**：`listen_udp` 使用默认的按地址键（`ByAddress`）与默认参数；如需定制，请通过 `.listener_factory(...)` 或 `.listener(...)` 构建 `UdpListener`。按顺序组合 `.keyed_by(...)`（同步提取候选键，对应 `IUdpSessionIdentifierProvider`）、`.expose_key()`（让工厂通过 `ConnectionInfo::transport_key::<T>()` 读取路由键；路由键来自不可信对端，仅能在业务认证后用于绑定会话）与 `.route_resolver(...)`（异步返回最终键或返回 `None` 丢弃数据报）。启用 `keyed_by` 或 `route_resolver` 后，回复会自动跟踪对端最新来源地址。路由解析默认并发 `route_resolve_concurrency(64)`、超时 `route_resolve_timeout(5s)`，每个来源地址在有界队列中保持接收顺序，队列满时会丢弃多余数据报；若需全局严格按接收顺序解析可设为 `1`，但慢查询会阻塞其他对端。
+- **独立收包任务与错误恢复**：收包在独立任务中执行，等待新会话名额时不影响已有会话收发，超额新对端的首包会被丢弃。遇到可恢复的收包中断或对端重置错误时会保留已有会话并立即重试，连续失败时指数退避至最长 100 ms，成功收包后退避间隔重置；调用 `stop_accepting()` 后停止接入新会话，已有会话可继续排空。
 
 ### KCP
 
-服务端开启 `kcp`，客户端再开启 `client` 即可使用 `KcpConnector`。`prelude` 按功能开关导出
-`KcpServerBuilderExt` 和 `UdpServerBuilderExt`，分别注册 `KcpListenerFactory` 与 `UdpListenerFactory`。
-KCP 使用 UDP，可以与 TCP 使用相同的端口号。普通 UDP 监听器需要另选一个 UDP 端口。
+服务端开启 `kcp` feature（客户端再开启 `client` feature 以使用 `KcpConnector`），即可在 UDP 上获得可靠有序的字节流。`prelude` 按 feature 导出 `KcpServerBuilderExt` 与 `UdpServerBuilderExt`，分别注册 `KcpListenerFactory` 和 `UdpListenerFactory`。KCP 基于 UDP，可以与 TCP 共用相同端口号（普通 UDP 监听器仍需单独端口）：
 
 ```rust
 use supersocket::{kcp::{KcpConfig, KcpConnector}, prelude::*};
@@ -781,29 +725,21 @@ server.start()?;
 
 let mut client = EasyClient::builder(LineFilter::default)
     .transport(KcpConnector::new(config))
-    .connect("127.0.0.1:4040").await?;
+    .connect("127.0.0.1:4040")
+    .await?;
 client.send("hello\r\n").await?;
 let reply = client.receive().await?;
 client.close().await;
 server.shutdown().await;
 ```
 
-- 默认的 `Standard` 模式由客户端生成会话标识，也可通过 `KcpConnector::conv` 指定非零值。
-  `connect()` 成功只表示本地套接字已就绪。客户端先发数据，服务端才会创建会话。需要确认对端在线时，请为响应设置超时。
-- 与 .NET SuperSocket.Kcp 对接时，双方选择 `.handshake(KcpHandshake::SuperSocket)`，或在两个示例命令后都追加
-  `-- supersocket`。客户端重复发送 24 字节的 Hello（命令字 `0x80`，会话标识为零），直到收到服务端分配的标识或握手超时。
-  两种模式均不提供身份认证和加密。
-- 两端需要使用一致的业务分帧规则。发送队列会合并写入，KCP 负责分段、排序和重传。发送成功不代表对端业务已处理。
-  关闭时请用 `close_timeout` 为未确认的数据留出时间。
-- 监听器默认最多缓存 64 个待接入会话。单个会话繁忙时，接收任务可在 KCP 确认前丢弃数据报。
-  `stop_accepting()` 后已有会话继续收发。连续三个保活周期没有收到对端数据时会断开，默认共 90 秒。
+- **握手模式**：默认的 `KcpHandshake::Standard` 由客户端生成会话标识（也可通过 `KcpConnector::conv` 指定非零值），`connect()` 成功仅表示本地套接字就绪，客户端发出首批数据后服务端才创建会话，需要确认对端在线时请为响应设置超时。与 .NET SuperSocket.Kcp 互通时，双方配置 `.handshake(KcpHandshake::SuperSocket)`（或在示例命令后追加 `-- supersocket`），客户端每 250 ms 重试发送 24 字节 Hello（命令字 `0x80`，`conv = 0`）直至收到服务端分配的标识或握手超时。两种模式均不提供加密与身份认证。
+- **分帧与关闭**：发送队列会合并写入，KCP 负责分段、排序与重传，两端仍需使用一致的应用层协议过滤器分帧；发送入队不代表对端业务已处理，关闭时请通过 `close_timeout` 为未确认数据留出重传时间。
+- **配置与运维**：`KcpConfig` 默认值：`mtu(1400)`、`stream_mode(true)`、`window_size(32, 128)`（可用 `.fast_mode()` 开启快速重传）、`handshake_timeout(5s)`、`keep_alive(30s)`（连续 3 个保活周期未收到对端包即断开，默认共 90 秒）、`max_pending_connections(64)`。`start()` 报告 `ListenAddr::Other("kcp://...")`；繁忙的路由可能在 KCP 确认前丢弃数据报（由 KCP 重传），收包连续错误时退避至最长 100 ms；`stop_accepting()` 后已有会话继续收发直至结束。
 
 ### QUIC
 
-服务端开启 `quic`，客户端再开启 `client` 即可使用 `QuicConnector` 和 `QuicConnection`。`prelude` 导出
-`QuicServerBuilderExt`，通过 `.listen_quic(address, config)` 注册 `QuicListenerFactory`，`start()` 会报告
-`ListenAddr::Other("quic://...")`。需要在启动前读取 `local_addr()` 时，可把预先绑定的 `QuicListener`（`bind`、
-`from_socket`、`from_std_socket`）传给 `.listener(...)`。QUIC 使用 UDP，可以与 TCP 共用同一个端口号。
+服务端开启 `quic` feature（客户端再开启 `client` feature 以使用 `QuicConnector` 与 `QuicConnection`），即可在 UDP 上获得基于 TLS 1.3 的多路复用字节流。`prelude` 导出 `QuicServerBuilderExt`（通过 `.listen_quic(...)` 注册 `QuicListenerFactory`）；`supersocket-quic` 内置 `quinn` 与 `rustls`，不依赖 `tls` feature。`start()` 报告 `ListenAddr::Other("quic://...")`；如需在启动前获取 `local_addr()`，可把预绑定的 `QuicListener`（`bind` / `from_socket` / `from_std_socket`）传给 `.listener(...)`。QUIC 使用 UDP，可与 TCP 共用端口号：
 
 ```rust
 use supersocket::{
@@ -841,43 +777,105 @@ second.close().await;
 server.shutdown().await;
 ```
 
-- 客户端发起的每条 QUIC 双向流都会成为一个 `Session`。按 QUIC（RFC 9000）规范，客户端在流上发出首批字节（或 `FIN`）后，
-  服务端才会感知到这条新流。两端需要使用一致的业务分帧规则。`QuicServerConfig` 通过
-  `max_concurrent_handshakes` 和 `max_pending_streams` 限制握手与待接入流的队列上限。
-- 把 `QuicConnector::new(config)` 直接传给 `EasyClient::builder(...).transport(...)` 可一步建立连接并打开双向流；
-  按 IP 地址拨号时用 `.server_name(...)` 指定校验用的 TLS 域名，用 `.local_addr(...)` 选择本地绑定的 UDP 地址。
-  调用 `connect_connection(target)` 则返回可克隆的 `QuicConnection`（同样实现了 `Connector`），让多个 `EasyClient`
-  实例在同一条 QUIC 连接和 TLS 1.3 会话上多路复用各自的双向流，避免跨流的队头阻塞。
-- 所有连接均通过 TLS 1.3（`quinn`、`rustls` 与 `ring`）加密和认证。`QuicServerConfig` 可由 `new(cert, key)`、
-  `from_der`、`with_rustls` 或 `with_quinn` 创建，并用 `.client_ca(path)` 和 `.client_auth_optional(bool)` 配置双向 TLS。
-  `QuicClientConfig` 支持 `new()`（Mozilla 根证书）、`with_root_certificates`、`from_pem_ca`、`from_der_ca`、
-  `with_rustls` 和 `with_quinn`。两端配置均可调整 `handshake_timeout`，在未使用 `with_quinn` 直接传入
-  `quinn` 配置时还可设置 `alpn_protocols`、`max_idle_timeout`、`keep_alive_interval` 和
-  `max_concurrent_bidi_streams`。会话的 `session.is_secure()` 返回 `true`，通过 `QuicInfoExt`
-  （`session.quic_info()` 与 `connection_info.quic_info()`）可读取 `QuicInfo` 的 `connection_id()`、`stream_id()`、
-  `alpn_protocol()`、`server_name()` 和 `peer_certificates()`。
-- 关闭会话或客户端时会结束 QUIC 发送流，并在关闭前最多等待 `close_timeout` 让对端确认最后的数据；中途异常终止或超时的流会发送
-  重置帧而非正常结束标志。调用 `stop_accepting()` 后不再接受新的 QUIC 握手，也不再放行新流，已建立的流会话继续运行。
+- **流与会话映射**：客户端发起的每条 QUIC 双向流都会成为一个独立 `Session`。按 RFC 9000 规范，客户端在该流上发出首批字节（或 `FIN`）后服务端才会感知到新流；两端仍需使用一致的应用层分帧规则。`QuicServerConfig` 通过 `max_concurrent_handshakes`（默认 `256`）和 `max_pending_streams`（默认 `128`）限制并发握手与待接入流队列。
+- **单流与多路复用**：把 `QuicConnector::new(config)` 传给 `EasyClient::builder(...).transport(...)` 可一步建连并打开一条双向流（按 IP 拨号时用 `.server_name(...)` 指定校验域名，用 `.local_addr(...)` 指定本地绑定地址）。调用 `connect_connection(target)` 则返回可克隆的 `QuicConnection`（同样实现了 `Connector`），允许多个 `EasyClient` 在同一条 QUIC 连接和 TLS 1.3 会话上复用各自双向流，消除跨流队头阻塞；此时 `.connect(...)` 中的目标地址参数会被已有连接忽略。
+- **TLS 1.3、配置与元数据**：所有连接默认使用 TLS 1.3（`quinn` + `rustls` + `ring`）。`QuicServerConfig` 支持 `new(cert, key)`、`from_der`、`with_rustls`、`with_quinn`，以及 `.client_ca(path)` 和 `.client_auth_optional(bool)` 双向认证；`QuicClientConfig` 支持 `new()`（Mozilla 根证书）、`with_root_certificates`、`from_pem_ca`、`from_der_ca`、`with_rustls` 和 `with_quinn`。两端默认参数：`handshake_timeout(10s)`、`max_idle_timeout(Some(30s))`、`keep_alive_interval(None)`、`max_concurrent_bidi_streams(100)`（使用 `with_quinn` 直接传入原生配置时，不可再叠加 ALPN、客户端证书或传输参数 setter）。会话的 `session.is_secure()` 返回 `true`，引入 `QuicInfoExt` 后可通过 `session.quic_info()` / `connection_info.quic_info()` 读取 `connection_id()`、`stream_id()`、`alpn_protocol()`、`server_name()` 与 `peer_certificates()`。
+- **优雅关闭与排空**：正常关闭会话或客户端时会发送流 `FIN`，并在 `close_timeout` 内等待对端确认末尾数据；异常中止或超时时发送 `RESET_STREAM`。调用 `stop_accepting()` 后不再接受新握手或新流，已建立的流会话继续运行。
 
-### HTTP
+## 应用层协议
 
-需要连续写入任意字节时，用 `session.respond_stream(&request, response).await?` 获取
-`HttpStreamWriter`。它根据请求处理 `HEAD`，也可以克隆给后台任务。用 `write` 或 `try_write`
-发送数据，完成后调用 `end()` 关闭连接。最后一个写入器释放时也会关闭流。开始流式响应后，该连接停止分发后续请求。
+### WebSocket
 
-需要在发送响应头之前准备 SSE 写入器时，先调用 `session.sse_writer(options)`，再用
-`start()` 或 `start_with(response)` 启动。直接指定初始响应头可用 `session.start_sse_with(response, options)`。
+#### 服务端基础与握手校验
 
-开启 `http` feature 后，`HttpFilter` 把连接切成一个个 `HttpRequest`（含正文），支持 keep-alive 和分块正文，对应 SuperSocket 的
-`SuperSocket.Http`。`respond` 用 `HttpResponse` 应答，双方都允许时保持连接；`start_sse` 打开一条 Server-Sent Events 流，
-可以带心跳，心跳只在没有其他数据发出时才发。间隔为零时禁用心跳。
-握手完成后才能启动 SSE。启动后该连接只发送事件并监测断开，后续 HTTP 请求不再分发。
-请使用默认的串行处理，避免其他请求提前进入处理器。重复设置 `Content-Type` 时仅保留最后一个值，
-SSE 始终使用 `text/event-stream`。普通定长响应使用正文的实际字节数和最终的连接复用决定，
-即使手填的响应头与之冲突也一样。要关闭连接请用 `keep_alive(false)`。对于 `HEAD` 请求，`respond` 会省略正文。
-编码 `204 No Content` 响应时，即使应用显式设置了正文、
-`Content-Length` 或 `Transfer-Encoding`，编码器也会省略它们。正文定界有歧义的请求（比如同时带 `Transfer-Encoding` 和 `Content-Length`）
-按 RFC 9112 的要求拒绝。这是给在自己协议之外还要提供健康检查、推送流之类接口的服务用的小型 HTTP，不是 Web 框架。
+启用 `websocket` feature。WebSocket 服务端建在同一个核心上：初始过滤器解析 HTTP 升级请求并切换到帧过滤器，握手完成后会话才进入会话容器并触发 `on_connected`，广播不会发往仍在升级中的连接。给监听器配置 TLS 即可提供 `wss://`：
+
+```rust
+use supersocket::websocket::{Accept, Rejection, WebSocketServer};
+
+WebSocketServer::builder()
+    .subprotocols(["chat.v1"])
+    .on_handshake(async |session| match session.request().query() {
+        Some("token=secret") => Ok(Accept::new()),
+        _ => Err(Rejection::new(401, "log in first")),
+    })
+    .on_message(async |session, message| {
+        for other in session.sessions() {
+            let _ = other.try_send(&message); // 广播，读得慢的客户端会被跳过
+        }
+        Ok(())
+    })
+    .listen("0.0.0.0:4040")
+    .build()?
+    .run()
+    .await
+```
+
+#### 心跳保活、限制与关闭
+
+欢迎消息请在 `on_connected` 中发送；握手校验阶段尚未完成升级，发送会返回 `NotConnected`。`session.close(CloseCode::NORMAL, "bye")` 是同步方法，会入队关闭帧发起关闭握手、在 `options().close_timeout` 后触发兜底关闭，并唤醒等待 `closed()` 的任务；服务端整体关闭时会向每个客户端发送 `1001`（going away）。
+
+`max_package_length` 同时限制单帧长度与分片拼接后的完整消息长度。`ping_interval` 定时向各客户端发送 ping，`pong_timeout` 关闭持续无回应的连接；两者均要求正时长，只设置 `pong_timeout` 时默认心跳间隔为其一半，若计算结果归零或超出时钟范围，`build()` 会返回错误：
+
+```rust
+WebSocketServer::builder()
+    .ping_interval(Duration::from_secs(30))
+    .pong_timeout(Duration::from_secs(90))
+```
+
+#### 命令与子协议
+
+文本消息支持按第一个词作为 key 分发给 `WebSocketCommand`（开启 `json` feature 后支持 `JsonWebSocketCommand`，对应 SuperSocket WebSocket 的 `UseCommand`），单条命令可通过 `commands.add_filtered(command, filter)` 挂载过滤器；开启 `command-discovery` feature 后支持 `#[command(websocket)]` / `#[command(websocket, json)]` 配合 `commands.discover()` 与 `commands.discover_group(...)`。不同子协议也可注册各自的消息处理器或命令集（对应 `UseWebSocketMessageHandler`），按服务端注册顺序，第一个客户端也支持的子协议会被选中：
+
+```rust
+WebSocketServer::builder()
+    .commands(|commands| {
+        commands.add(Add);        // `WebSocketCommand<CommandPackage>`："ADD 1 2" -> "3"
+        commands.add(Json(Join)); // `json` feature：`JsonWebSocketCommand`，处理 "JOIN {\"room\": \"lobby\"}"
+    })
+    .subprotocol("chat", |chat| chat.on_message(broadcast))
+    .subprotocol("calc", |calc| calc.commands(|commands| { commands.add(Add); }))
+```
+
+#### 分片发送与消息压缩
+
+流式产出或体积较大的消息可以分片发送（服务端 `WebSocketSession` 与客户端 `WebSocketClient` / `WebSocketSender` 均支持 `send_fragmented`）。分片发送期间其他数据消息会等待其结束，但 ping、pong 与关闭控制帧仍可立即插入发送：
+
+```rust
+let mut message = session.send_fragmented(MessageKind::Binary).await?;
+for chunk in chunks {
+    message.write(&chunk).await?;
+}
+message.finish(b"").await?;
+```
+
+启用 `deflate` feature 后，通过 `.compression(CompressionOptions::default())` 在服务端与（配合 `client` feature 的）客户端开启 RFC 7692 `permessage-deflate` 逐消息压缩。默认 `level = 6`、`threshold = 1 KiB`，且默认双方均开启 `no_context_takeover`（不在消息间保留压缩窗口），因此空闲连接不占压缩状态，压缩器从池中按需借还。短于 `threshold` 或压缩后未变小的消息会原样发送；逐块写入的 `send_fragmented` 发送未压缩帧；`max_package_length` 对解压后的完整消息同样生效。
+
+#### WebSocket 客户端
+
+同时启用 `websocket` 与 `client` feature（连接 `wss://` 还需启用 `tls` feature）即可使用 `WebSocketClient`。它复用 `EasyClient` 的连接器体系：
+
+```rust
+let mut client = WebSocketClient::connect("wss://example.com/chat").await?;
+client.send_text("hello").await?;
+let reply = client.receive().await?; // Some(Message)，连接关闭后返回 None
+client.close(CloseCode::NORMAL, "done").await?;
+```
+
+需要精细配置时使用 `WebSocketClient::builder(url)`：`WebSocketClientBuilder` 还支持 `.proxy(...)`（搭配 `proxy` feature 的内置代理或任意 `Connector`）、`.tls(...)`（`tls` feature）、`.compression(...)`（`deflate` feature）、`.subprotocols(...)` 与 `.header(...)`。连接建立后，可通过 `client.sender()` 获取可克隆的 `WebSocketSender`，以便在其他任务中并发发送（例如同时在后台循环调用 `client.receive()`）。
+
+#### 自定义扩展、已升级连接与独立编解码器
+
+- **自定义扩展**：调用 `.extension(factory)` 注册 `WebSocketExtensionFactory`，在每次握手时动态协商扩展；同一条连接上的扩展不能占用相同的 `RsvBits`（`RSV1` / `RSV2` / `RSV3`）。
+- **接管已升级连接**：若上游 HTTP 服务已完成 `101 Switching Protocols` 升级，可用 `server.serve_upgraded(stream, connection, upgrade)` 直接接入，通过 `WebSocketUpgrade::server().buffered(tail)` 传入预读帧字节及协商好的子协议、压缩或扩展。即使没有预读数据，会话也会立即触发连接回调，且保留调用方设置的 `transport_key`。
+- **独立编解码器与流**：单独使用帧编解码时，按角色创建 `WebSocketUpgrade::server()` 或 `WebSocketUpgrade::client()`，按协商顺序配置 `extension` 和 `compression`，再调用 `build_codec()`（获得 `WebSocketCodec`）或 `into_stream(io)`（获得 `WebSocketStream`）。由于自定义扩展需要看到整条消息，启用自定义扩展时应使用 `encode_fragmented` 或 `WebSocketStream::send_fragmented` 发送分片，此时 `WebSocketSession::send_fragmented` 的逐块写入会返回 `Unsupported`。
+- **底层构建扩展**：`WebSocketBuilder` 同样支持 `listener_factory`、`configure_listeners`（在构建时作用于最终监听列表）、`connection_factory`、`session_store` 与 `package_handling_scheduler`（调度器仅接收完整的文本和二进制消息，可通过 `task.package().message()` 读取内容，握手、控制帧和未拼接完的分片由协议层直接处理）。
+
+### HTTP/1.1 与 Server-Sent Events
+
+#### 请求与响应基础
+
+开启 `http` feature 后，`HttpFilter` 将连接切分为带正文的 `HttpRequest`（支持 keep-alive 与分块正文，对应 SuperSocket `SuperSocket.Http`）。可通过 `HttpOptions { max_head_size }` 调整请求头上限（默认 `16 KiB`），正文计入服务端的 `max_package_length`。这是一个面向与自定义协议共存的健康检查、管理接口和推送流的轻量 HTTP 实现，并非完整 Web 框架：
 
 ```rust
 use supersocket::http::{HttpFilter, HttpResponse, HttpSessionExt, SseEvent, SseOptions};
@@ -899,9 +897,101 @@ Server::builder(HttpFilter::default)
     })
 ```
 
-### 配置
+#### 响应语义与 RFC 9112 规则
 
-开启 `config` feature 后，`ServerOptions::load` 可以读取 TOML 或 JSON 文件。每个字段都有默认值，环境变量可以覆盖文件里的值。值会按字段类型转换，数字可以写成字符串，时长可以写 `"30s"` 或秒数：
+- **连接复用**：`session.respond(&request, response)` 仅在请求和响应双方都允许时保持 keep-alive；需要主动关闭连接时调用 `response.keep_alive(false)`。
+- **定长响应与响应头**：普通定长响应始终按实际正文长度和最终连接复用决策写出 `Content-Length` 与 `Connection`，即使手动填写了冲突头字段也会被修正。
+- **`Content-Type` 覆盖**：重复设置 `Content-Type` 时仅保留最后一个值；SSE 响应始终确保使用 `text/event-stream`。
+- **无正文响应**：对 `HEAD` 请求，`respond` 会自动省略正文；`1xx` 与 `204 No Content` 响应即使显式设置了正文、`Content-Length` 或 `Transfer-Encoding`，编码器也会全部省略；`304 Not Modified` 可保留显式 `Content-Length` 但不发送正文。
+- **RFC 9112 严格定界**：正文定界存在歧义的请求（例如同时携带 `Transfer-Encoding` 与 `Content-Length`、传输编码未以 `chunked` 结尾或存在冲突的多个 `Content-Length`）会被直接按协议错误拒绝。
+
+#### 流式响应
+
+需要持续写出关闭定界（close-delimited）的任意字节流时，在握手完成后调用 `session.respond_stream(&request, response).await?`（或 `start_stream(response)`）获得可克隆的 `HttpStreamWriter`。它支持 `write`、`try_write`、`write_with`、`try_write_with` 与 `end()`，对 `HEAD` 请求自动忽略正文写入。进入流式响应后，该连接会永久停止分发后续 HTTP 请求；调用 `end()` 或**释放最后一个 `HttpStreamWriter` 克隆时都会自动关闭连接**。
+
+#### Server-Sent Events（SSE）
+
+调用 `session.start_sse(options)` 或 `session.start_sse_with(response, options)` 可直接启动 SSE 推送并获得可克隆的 `SseWriter`；若需要在发送响应头之前先构造写入器，可先调用 `session.sse_writer(options)`，再调用 `start()` 或 `start_with(response)`。
+
+- `SseOptions` 支持附加响应头、客户端重连间隔 `retry` 以及空闲心跳 `keep_alive`（仅在间隔内没有发送其他数据时发送注释心跳；间隔设为 `Duration::ZERO` 时禁用心跳）；`SseEvent` 支持 `data`、`event`、`id` 与 `retry` 字段。
+- 必须在握手完成后才能启动 SSE；启动后该连接停止分发后续 HTTP 请求，仅持续发送事件并监听断开。请使用默认的串行包处理，避免管线化请求提前进入处理器。
+- **与 `HttpStreamWriter` 不同，丢弃 `SseWriter` 不会关闭会话**——需要主动结束 SSE 连接时请显式调用 `events.close()`。
+
+## 客户端
+
+### EasyClient
+
+开启 `client` feature。`EasyClient` 复用服务端的协议过滤器与发送队列，默认使用拉取（pull）模式接收数据包：
+
+```rust
+let mut client = EasyClient::builder(LineFilter::default)
+    .connect("127.0.0.1:4040")
+    .await?;
+client.send("hello\r\n").await?;
+let reply = client.receive().await?; // Some(TextPackage)，连接关闭后返回 None
+```
+
+也可以切换到后台回调（push）模式，由返回的 `ClientSender` 句柄继续发送和关闭：
+
+```rust
+let sender = client.start_receive(async |sender, package| {
+    let _ = sender.send(format!("got {}\r\n", package.text)).await;
+});
+sender.close().await; // 先把队列里的数据发完，最多等 close_timeout
+```
+
+只发起关闭而不立即等待时，调用 `sender.start_close()`，稍后用 `sender.closed().await` 等待完成；丢弃最后一个发送句柄也会触发关闭流程。队列接收数据时底层写入可能尚未完成，待 `sender.closed().await` 返回后，可通过 `sender.close_reason()` 区分具体的 `ClientCloseReason`（`LocalClosed`、`Eof`、`ReadError`、`WriteError`、`SendTimeout`、`CloseTimeout`、`ProtocolError`、`PackageTooLarge`、`Panicked`）。
+
+直接编码与类型化发送：
+
+- `ClientSender` 提供 `try_send`、`send_with`、`try_send_with`、`send_last`（作为最后一条数据立即入队并拒绝后续发送，如 WebSocket 关闭帧）以及 `supersocket::send_fmt!` 宏。编码器回调内可以调用 `is_closed()` 和 `start_close()`，并在编码成功后排空数据；由于编码器执行时持有队列锁，请避免在其中嵌套发送。
+- `client.typed_sender(encoder)` 与 `client.typed_sender_shared(encoder)` 将 `PackageEncoder<T>` 绑定为可克隆的 `TypedClientSender<T>`，出站包类型可以与入站类型不同。
+
+`ClientOptions` 默认值：`max_package_length = 1 MiB`、`receive_buffer_size = 4 KiB`（客户端设为 `0` 时自动使用默认的 4 KiB）、`send_buffer_limit = 64 KiB`、`connect_timeout = 10s`、`close_timeout = 5s`、`send_timeout = None`。
+
+### 连接器链、代理与自定义传输层
+
+连接通过一串 `Connector` 建立（对应 SuperSocket `IConnector`）：第一个负责打开底层连接，后续依次在外层包装。组合代理与 TLS 示例：
+
+```rust
+EasyClient::builder(LineFilter::default)
+    .proxy(Socks5Connector::new("127.0.0.1:1080")?.credentials("user", "secret")) // 需要 `proxy` feature
+    .tls(TlsConnector::new()) // 需要 `tls` feature，默认用 Mozilla 根证书校验
+    .connect("example.com:443")
+    .await?;
+```
+
+`HttpConnector`（HTTP CONNECT）和 `Socks4Connector`（主机名自动使用 SOCKS4a）用法相同；任何实现了 `Connector` 的包装层（如 `gzip` feature 下的 `GzipConnector`）均可通过 `.connector(...)` 按顺序追加。
+
+用 `.transport(opener)` 可替换默认的 TCP 连接器（例如 `KcpConnector` 或 `QuicConnector`），`.connector(...)` 注册的包装层仍按顺序执行。同时设置 `.transport(...)` 和 `.proxy(...)` 会在拨号前返回 `InvalidInput`；构建器上的 `local_addr` 和 `no_delay` 仅作用于默认 TCP，自定义传输或代理的套接字选项需由对应连接器自行配置。
+
+`ConnectorChain` 把一串连接器组合成单个 `Connector`（对应 SuperSocket 的 `ConnectorBase` / `NextConnector` / `BuildConnectors`），例如 `ConnectorChain::new(TcpConnector::new()).then(TlsConnector::new())` 可用于连接 HTTPS 代理。
+
+代理连接器架构参照 `SuperSocket.Client.Proxy`。自定义代理可实现 `ProxyConnector`（对应 `ProxyConnectorBase`）：先用 `validate_target` 校验目标、用 `create_default_connector`（默认 `TcpConnector`）连接代理，再在 `connect_proxy` 中借助 `ProxyConnection` 完成握手——通过 `send` 发送请求，用 `PipelineFilter`（含 `next_filter` 多步切换）和 `receive_step` / `receive` 读取回复，最后调用 `detach()` 交出连接，代理在最后回复后已提前发来的目标数据也会完整保留。
+
+`ClientBuilder` 可长期保留并克隆，用于断线重连或连接池；每次建连都会重新创建协议过滤器。
+
+### UDP 客户端
+
+普通 UDP 客户端仅需开启 `client` feature（服务端 UDP 监听器由独立的 `udp` feature 控制）。下面的示例使用 `DatagramFilter` 按原样保留每个数据报（包括 0 字节数据报），等待回复时由应用自行加超时：
+
+```rust
+use supersocket::client::{DatagramFilter, UdpClient};
+
+let mut client = UdpClient::builder(DatagramFilter::default)
+    .connect("127.0.0.1:4040")
+    .await?;
+client.send(b"hello").await?;
+let reply = tokio::time::timeout(std::time::Duration::from_secs(2), client.receive()).await??;
+```
+
+`UdpClient` 每次发送严格对应单个 UDP 数据报、不做合并，超限直接失败；`UdpClientOptions` 默认 `max_datagram_size = 65_535`、`max_send_size = 65_535`、`connect_timeout = 10s`、`send_timeout = None`。关闭调用同步的 `client.close()`，同样支持通过 `PackageEncoder` 绑定 `typed_sender` / `typed_sender_shared`（`TypedUdpClientSender<T>`）。
+
+## 配置与多实例托管
+
+### 加载 ServerOptions
+
+开启 `config` feature 后，`ServerOptions::load` 可读取 TOML 或 JSON 配置文件。所有字段均有默认值，解析采用宽松模式（数字可写成字符串，时长支持 `"30s"`、`"5m"` 或纯秒数），并可用 `SUPERSOCKET__*` 环境变量覆盖文件中的值：
 
 ```toml
 name = "echo"
@@ -926,11 +1016,11 @@ let options = ServerOptions::load("supersocket.toml")?;
 Server::builder(LineFilter::default).options(options)
 ```
 
-#### 从配置启动并管理服务
+完整示例配置和代码见 [`crates/supersocket/examples/supersocket.toml`](crates/supersocket/examples/supersocket.toml) 与 [`crates/supersocket/examples/config_server.rs`](crates/supersocket/examples/config_server.rs)。
 
-启用 `config` 后，用 `Bootstrap::load_default()?` 读取当前工作目录的 [servers.json](servers.json)。
-也可以用 `Bootstrap::load("conf/servers.json")?` 或 `Bootstrap::load("servers.toml")?` 指定路径。
-下面的 JSON 和 [TOML 示例](servers.toml) 都让两个实例复用程序注册的 `echo` 工厂，各自有独立的端口和会话。
+### 多实例启动与托管
+
+开启 `config` feature 后，调用 `Bootstrap::load_default()?` 读取当前工作目录下的 [`servers.json`](servers.json)，或调用 `Bootstrap::load("conf/servers.json")?` / `Bootstrap::load("servers.toml")?` 指定路径。下面的 JSON 和 [`servers.toml`](servers.toml) 都让两个实例复用程序注册的 `echo` 工厂，各自拥有独立的端口、配置和会话：
 
 ```json
 {
@@ -938,11 +1028,13 @@ Server::builder(LineFilter::default).options(options)
     {
       "name": "first",
       "server_type": "echo",
+      "max_connections": 100,
       "listeners": [{ "address": "127.0.0.1:4040" }]
     },
     {
       "name": "second",
       "server_type": "echo",
+      "idle_session_timeout": "5m",
       "listeners": [{ "address": "127.0.0.1:4041" }]
     }
   ]
@@ -972,44 +1064,23 @@ host.shutdown().await;
 signal?;
 ```
 
-每项都要有唯一的 `name` 和已注册的 `server_type`，其余字段沿用 `ServerOptions`。
-文件中的选项会替换构建器上的选项，包括 TCP 和 Unix 监听地址。TOML 使用同样的 `servers` 数组。
-可以用 `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050` 覆盖第一个地址。
-所有实例先构建，再按配置顺序启动。如果启动失败，已启动的实例会在返回错误前关闭。
+每项配置都需指定唯一的 `name` 和已注册的 `server_type`，其余字段沿用 `ServerOptions`；文件中的选项会替换构建器上设置的选项（包括 TCP 和 Unix 监听地址）。TOML 使用同样的 `servers` 数组，也可以通过 `SUPERSOCKET__SERVERS__0__LISTENERS__0__ADDRESS=127.0.0.1:5050` 按索引覆盖字段。启动时所有实例会先全部构建，再按顺序启动；若任一实例启动失败，已启动的实例会在返回错误前自动关闭。
 
-服务运行期间请保留 `host`。用 `host.servers()` 枚举实例，或用 `host.get(name)` 按名称查询。
-单个实例和整个 `host` 都支持 `stop_accepting()`（保留现有会话）和 `shutdown().await`（等待关闭完成）。
-对上面的回显服务，`first.as_server::<TextPackage, ()>()` 返回原类型的服务引用，
-可以通过 `server.info().sessions()` 查找会话、主动发送消息或关闭连接。类型不匹配时返回 `None`。
+服务运行期间请保留 `host`（`ServerHost`）。可通过 `host.servers()` 枚举实例，或通过 `host.get(name)` 按名称获取；单个实例和整个 `host` 均支持 `stop_accepting()`（保留现有会话）与 `shutdown().await`（等待关闭完成）。调用 `first.as_server::<TextPackage, ()>()` 可取回具体类型的 `Server` 引用，通过 `server.info().sessions()` 访问会话、主动发包或关闭连接；类型不匹配时返回 `None`。
 
-#### 热重载与动态增删改
+### 热重载与持久化运行时变更
 
-默认每秒检查一次文件内容，TOML 和 JSON 都支持热重载。启动时捕获的环境变量覆盖会在每次读取时重新应用。
-用 `.reload_interval(Duration::from_secs(5))` 调整间隔，或用 `.reload_interval(Duration::ZERO)`
-只保留手动重载。编辑 `servers` 数组即可增加、修改或删除实例，用 `servers = []` 或 `{"servers":[]}` 关闭全部实例并继续监听配置。
+`ServerHost` 默认每秒检查一次配置文件变化，TOML 与 JSON 均支持热重载，启动时捕获的环境变量覆盖会在每次读取时重新应用。可用 `.reload_interval(Duration::from_secs(5))` 调整轮询间隔，或设为 `Duration::ZERO` 仅保留手动重载。直接编辑 `servers` 数组即可增删改实例，写入 `servers = []` 或 `{"servers":[]}` 会关闭全部实例并继续监听文件。
 
-- 文件重载按名称匹配实例。修改同名服务后，已有连接会使用新的运行时设置，无需重连。
-  旧实例停止接收新连接，最后一条连接结束后自动关闭。仅调整顺序不会替换实例。
-- 在文件里删除服务会关闭它的所有连接。直接修改文件中的名称会被视为删除旧服务并新增服务。
-  需要保留连接时，请用 `host.update` 重命名。
-- 新旧连接共用 `max_connections` 额度。调低上限不会踢掉已有客户端。连接数降到新上限以下后，
-  等待名额的连接才会开始处理。
-- 新服务全部就绪后才接收连接。启动回调应避免等待新监听端口响应。文件无效、类型未注册或端口被占用时，
-  保持原服务运行。修正文件即可恢复，也可调用 `host.reload().await?` 重试同一份配置。
-- 固定 TCP 地址和 Unix 路径可以移交给新实例。调整同一监听地址的 `backlog`、`reuse_port` 或 TCP 套接字缓冲区大小需要先释放再绑定。
-  端口写为 `0` 时，替换实例会重新分配端口。
+- 文件重载按 `name` 匹配实例。修改同名服务后，已有连接会在线应用新的运行时设置，无需断线重连；旧实例停止接受新连接，待最后一条连接结束后自动关闭。仅调整数组顺序不会替换实例。
+- 在文件中删除服务会关闭其所有连接；直接改名会被视为删除旧服务并新增服务。需要保留连接并改名时，请使用 `host.update`。
+- 新旧实例共享同一份 `max_connections` 额度。调低上限不会踢掉已有客户端；连接数回落到新上限以下后，等待名额的连接才会继续接入。
+- 新服务全部就绪后才开始接管流量，启动回调应避免等待新监听端口响应。若文件格式无效、服务类型未注册或端口冲突，原服务保持运行；修正文件即可自动恢复，也可调用 `host.reload().await?` 重试。
+- 固定 TCP 地址与 Unix 路径可直接移交给新实例；若需修改同一监听地址的 `backlog`、`reuse_port` 或 TCP 套接字缓冲区大小，不能原地接管，必须先释放该地址再重新绑定（否则热重载会返回配置错误并保留原实例）。端口设为 `0` 时，替换实例会重新分配临时端口。
 
-`host.add`、`host.update` 和 `host.remove` 成功返回时，已按原格式将变更保存到启动时读取的文件，重启后仍然生效。
-写入时在同目录准备临时文件并原子替换，需有文件和目录写权限。启动或保存失败时，保留原有服务。
-运行时的环境变量覆盖值不会写回。JSON 保存时会重新排版。
+运行时调用 `host.add`、`host.update` 和 `host.remove` 成功返回时，变更已按原格式原子写回启动时加载的文件（在同目录写入临时文件后替换，需具备文件和目录写权限），重启后依然生效。启动或写盘失败时原服务保持不变；环境变量覆盖值不会写回文件，保存 TOML 时保留注释与排版，保存 JSON 时会重新格式化。请在原 Tokio 运行时调用这些操作，且同一配置文件应由单个进程写入；若检测到外部改动，请先调用 `host.reload().await?` 同步有效配置后再试。与环境变量覆盖冲突、或删除会导致按索引设置的环境变量偏移到其他服务时，操作会被拒绝；并发修改返回 `BootstrapError::Busy` 时可在本次操作完成后重试。调用 `host.stop_accepting()` 或 `host.shutdown().await` 会停止文件监听并禁止后续更新。
 
-请在原 Tokio 运行时操作。同一份文件应由一个进程写入。若检测到外部修改，先用 `host.reload().await?` 加载有效配置再试。
-若修改与环境变量覆盖冲突，或删除导致按索引设置的环境变量改变其他服务，操作会被拒绝。并发修改返回 `BootstrapError::Busy` 时，
-请在本次更新完成后重试。`host.stop_accepting()` 和 `host.shutdown().await` 都会停止监听文件并禁止后续更新。
-
-`host.update` 按当前名称查找实例，把生效配置的副本交给闭包。可在一次调用中修改多个选项，也可通过
-`config.options.name` 重命名，或通过 `config.server_type` 切换到另一个已注册的类型。
-更新不会等待旧连接断开。配置不变时，直接返回原句柄并跳过文件写入。
+`host.update` 按当前名称查找实例，把生效配置的副本交给闭包，可在一次调用里修改多个选项、通过 `config.options.name` 重命名或通过 `config.server_type` 切换已注册的服务类型。更新不会等待旧连接断开；配置未变化时直接返回原句柄并跳过写盘：
 
 ```rust
 let first = host.update("first", |config| {
@@ -1020,27 +1091,22 @@ let first = host.update("first", |config| {
 assert_eq!(first.options().max_connections, Some(200));
 ```
 
-在会话回调里调用 `session.server().current_options()` 可取得最近一次成功生效的配置快照。
-需要新值时再次调用。`session.server().options()` 仍返回创建该实例时的配置。
+会话回调里调用 `session.server().current_options()` 可取得最近一次成功生效的配置快照（需最新值时再次调用），而 `session.server().options()` 仍返回创建该实例时的初始配置：
 
 | 设置 | 对已有连接的影响 |
 |---|---|
-| `max_package_length`、`receive_buffer_size` | 新的读取设置用于后续读取。调小包长上限时，已开始解码的包可以按原上限完成，从下一个包开始使用新上限。 |
+| `max_package_length`、`receive_buffer_size` | 新的读取设置用于后续读取。调小包长上限时，已开始解码的包可按原上限完成，从下一个包开始使用新上限。 |
 | `package_handling`、`package_handling_timeout` | 新分发的包使用新策略。已开始的处理任务保留原期限。切换为串行时先等并发任务结束。 |
 | `idle_session_timeout`、`clear_idle_session_interval` | 可以在线启用、调整或取消空闲检查，空闲时长仍从最后一次收发计算。 |
 | `send_buffer_limit`、`send_timeout` | 排队发送和正在等待的写入也使用新限制。修改超时不会重发已写出的数据或重新开始计时。 |
 | `close_timeout` | 下次开始关闭会话时使用新期限。 |
 | 监听地址、套接字设置、TLS、握手超时、服务类型 | 只影响新连接。已有连接保留原来的传输、协议和处理函数。 |
 
-更新本身不会强制断线。如果客户端超过新包长上限或触发新超时，服务会按新规则处理并可能关闭该连接。
+更新本身不会主动断线；若客户端触发了新的包长上限或超时规则，服务端会按新规则处理并可能关闭该连接。
 
-用 `host.get(name)` 取得当前实例。`first.session_count()` 统计新旧实例的所有在线会话。
-`first.as_server::<TextPackage, ()>()` 只访问当前实例，`first.draining()` 可列出仍在处理旧连接或执行关闭回调的实例。
-如果需要立即停用旧协议或旧安全设置，可以逐个调用旧实例的 `shutdown().await`。
-对当前实例调用 `shutdown().await` 或删除该服务会关闭它的新旧连接。请在独立管理任务中执行这些操作，
-避免会话回调等待自身退出。
+`host.get(name)` 返回当前实例句柄：`first.session_count()` 汇总新旧实例的在线会话数，`first.as_server::<TextPackage, ()>()` 访问当前实例，`first.draining()` 列出仍在排空旧连接或执行关闭回调的历史实例。如需立即停用旧协议或旧安全配置，可逐个对排空中的旧实例调用 `shutdown().await`；对当前实例调用 `shutdown().await` 或删除该服务会关闭其新旧全部连接。请在独立管理任务中执行停机操作，避免会话回调等待自身退出。
 
-也可以在运行时添加和删除实例。
+运行时动态添加、删除与手动重载示例：
 
 ```rust
 let options = ServerOptions {
@@ -1054,10 +1120,14 @@ host.remove("third").await?;
 host.reload().await?;
 ```
 
-在仓库根目录运行[控制台示例](crates/supersocket/examples/bootstrap.rs)，在客户端连上 4040 后，依次在服务端输入
-`status`、`send "first" hello`、`drain first`、`stop first`。此时 4041 仍可连接。输入 `quit` 关闭全部实例。
-用 `add "third" 127.0.0.1:4042` 和 `remove third` 增删并保存服务，用 `reload` 立即重载。
-下面的命令可逐行输入，依次修改第一个 TCP 监听地址、包长上限、连接上限，再取消连接上限并重命名。
+在仓库根目录运行交互式[控制台示例](crates/supersocket/examples/bootstrap.rs)：
+
+```sh
+cargo run --example bootstrap --features config
+cargo run --example bootstrap --features config -- servers.toml
+```
+
+客户端连上 `4040` 后，可在服务端依次输入 `status`、`send "first" hello`、`drain first`、`stop first`（此时 `4041` 仍可连接），输入 `quit` 关闭全部实例。用 `add "third" 127.0.0.1:4042` 和 `remove third` 动态增删并持久化，用 `reload` 立即重载；也可逐行修改监听地址、包长上限、连接上限并重命名：
 
 ```text
 update "first" address 127.0.0.1:5050
@@ -1067,20 +1137,13 @@ update "first" max_connections none
 update "first" name primary
 ```
 
-`send "primary" hello` 会同时推送给改名前后连接的客户端。
-`drain`、`stop` 和 `quit` 只影响运行状态，不会删除文件中的配置。
+`send "primary" hello` 会同时推送给改名前后连上的客户端；`drain`、`stop` 与 `quit` 仅改变运行状态，不会删除配置文件中的定义。
 
-```sh
-cargo run --example bootstrap --features config
-cargo run --example bootstrap --features config -- servers.toml
-```
+## 性能与调优
 
-## 性能
+在 Linux 下的 Ryzen 9 9950X 上做回显压测，服务端和压测客户端各绑 4 个物理核（8 个线程），supersocket-rs 与 .NET 11 RC2 上开启 runtime async 和服务器 GC 的 SuperSocket 同机、同时段各跑 3 轮，结果均值如下：
 
-在 Linux 下的 Ryzen 9 9950X 上做回显压测，服务端和压测客户端各绑 4 个物理核（8 个线程），supersocket-rs
-和 .NET 11 RC2 上开了 runtime async 与服务器 GC 的 SuperSocket 同机、同时段各跑 3 轮，平均如下：
-
-| | supersocket-rs | SuperSocket（.NET 11） |
+| 场景 | supersocket-rs | SuperSocket（.NET 11） |
 |---|---|---|
 | 1 个连接，一问一答 | 21.7 万/秒，p99 5 µs | 11.4 万/秒，p99 49 µs |
 | 100 连接，一问一答 | 194 万/秒，p99 92 µs | 153 万/秒，p99 187 µs |
@@ -1090,28 +1153,23 @@ cargo run --example bootstrap --features config -- servers.toml
 | 压测期间的内存 | 24–30 MB | 112–264 MB |
 | 1 万个空闲连接的内存 | 31 MB | 185 MB |
 
-空闲会话不保留读写缓冲区，所以每个空闲连接只占约 2.8 KB。回显只衡量框架本身的开销，实际应用的大部分时间花在别处。
+空闲会话不保留读写缓冲区，因此每条空闲连接仅占约 2.8 KB。回显只衡量框架本身开销，实际业务的大部分时间花在应用逻辑中。压测工具与复现步骤见 [`tools/bench`](tools/bench)。
 
-压测工具在 [`tools/bench`](tools/bench)，里面有复现这些数字的步骤。
+延伸压测报告：
 
-自定义 Session、连接中间件、命令分发和前后过滤器的完整链路也有
-[Rust / C# 对比报告](tools/bench/results/2026-11-01-macos-arm64/report.md)，附原始逐轮数据和复现脚本。
-该测试在 macOS / Apple M5 Max 上运行，与上面的 Linux 回显测试环境不同，不能直接计算两者的性能开销差。
+- [Rust / C# 完整链路对比报告](tools/bench/results/2026-11-01-macos-arm64/report.md)：覆盖自定义 Session、连接中间件、命令分发与前后过滤器的完整链路，附原始逐轮数据和复现脚本。该测试在 macOS / Apple M5 Max 上运行，与上述 Linux 回显测试环境不同，不能直接跨环境计算差值。
+- [Rust 热路径优化报告](tools/bench/results/2026-11-01-rust-optimizations/report.md)：记录命令解析去中间分配与分段回包等热路径优化的配对实测、空闲内存校验与复现脚本。
 
-连接数上千且都很忙时，Tokio 多线程运行时会让一部分请求等上几毫秒，p99 延迟因此远高于中位数。
-忙碌的 worker 一次最多取 1024 个就绪的 I/O 事件，被唤醒的任务会挤满它只有 256 个位置的本地队列，溢出到全局队列，
-在那里排在几千个任务后面，而新唤醒的任务一直先运行。服务端用 6 个核时，默认运行时的 p99 在 1000 连接下好于
-.NET SuperSocket，1500 到 3000 连接时与它大致持平，5000 和 10000 连接时比它差 10–22%，吞吐是它的 1.7 到 2.3 倍。
-有两种办法能让等待变均匀，各有代价：
+**数千高活跃连接下的尾延迟调优**
 
-- 在每个核心上各跑一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。各连接数下它的 p99
-  都是 .NET 的 1/2.2 到 1/2.8，但每个服务端只能看到自己的会话。
-- 用 `max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时（需要 Tokio 1.54 或更高版本）。
-  各连接数下它的 p99 都是 .NET 的 1/1.9 到 1/2.5，吞吐比默认低 8–32%。
+连接数上千且全部高度活跃时，Tokio 默认多线程运行时会让一部分请求等待数毫秒，导致 p99 明显高于中位数。原因在于忙碌的 worker 每次 I/O 轮询最多取出 1024 个就绪事件，唤醒的任务迅速塞满仅 256 槽位的本地队列并溢出到全局队列，在那里排在数千任务之后，而新唤醒的任务不断优先执行。服务端使用 6 个核时，默认运行时的 p99 在 1000 连接下优于 .NET SuperSocket，1500–3000 连接大致持平，5000 与 10000 连接时落后 10–22%，吞吐则是其 1.7–2.3 倍。
 
-不要为此使用 `global_queue_interval(1)`：它的分位数看起来更好，但会让一部分连接饿上好几秒。
+有两种方式能让等待分布变均匀，各自存在取舍：
 
-原因、取舍、测量结果和复现方法见 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections)。
+- **每核单线程运行时 + `SO_REUSEPORT`**：在每个核心上各自启动一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。各连接数下的 p99 均为 .NET 的 1/2.2 到 1/2.8，代价是每个服务端实例只能看到本核上的会话。
+- **收紧忙碌 worker 的单次 I/O 事件批大小**（需 Tokio 1.54+）：使用 `max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时。各连接数下的 p99 均为 .NET 的 1/1.9 到 1/2.5，应用代码无需改动，吞吐比默认低 8–32%。
+
+不要为此设置 `global_queue_interval(1)`：它的分位数看似更好，但会导致一部分连接饥饿数秒。完整原因、数据对比与复现方法见 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections)。
 
 ## 路线图
 
@@ -1119,5 +1177,4 @@ cargo run --example bootstrap --features config -- servers.toml
 
 ## 许可证
 
-Apache License 2.0。supersocket-rs 是参照 Kerry Jiang 等人的 [SuperSocket](https://github.com/kerryjiang/SuperSocket)
-架构独立实现的项目，详见 [NOTICE](NOTICE)。
+[Apache License 2.0](LICENSE)。supersocket-rs 是参照 Kerry Jiang 等人的 [SuperSocket](https://github.com/kerryjiang/SuperSocket) 架构独立实现的项目，详见 [NOTICE](NOTICE) 和 [CHANGELOG.md](CHANGELOG.md)。
