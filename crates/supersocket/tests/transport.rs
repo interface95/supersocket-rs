@@ -1057,8 +1057,9 @@ async fn stream_layers_must_finish_within_the_handshake_timeout() {
             .stream_layer(WaitForever)
             .configure(|options| options.handshake_timeout = limit),
     );
-    let mut client = Client::connect(address).await;
+    // The server's deadline can start before connect() resumes here.
     let started = Instant::now();
+    let mut client = Client::connect(address).await;
     client.expect_closed().await;
     assert!(started.elapsed() >= limit);
     server.shutdown().await;
