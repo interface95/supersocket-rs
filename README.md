@@ -1699,8 +1699,9 @@ queue of Tokio's multi-thread runtime without splitting the application into sep
 `reuse_port` servers, pass a `WorkerPool` to `ServerBuilder::worker_pool`. Each worker runs a
 `current_thread` Tokio runtime of its own on a dedicated OS thread (named
 `supersocket-worker-<index>` by default; change it with `WorkerPool::builder().thread_name(...)`),
-while the application keeps one server and one session container. Without `worker_pool`, every
-connection runs on the runtime that called `Server::start`.
+while the application keeps one server and one session container. Without `worker_pool`,
+connections from the server's listeners run on the runtime that called `Server::start`, and a
+connection handed to `Server::serve_connection` runs on the runtime that hands it over.
 
 ```rust
 use supersocket::{WorkerPool, prelude::*};

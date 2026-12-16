@@ -186,11 +186,12 @@ a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
   container, but `unregister_session` and the close callbacks do not run.
 - Shutdown of a server with a pool spawns finalization on the runtime that started it
   (`ActiveRuntime`), never on a worker. `FinalizeGuard` runs `finish_shutdown` even if that task
-  is dropped. A `shutdown()` call made on a worker of the server's pool holds a clone of the
-  server's lease until its future completes or is dropped (`worker_caller_lease`), taken under
-  the lifecycle lock that `finish_shutdown` also holds, so the task is resumed before the workers
-  stop. A caller anywhere else holds none: a future that is kept but no longer polled must not
-  keep the pool alive.
+  is dropped. A `shutdown()` future holds a clone of the server's lease while it is polled on a
+  worker of the server's pool, so the task is resumed before the workers stop, and holds none
+  while it is polled anywhere else: a future that is kept but no longer polled must not keep the
+  pool alive. `follow_shutdown_caller` decides this before every poll, since a future can be
+  handed to another task between polls, under the lifecycle lock in which `finish_shutdown` takes
+  the server's lease and publishes `Stopped`.
 - The runtime that started the server must outlive it. If it is dropped first, the supervisor's
   `Orphaned` guard cancels the server's shutdown token, so sessions on workers close instead of
   keeping the server and the pool alive; a later `shutdown()` still reaches `Stopped`. The guard

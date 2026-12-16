@@ -1209,7 +1209,7 @@ update "first" name primary
 
 ### 独立工作线程池
 
-服务端满载、活跃连接上千时，如果想避开 Tokio 多线程运行时的全局队列，又不愿按 `reuse_port` 拆成多个互不相通的服务端，可以创建 `WorkerPool` 并通过 `ServerBuilder::worker_pool` 交给服务端。线程池里的每个工作线程独占一个操作系统线程和一个 `current_thread` 运行时（线程名默认为 `supersocket-worker-<index>`，可用 `WorkerPool::builder().thread_name(...)` 修改），整个应用仍只有一个服务端和一个会话容器。不设置 `worker_pool` 时，所有连接都跑在调用 `Server::start` 的运行时上。
+服务端满载、活跃连接上千时，如果想避开 Tokio 多线程运行时的全局队列，又不愿按 `reuse_port` 拆成多个互不相通的服务端，可以创建 `WorkerPool` 并通过 `ServerBuilder::worker_pool` 交给服务端。线程池里的每个工作线程独占一个操作系统线程和一个 `current_thread` 运行时（线程名默认为 `supersocket-worker-<index>`，可用 `WorkerPool::builder().thread_name(...)` 修改），整个应用仍只有一个服务端和一个会话容器。不设置 `worker_pool` 时，监听器接受的连接跑在调用 `Server::start` 的运行时上，通过 `Server::serve_connection` 交入的连接跑在交入它的运行时上。
 
 ```rust
 use supersocket::{WorkerPool, prelude::*};
