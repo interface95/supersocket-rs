@@ -1221,14 +1221,26 @@ async fn run_mixed_worker(
             }
         })
         .await;
-        if matches!(drained, Ok(Ok(()))) {
-            // Every relay and broadcast acked before `measure_senders_done` is already in this
-            // session's FIFO SendQueue, so this WHOAMI reply arrives strictly after them.
-            let _ = conn
-                .exchange_with_pushes(b"WHOAMI\r\n", &mut line_buf, |push| {
-                    handle_measured_push(push, ctx.epoch, &ctx.burst_tracker, &mut stats);
-                })
-                .await;
+        // A connection that cannot be drained may have lost relays or broadcasts that their
+        // senders counted as delivered, so the run must not report it as clean.
+        match drained {
+            Ok(Ok(())) => {
+                // Every relay and broadcast acked before `measure_senders_done` is already in
+                // this session's FIFO SendQueue, so this WHOAMI reply arrives strictly after
+                // them.
+                let confirmed = conn
+                    .exchange_with_pushes(b"WHOAMI\r\n", &mut line_buf, |push| {
+                        handle_measured_push(push, ctx.epoch, &ctx.burst_tracker, &mut stats);
+                    })
+                    .await;
+                match confirmed {
+                    Ok(_) => {}
+                    Err(ExchangeError::Timeout) => stats.local_timeouts += 1,
+                    Err(ExchangeError::Io) => stats.local_errors += 1,
+                }
+            }
+            Ok(Err(())) => stats.local_errors += 1,
+            Err(_) => stats.local_timeouts += 1,
         }
     }
 
