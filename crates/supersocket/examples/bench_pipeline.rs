@@ -32,7 +32,7 @@
 //! - `RT_GLOBAL_QUEUE_INTERVAL`: how many tasks a worker runs between checks of the global
 //!   queue (`global_queue_interval`). With 1, it runs its own tasks only while the global queue
 //!   is empty, which starves them on a saturated server. In `dedicated` mode, applies to the
-//!   workers' runtimes.
+//!   workers' runtimes, which use 8 when it is unset.
 //! - `RT_MAX_IO_EVENTS`: the most I/O events one poll of the driver takes
 //!   (`max_io_events_per_tick`, 1024 by default). Rejected in `dedicated` mode.
 //! - `RT_MAX_IO_EVENTS_BUSY`: the same for a worker that still has tasks to run

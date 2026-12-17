@@ -20,6 +20,16 @@ use tokio_util::sync::CancellationToken;
 
 const DEFAULT_THREAD_NAME: &str = "supersocket-worker";
 
+/// How many tasks a worker with work of its own runs between checks of its global queue, unless
+/// [`WorkerPoolBuilder::global_queue_interval`] sets another value.
+///
+/// A task woken from another thread lands in the global queue: a session woken by a send or
+/// broadcast from another worker, or a connection handed over by the accept loop. With Tokio's
+/// default of 31, a broadcast from one worker left a few hundred sessions on each of the others
+/// in that queue, and some waited 40–80 ms while their worker kept serving its own connections.
+/// At 8 the queue empties about four times faster, and the throughput stayed the same.
+const DEFAULT_GLOBAL_QUEUE_INTERVAL: u32 = 8;
+
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -47,6 +57,10 @@ thread_local! {
 ///   threads the caller's own Tokio runtime already runs.
 /// - **Tasks started by handlers stay on the worker:** `tokio::spawn` inside a handler starts the
 ///   task on that worker's runtime, and the task is dropped when the workers stop.
+/// - **Work from other threads waits its turn:** a task woken from outside a worker (a session
+///   that a handler on another worker sends to, or a connection handed over by the accept loop)
+///   waits in the worker's global queue. A worker with work of its own checks that queue every 8
+///   tasks, more often than the 31 that Tokio uses for a `current_thread` runtime.
 ///
 /// # Lifetime and shutdown
 ///
@@ -328,7 +342,9 @@ impl WorkerPoolBuilder {
     /// Unstable tuning knob for benchmarks: forwards to
     /// [`tokio::runtime::Builder::global_queue_interval`].
     ///
-    /// When unset, Tokio's default is preserved.
+    /// When unset, workers use 8 rather than Tokio's default of 31 for a `current_thread`
+    /// runtime, so that tasks woken from other threads do not wait behind a long run of the
+    /// worker's own tasks.
     ///
     /// # Panics
     ///
@@ -398,7 +414,9 @@ impl WorkerPoolBuilder {
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared::new(pool_id));
         let config = RuntimeConfig {
-            global_queue_interval: self.global_queue_interval,
+            global_queue_interval: self
+                .global_queue_interval
+                .unwrap_or(DEFAULT_GLOBAL_QUEUE_INTERVAL),
             event_interval: self.event_interval,
         };
         let mut handles = Vec::with_capacity(workers);
@@ -740,18 +758,16 @@ impl Shared {
 
 #[derive(Clone, Copy)]
 struct RuntimeConfig {
-    global_queue_interval: Option<u32>,
+    global_queue_interval: u32,
     event_interval: Option<u32>,
 }
 
 impl RuntimeConfig {
     fn build(&self) -> io::Result<Runtime> {
         let mut builder = TokioRuntimeBuilder::new_current_thread();
-        builder.enable_all();
-
-        if let Some(interval) = self.global_queue_interval {
-            builder.global_queue_interval(interval);
-        }
+        builder
+            .enable_all()
+            .global_queue_interval(self.global_queue_interval);
 
         if let Some(interval) = self.event_interval {
             builder.event_interval(interval);

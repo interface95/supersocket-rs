@@ -121,7 +121,10 @@ The first release.
 - `WorkerPool` (with `WorkerPoolBuilder` and `WorkerPoolError`) runs a configurable number of
   dedicated OS threads, each driving its own `current_thread` Tokio runtime
   (`supersocket-worker-<index>` by default), with `close`, `shutdown`, `is_failed` and `failed`
-  lifecycle management.
+  lifecycle management. A busy worker checks its global queue every 8 tasks rather than the 31
+  of Tokio's `current_thread` runtime, so sessions woken from other workers (sends and
+  broadcasts) and connections handed over by the accept loop do not wait behind a long run of
+  the worker's own tasks.
 - `ServerBuilder::worker_pool` assigns connections accepted by built-in TCP and Unix listeners
   (including TLS, PROXY protocol, stream layers and connection factories) round-robin to the
   pool's workers while keeping one `SessionContainer`, `max_connections`, session IDs and
@@ -269,4 +272,5 @@ The first release.
 - `tools/bench/README.md` adds measurements of the dedicated worker pool at 1,000, 5,000 and
   10,000 connections next to the default runtime, a thread per core and .NET SuperSocket, and of
   the mixed workload: both broadcast modes, the workers' `global_queue_interval` and both socket
-  hand-offs.
+  hand-offs. It traces the pool's occasional 40–80 ms waits during broadcasts to the workers'
+  global queue, which is why a worker checks that queue every 8 tasks.
