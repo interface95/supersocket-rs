@@ -330,6 +330,9 @@ async fn busy_worker_starts_tasks_from_other_threads_within_eight_polls() {
         .await
         .expect("timed out shutting down pool")
         .expect("shutdown succeeds");
+
+    // The pool's docs and both READMEs state 8.
+    assert_eq!(DEFAULT_GLOBAL_QUEUE_INTERVAL, 8);
     let longest = delays.iter().copied().max().unwrap_or_default();
     assert!(
         longest <= DEFAULT_GLOBAL_QUEUE_INTERVAL as usize,

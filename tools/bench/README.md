@@ -674,9 +674,11 @@ before, and the default runtime ran 6 worker threads. Times in milliseconds, wit
 | `local_during_burst`: echo during a broadcast | 4.66 | 7.35 | 0.99 | 17.14 |
 | `churn`: new connection to its first reply | 8.86 | 11.35 | 13.60 | 40.05 |
 
-- Work that crosses threads does not wait behind a worker's own connections. With the pool the
-  p99 of a relay is 3.0 times lower than on the default runtime and that of a broadcast 2.4
-  times. The p99 of a new connection is 3.5 times lower, from 200 connections per round.
+- At the p99, work that crosses threads waited less than on the default runtime: with the pool
+  the p99 of a relay is 3.0 times lower and that of a broadcast 2.4 times. The p99 of a new
+  connection is 3.5 times lower, from 200 connections per round. Such work still queues behind a
+  worker's own tasks, which occasionally showed as a stall (see the stalls during broadcasts
+  below).
 - Local echoes show the trade of the closed loop: a p99 2.8 times lower, a median of 4.30 ms
   against 0.88 ms, and 6% fewer echoes completed (10.43 million against 11.06 million).
 - No request failed or timed out and no delivery was refused, in any round of either server.
@@ -726,9 +728,10 @@ configurations. All but one had probes in the server and in `pipeline`:
   a CPU (`/proc/<pid>/task/<tid>/schedstat`);
 - a record of every echo that took 25 ms or more, with the worker its connection ran on.
 
-Times are in milliseconds:
+The longest wait is that of a local echo in a round; a round counts as stalled when it reached
+35 ms. Times are in milliseconds:
 
-| Configuration | Rounds with a wait ≥ 35 ms | Echoes per second | Echo p99 | Longest wait, median / worst | Broadcast p99, median / worst |
+| Configuration | Stalled rounds | Echoes per second | Echo p99 | Longest echo wait, median / worst | Broadcast p99, median / worst |
 |---|---:|---:|---:|---:|---:|
 | dedicated, 31 | 8 / 18 | 1,018,824 | 6.34 | 27.55 / 77.15 | 16.18 / 63.77 |
 | dedicated, 31, broadcast from a snapshot | 6 / 18 | 1,019,158 | 6.33 | 20.80 / 62.87 | 14.88 / 51.29 |
@@ -755,9 +758,10 @@ connection tasks that belong to other workers. A task woken from outside its `cu
 runtime goes to that runtime's global queue. A worker whose own queue is not empty takes one task
 from the global queue every `global_queue_interval` tasks.
 
-At about 170,000 echoes per second per worker, 31 tasks take about 0.18 ms. A backlog of 195 to
-504 tasks then takes 36 to 92 ms to drain; at 8 it takes 9 to 24 ms. Relays and new connections
-come in through the same queue, which is why every measurement slowed down at once.
+A rough estimate, assuming one task poll per echo: at about 170,000 echoes per second per
+worker, 31 tasks take about 0.18 ms. A backlog of 195 to 504 tasks then takes 36 to 92 ms to
+drain; at 8 it takes 9 to 24 ms. Relays and new connections come in through the same queue,
+which is why every measurement slowed down at once.
 
 The probes made stalls more frequent, probably because they keep the workers busier (2% fewer
 echoes). Without probes, the setting of 31 stalled in 3 of 30 mixed rounds over three
