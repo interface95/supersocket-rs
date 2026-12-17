@@ -508,24 +508,30 @@ mod tests {
         let client = client_endpoint(id.quinn_client_config(&[]));
         let _attempt = client.connect(capture_addr, "localhost").unwrap();
 
-        let mut packet = vec![0u8; 2048];
-        let (len, _) = timeout(WAIT, capture.recv_from(&mut packet))
+        let packet = timeout(WAIT, receive_from(&capture, client.local_addr().unwrap()))
             .await
-            .unwrap()
-            .unwrap();
+            .expect("the client must send its Initial");
         client.close(0u32.into(), b"");
-        packet.truncate(len);
         packet
     }
 
-    async fn receive_datagram(socket: &UdpSocket) -> Vec<u8> {
-        let mut datagram = vec![0u8; 2048];
-        let (len, _) = timeout(WAIT, socket.recv_from(&mut datagram))
+    async fn receive_datagram(socket: &UdpSocket, server: SocketAddr) -> Vec<u8> {
+        timeout(WAIT, receive_from(socket, server))
             .await
             .expect("the server must answer the forged Initial")
-            .unwrap();
-        datagram.truncate(len);
-        datagram
+    }
+
+    /// Receives the next datagram that `peer` sends to `socket`. Datagrams from anywhere else are
+    /// skipped: a new socket may get a port that the peer of an earlier connection still sends to.
+    async fn receive_from(socket: &UdpSocket, peer: SocketAddr) -> Vec<u8> {
+        let mut datagram = vec![0u8; 2048];
+        loop {
+            let (len, source) = socket.recv_from(&mut datagram).await.unwrap();
+            if source == peer {
+                datagram.truncate(len);
+                return datagram;
+            }
+        }
     }
 
     /// Whether `datagram` starts with a QUIC version 1 Retry packet (RFC 9000, section 17.2.5).
@@ -581,7 +587,7 @@ mod tests {
         // With both permits free, the first forged Initial is accepted and holds one permit.
         let first_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         first_blackhole.send_to(&first_initial, addr).await.unwrap();
-        let first_response = receive_datagram(&first_blackhole).await;
+        let first_response = receive_datagram(&first_blackhole, addr).await;
         assert!(!is_retry(&first_response));
 
         // With half of the permits taken, the second forged Initial gets a Retry instead.
@@ -590,7 +596,7 @@ mod tests {
             .send_to(&second_initial, addr)
             .await
             .unwrap();
-        let second_response = receive_datagram(&second_blackhole).await;
+        let second_response = receive_datagram(&second_blackhole, addr).await;
         assert!(
             is_retry(&second_response),
             "expected a Retry packet, got first byte {:#04x}",
@@ -831,7 +837,7 @@ mod tests {
         let initial_packet = capture_initial(&id).await;
         let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         blackhole.send_to(&initial_packet, addr).await.unwrap();
-        receive_datagram(&blackhole).await;
+        receive_datagram(&blackhole, addr).await;
 
         // With the single permit occupied, a second client is refused after its Retry.
         let client2 = client_endpoint(id.quinn_client_config(&[]));
@@ -1066,7 +1072,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn streams_of_a_closed_connection_wait_for_room_until_the_handshake_timeout() {
+    async fn streams_of_a_closed_connection_still_wait_for_room() {
         let id = TestIdentity::generate();
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
             .max_pending_streams(1);
@@ -1228,5 +1234,43 @@ mod tests {
         .await;
 
         assert!(waiting.is_err(), "the stream must keep waiting for room");
+    }
+
+    #[tokio::test]
+    async fn streams_of_a_closed_connection_wait_one_handshake_timeout_in_total() {
+        let (_server, connection, mut accepted) =
+            streams_finished_before_close(&["a", "b", "c"]).await;
+        let (streams_tx, mut streams_rx) = mpsc::channel(1);
+        streams_tx.try_send(accepted.remove(0)).unwrap();
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let mut handover = Handover {
+            streams_tx: &streams_tx,
+            connection: &connection,
+            grace: Duration::from_millis(300),
+            closing: None,
+        };
+
+        // The server makes room after 200 ms and again after 400 ms: in time for the second
+        // stream, but not for the third, although it waits less than 300 ms itself.
+        tokio::time::pause();
+        let receiver = tokio::spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                streams_rx.recv().await.unwrap();
+            }
+
+            // Returned rather than dropped: a closed channel would also end the wait.
+            streams_rx
+        });
+
+        let second = handover.run(accepted.remove(0), &mut stop).await;
+        let third = handover.run(accepted.remove(0), &mut stop).await;
+
+        assert!(second);
+        assert!(
+            !third,
+            "the wait must be bounded per connection, not per stream"
+        );
+        receiver.abort();
     }
 }

@@ -204,7 +204,8 @@ impl QuicServerConfig {
     /// Default: 10 seconds.
     ///
     /// It also bounds how long streams of a closed connection wait for room in a full
-    /// [`max_pending_streams`](Self::max_pending_streams) backlog.
+    /// [`max_pending_streams`](Self::max_pending_streams) backlog, so lowering it to drop slow
+    /// handshakes sooner also drops those streams sooner.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self
@@ -226,15 +227,20 @@ impl QuicServerConfig {
     /// Maximum number of QUIC connections served at once, counted from the start of their
     /// handshake until they close. Default: unlimited.
     ///
+    /// A closed connection still counts while its streams wait for room in a full
+    /// [`max_pending_streams`](Self::max_pending_streams) backlog, for up to
+    /// [`handshake_timeout`](Self::handshake_timeout) after the close.
+    ///
     /// Like with [`max_concurrent_handshakes`](Self::max_concurrent_handshakes), once at least
     /// half of these connections, rounded up, are in use, an Initial packet without an address
     /// validation token gets a Retry packet. So Initial packets with forged source addresses
     /// occupy at most half of the connections, rounded up, each for up to
     /// [`handshake_timeout`](Self::handshake_timeout). While that many are in use, a new
     /// connection takes one more round trip, unless its client presents a token that the server
-    /// gave it on an earlier connection. `QuicConnector` keeps no such tokens between
-    /// connections. An attempt that finds no connection free is refused, after the Retry if it
-    /// carried no token.
+    /// gave it on an earlier connection. `QuicConnector` keeps such tokens between connections
+    /// only with a `QuicClientConfig::with_quinn` configuration, whose quinn configuration shares
+    /// one token store across them. An attempt that finds no connection free is refused, after
+    /// the Retry if it carried no token.
     ///
     /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections)
     /// counts sessions, one per stream, so it does not limit connections that open no stream.

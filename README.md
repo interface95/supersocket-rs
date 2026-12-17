@@ -1115,12 +1115,14 @@ server.shutdown().await;
   open a stream and so create no session for `ServerOptions::max_connections` to count. While at
   least half of the connections are in use, a new connection takes one more round trip for the
   Retry, unless its client presents a token that the server sent it on an earlier connection;
-  `QuicConnector` keeps no such tokens. While the `max_pending_streams` backlog is full, streams
-  of a closed connection wait for room for at most `handshake_timeout`, then they are dropped
-  with the data sent on them. On both ends, `receive_window` (default `10_000_000` bytes) bounds
-  the bytes a peer may send on one connection before they are read, including bytes of streams
-  still waiting to be accepted; quinn's stream window adds a limit of 1.25 MB per stream. Neither
-  end accepts QUIC DATAGRAM frames, and a client lets the server open no streams.
+  `QuicConnector` keeps such tokens only with a `QuicClientConfig::with_quinn` configuration. While
+  the `max_pending_streams` backlog is full, streams of a closed connection wait for room for at
+  most `handshake_timeout`, during which the connection still counts toward
+  `max_concurrent_connections`; then they are dropped with the data sent on them. On both ends,
+  `receive_window` (default `10_000_000` bytes) bounds the bytes a peer may send on one connection
+  before they are read, including bytes of streams still waiting to be accepted; quinn's stream
+  window adds a limit of 1.25 MB per stream. Neither end accepts QUIC DATAGRAM frames, and a client
+  lets the server open no streams.
 - **Client and stream multiplexing**: Pass `QuicConnector::new(config)` to `.transport(...)` to
   open a QUIC connection and stream in one step (use `.server_name(...)` when dialing an IP
   address and `.local_addr(...)` to choose the local UDP bind address). Calling
@@ -1135,13 +1137,14 @@ server.shutdown().await;
   `with_root_certificates`, `from_pem_ca`, `from_der_ca`, `with_rustls`, or `with_quinn`.
   Both ends default to `handshake_timeout: 10s`, `max_idle_timeout: Some(30s)`,
   `keep_alive_interval: None`, and `receive_window: 10_000_000`; `max_concurrent_bidi_streams`
-  defaults to `100` on the server and `0` on the client. With `with_quinn`, overriding ALPN,
-  client auth, or transport fields on the wrapper is rejected at validation time, and the quinn
-  config keeps its own `TransportConfig`: quinn's defaults accept DATAGRAM frames and streams
-  that nobody reads (unidirectional ones, and on a client bidirectional ones too) and leave the
-  connection receive window unbounded, so set limits there. The listener limits above, Retry
-  included, still apply. Sessions report `session.is_secure() == true`, and `QuicInfoExt`
-  (`session.quic_info()` and `connection_info.quic_info()`) exposes `connection_id()`,
+  defaults to `100` on the server and `0` on the client. On the server, `handshake_timeout` also
+  bounds how long streams of a closed connection wait for backlog room, as described above. With
+  `with_quinn`, overriding ALPN, client auth, or transport fields on the wrapper is rejected at
+  validation time, and the quinn config keeps its own `TransportConfig`: quinn's defaults accept
+  DATAGRAM frames and streams that nobody reads (unidirectional ones, and on a client bidirectional
+  ones too) and leave the connection receive window unbounded, so set limits there. The listener
+  limits above, Retry included, still apply. Sessions report `session.is_secure() == true`, and
+  `QuicInfoExt` (`session.quic_info()` and `connection_info.quic_info()`) exposes `connection_id()`,
   `stream_id()`, `alpn_protocol()`, `server_name()`, and `peer_certificates()`.
 - **Shutdown and draining**: Graceful close finishes the QUIC send stream and waits up to
   `close_timeout` for peer acknowledgement; aborted or timed-out streams emit `RESET_STREAM`
