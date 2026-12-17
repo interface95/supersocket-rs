@@ -123,16 +123,17 @@ impl KcpConfig {
         self
     }
 
-    /// Bound the number of sessions waiting for the server to accept. Default: 64. In
-    /// SuperSocket mode the same limit applies to unanswered hellos, to hello replies whose
-    /// window probe is repeated, and to waiting sessions that `accept` checks. Past the limit,
-    /// new sessions and hellos are dropped like lost datagrams, the probes of new replies are
-    /// not repeated, and a session that waited while all checks are taken is dropped. Clients
-    /// retry. Replies keep their probe slots for three quarters of the
-    /// [handshake timeout](Self::handshake_timeout) unless their clients use the IDs, so
-    /// `limit` per three quarters of it, about 17 per second with the defaults, is the rate of
-    /// hellos that never confirm their IDs, as forged ones do not, at which new replies get only
-    /// their first probe.
+    /// Bound the number of sessions waiting for the server to accept. Default: 64. In SuperSocket
+    /// mode the same limit applies to unanswered hellos, to hello replies whose window probe is
+    /// repeated, and to waiting sessions that `accept` checks. Past the limit, new sessions and
+    /// hellos are dropped like lost datagrams and clients retry, and the probes of new replies are
+    /// not repeated. A session that waited while all checks are taken is dropped and its ID
+    /// retired, so its client's `connect` fails with `TimedOut`;
+    /// [`KcpListener`](crate::KcpListener) describes when this happens. Replies keep their probe
+    /// slots for three quarters of the [handshake timeout](Self::handshake_timeout) unless their
+    /// clients use the IDs, so `limit` per three quarters of it, about 17 per second with the
+    /// defaults, is the rate of hellos that never confirm their IDs, as forged ones do not, at
+    /// which new replies get only their first probe.
     pub fn max_pending_connections(mut self, limit: usize) -> Self {
         self.max_pending_connections = limit;
         self

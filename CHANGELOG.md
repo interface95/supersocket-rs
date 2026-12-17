@@ -43,22 +43,27 @@ Notable changes to supersocket-rs are recorded here. The format follows
   timeout.
 - In SuperSocket mode a session that waited in the listener for `accept`, for example while the
   server was at `max_connections`, no longer expires by age: its client may have given up, or may
-  still be there. `accept` returns a session at once if it opened while `accept` was polled, or
-  less than 100 ms before it started, however late the task that polls it wakes up. It sends any
-  other session a window probe and returns it once a datagram other than a window probe arrives
-  for it, which a waiting `KcpConnector` sends every 250 ms and any KCP engine sends in answer to
-  the probe, if that datagram arrived while `accept` was polled or less than 100 ms before. An
-  older one may be from a client that has given up since, so the check starts over. The probe is
-  repeated halfway, and a session whose client stays silent for half of `handshake_timeout` after
-  the repeat is dropped and its ID retired, which is `handshake_timeout` after the check started
-  unless `accept` was not polled when the repeat came due. So a client that gave up does not
-  become a session that runs `on_connected` and holds a connection slot until its keep-alive
-  expires. At most `max_pending_connections` sessions are checked at a time: a session that
-  waited while all are taken is dropped, so its client has to connect again. `accept` keeps
-  answering hellos and returns sessions that did not wait meanwhile. This covers the sessions that
-  wait in the listener only. The server calls `accept` before it waits for a connection slot, so
-  the one session that it holds meanwhile is not checked again: if its client gives up, it still
-  runs `on_connected` and holds the slot until its keep-alive expires, as before.
+  still be there. `accept` returns a session at once if it opened during the `accept` call, or less
+  than 100 ms before the call started, however late the task that polls it wakes up. It sends any
+  other session a window probe and returns it once a datagram other than a window probe arrives for
+  it, which a waiting `KcpConnector` sends every 250 ms and any KCP engine sends in answer to the
+  probe, if that datagram arrived during the call or less than 100 ms before it started. An older
+  one may be from a client that has given up since, so the check starts over. The probe is repeated
+  halfway, and a session whose client stays silent for half of `handshake_timeout` after the repeat
+  is dropped and its ID retired, which is `handshake_timeout` after the check started unless
+  `accept` was not polled when the repeat came due. So a client that gave up does not become a
+  session that runs `on_connected` and holds a connection slot until its keep-alive expires. At most
+  `max_pending_connections` sessions are checked at a time. A session that waited while all are
+  taken is dropped and its ID retired: its client's `connect` fails with `TimedOut`, and a client
+  that reconnects from a fixed local port may have to wait for the next period of
+  `handshake_timeout`. This happens in particular after a long pause in calling `accept`, as while a
+  server at `max_connections` waits for long sessions to end, because the checks of clients that
+  stayed silent through the pause then keep their places for half of `handshake_timeout` after
+  `accept` resumes. `accept` keeps answering hellos and returns sessions that did not wait
+  meanwhile. This covers the sessions that wait in the listener only. The server calls `accept`
+  before it waits for a connection slot, so the one session that it holds meanwhile is not checked
+  again: if its client gives up, it still runs `on_connected` and holds the slot until its
+  keep-alive expires, as before.
 - A handshake reply that cannot be sent to one peer no longer fails `accept` and pauses
   accepting for 100 ms. Datagrams from port 0 or from unspecified, multicast or broadcast
   addresses are dropped.

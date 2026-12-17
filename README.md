@@ -1077,20 +1077,24 @@ server.shutdown().await;
   peers or encrypts traffic.
 - **Waiting sessions**: In SuperSocket mode, a client may give up while its session waits in the
   listener for the server to accept it, for example at `max_connections`. The server accepts a
-  session at once if it opened while it was accepting, or less than 100 ms before, however late
-  the accepting task wakes up. It sends any other session a window probe and accepts it once a
-  datagram other than a window probe arrives for it, as long as that datagram arrived while the
-  server was accepting or less than 100 ms before: an older one may be from a client that has
-  given up since, so the check starts over. A waiting `KcpConnector` repeats its confirmation
-  every 250 ms, and any KCP engine answers the probe. The server repeats the probe halfway and
-  drops the session if none arrives within half of `handshake_timeout` after the repeat, which is
-  `handshake_timeout` after the check started unless it was not accepting when the repeat came
-  due. It checks at most `max_pending_connections` sessions at a time, drops a session that
-  waited while all are taken (its client has to connect again), and keeps answering Hellos
-  meanwhile. This covers the sessions that wait in the listener only. The server accepts a
-  connection before it waits for a connection slot, so the one session that it holds meanwhile is
-  not checked again: if its client gives up, it still runs `on_connected` and holds the slot
-  until its keep-alive expires.
+  session at once if it opened while it was accepting, or less than 100 ms before, however late the
+  accepting task wakes up. It sends any other session a window probe and accepts it once a datagram
+  other than a window probe arrives for it, as long as that datagram arrived while the server was
+  accepting or less than 100 ms before: an older one may be from a client that has given up since,
+  so the check starts over. A waiting `KcpConnector` repeats its confirmation every 250 ms, and any
+  KCP engine answers the probe. The server repeats the probe halfway and drops the session if none
+  arrives within half of `handshake_timeout` after the repeat, which is `handshake_timeout` after
+  the check started unless it was not accepting when the repeat came due. It keeps answering Hellos
+  meanwhile. It checks at most `max_pending_connections` sessions at a time and drops a session that
+  waited while all are taken, which retires its ID: the client's `connect` fails with `TimedOut`,
+  and a client that reconnects from a fixed local port may have to wait for the next period of
+  `handshake_timeout`. This happens in particular after a long pause in accepting, as while a server
+  at `max_connections` waits for long sessions to end, because the checks of clients that stayed
+  silent through the pause then keep their places for half of `handshake_timeout` after accepting
+  resumes. This covers the sessions that wait in the listener only. The server accepts a connection
+  before it waits for a connection slot, so the one session that it holds meanwhile is not checked
+  again: if its client gives up, it still runs `on_connected` and holds the slot until its
+  keep-alive expires.
 - **Framing and shutdown**: Use matching application framing on both ends. The send queue batches
   writes while KCP handles segmentation, ordering, and retransmission. A completed `send` does
   not confirm peer delivery, so leave room for outstanding ACKs in `close_timeout`.

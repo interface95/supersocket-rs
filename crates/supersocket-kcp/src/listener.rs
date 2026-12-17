@@ -87,19 +87,24 @@ impl<P: Send + 'static, S: SessionState> KcpServerBuilderExt for ServerBuilder<P
 /// client that relies on the probes to confirm it, such as one whose protocol waits for the
 /// server or a .NET client, then loses its tolerance of lost datagrams.
 ///
-/// `accept` returns a session that opened while it was polled, or less than 100 ms before it
-/// started, at once, however late the task that polls it wakes up. A session that waited longer,
-/// for example while the server was at its
-/// [connection limit](supersocket_server::ServerOptions::max_connections), may belong to a
-/// client that has given up, so `accept` sends it a window probe and returns it only once a
-/// datagram other than a window probe arrives for it, which a waiting `KcpConnector` sends every
-/// 250 ms and any KCP engine sends in answer to the probe. A datagram from before that, which
-/// arrived while `accept` was not polled, may be from a client that has given up since, so the
-/// check starts over. The probe is repeated halfway, and the session is dropped if its client
-/// stays silent for half the handshake timeout after the repeat, which is the handshake timeout
-/// unless `accept` was not polled when the repeat came due. At most `max_pending_connections`
-/// sessions are checked at a time, and a session that waited while all are taken is dropped, so
-/// its client has to connect again. `accept` keeps answering hellos meanwhile.
+/// `accept` returns a session at once if it opened during the call, or less than 100 ms before the
+/// call started, however late the task that polls it wakes up. A session that waited longer, for
+/// example while the server was at its
+/// [connection limit](supersocket_server::ServerOptions::max_connections), may belong to a client
+/// that has given up, so `accept` sends it a window probe and returns it only once a datagram other
+/// than a window probe arrives for it, which a waiting `KcpConnector` sends every 250 ms and any
+/// KCP engine sends in answer to the probe. A datagram from before that, which arrived between
+/// `accept` calls, may be from a client that has given up since, so the check starts over. The
+/// probe is repeated halfway, and the session is dropped if its client stays silent for half the
+/// handshake timeout after the repeat, which is the handshake timeout unless `accept` was not
+/// polled when the repeat came due. `accept` keeps answering hellos meanwhile. At most
+/// `max_pending_connections` sessions are checked at a time, and a session that waited while all
+/// are taken is dropped and its ID retired: its client's `connect` fails with `TimedOut`, and a
+/// client that reconnects from a fixed local port may have to wait for the next period of the
+/// handshake timeout to get another ID. This happens in particular after a long pause in calling
+/// `accept`, as while a server at its connection limit waits for long sessions to end, because the
+/// checks of clients that stayed silent through the pause then keep their places for half the
+/// handshake timeout after `accept` resumes.
 ///
 /// This covers the sessions that wait in the listener. The server calls `accept` before it
 /// waits for a connection slot, so the one session that it holds while it waits is not checked
@@ -325,9 +330,9 @@ const REPEATS: usize = 3;
 /// may have given up since.
 const RECENT: Duration = Duration::from_millis(100);
 
-/// Whether something that happened at `at` happened while `accept` was polled, which it has been
-/// without a break since `resumed`, or at most [`RECENT`] before. How late the task that runs
-/// `accept` wakes up does not matter.
+/// Whether something that happened at `at` happened during the `accept` call that started at
+/// `resumed`, or at most [`RECENT`] before the call started. How late the task that runs `accept`
+/// wakes up does not matter.
 fn recent(at: Instant, resumed: Instant) -> bool {
     resumed.saturating_duration_since(at) < RECENT
 }
@@ -419,12 +424,14 @@ impl Backlog {
     /// routes whose clients are still there. A route that waited, for example while the server
     /// was at its connection limit, may belong to a client that has given up, so it is checked
     /// first: it is returned once the client is heard from again and dropped, which retires its
-    /// ID, if the client stays silent for the handshake timeout.
+    /// ID, if the client stays silent for half the handshake timeout after the probe is repeated
+    /// halfway.
     async fn next_confirmed(&mut self) -> Option<Route> {
-        // Whatever happens while this future lives happens while `accept` is polled, however late
+        // Whatever happens while this future lives happens during the `accept` call, however late
         // the task that polls it runs.
         let resumed = Instant::now();
-        // Clients may have been heard from, or have given up, while `accept` was not polled.
+
+        // Clients may have been heard from, or have given up, between `accept` calls.
         let mut review = true;
         loop {
             if review {
@@ -576,6 +583,7 @@ impl Backlog {
                 false
             }
         };
+
         // The receive task has stopped, and dropping the route retires its ID.
         if !watched {
             return;
@@ -593,10 +601,10 @@ impl Backlog {
         self.checks.push_back(check);
     }
 
-    /// Returns the first checked route whose client was heard from while `accept` was polled, or
-    /// shortly before. A client heard from longer ago, while `accept` was not polled, may have
-    /// given up since, so its check starts over. Repeats the probes due halfway and drops the
-    /// routes of clients that stayed silent for half the handshake timeout after the repeat.
+    /// Returns the first checked route whose client was heard from during the current `accept`
+    /// call, or shortly before it started. A client heard from longer ago, between `accept` calls,
+    /// may have given up since, so its check starts over. Repeats the probes due halfway and drops
+    /// the routes of clients that stayed silent for half the handshake timeout after the repeat.
     fn review(&mut self, resumed: Instant) -> Option<Route> {
         if self.checks.is_empty() {
             return None;
