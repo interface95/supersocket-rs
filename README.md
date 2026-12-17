@@ -1772,7 +1772,10 @@ With `worker_pool(pool)`:
   - A task started with `tokio::spawn` inside a handler runs on the same worker and is dropped
     when the pool's threads stop.
   - Connections never move between workers, so an uneven load stays uneven.
-  - Sending to a session on another worker costs a wake-up across threads.
+  - Sending to a session on another worker costs a wake-up across threads, and the woken
+    session waits in that worker's global queue. A busy worker checks the queue every 8 tasks,
+    instead of the 31 that Tokio uses for a `current_thread` runtime, so a broadcast does not hold
+    up the sessions of other workers for long.
   - The pool's threads run in addition to the threads of the caller's own runtime.
 
 ## Roadmap

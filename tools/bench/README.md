@@ -662,8 +662,9 @@ On the machine of the [tail latency section](#tail-latency-with-thousands-of-con
 the server on 6 cores and `pipeline` on 16 threads on other cores: 3 alternating rounds of 10
 seconds after 5 seconds of warmup, medians. 5,000 connections, 10% of them relaying to other
 sessions, one broadcast to every session per second and 20 new connections per second.
-`BENCH_RUNTIME=dedicated` ran 6 workers, the default runtime 6 worker threads. Times in
-milliseconds, with `BROADCAST locked`:
+`BENCH_RUNTIME=dedicated` ran 6 workers, at the `global_queue_interval` of 31 that the pool used
+before, and the default runtime ran 6 worker threads. Times in milliseconds, with
+`BROADCAST locked`:
 
 | Measurement | dedicated p50 | dedicated p99 | multi_thread p50 | multi_thread p99 |
 |---|---:|---:|---:|---:|
@@ -673,9 +674,11 @@ milliseconds, with `BROADCAST locked`:
 | `local_during_burst`: echo during a broadcast | 4.66 | 7.35 | 0.99 | 17.14 |
 | `churn`: new connection to its first reply | 8.86 | 11.35 | 13.60 | 40.05 |
 
-- Work that crosses threads does not wait behind a worker's own connections. With the pool the
-  p99 of a relay is 3.0 times lower than on the default runtime and that of a broadcast 2.4
-  times. The p99 of a new connection is 3.5 times lower, from 200 connections per round.
+- At the p99, work that crosses threads waited less than on the default runtime: with the pool
+  the p99 of a relay is 3.0 times lower and that of a broadcast 2.4 times. The p99 of a new
+  connection is 3.5 times lower, from 200 connections per round. Such work still queues behind a
+  worker's own tasks, which occasionally showed as a stall (see the stalls during broadcasts
+  below).
 - Local echoes show the trade of the closed loop: a p99 2.8 times lower, a median of 4.30 ms
   against 0.88 ms, and 6% fewer echoes completed (10.43 million against 11.06 million).
 - No request failed or timed out and no delivery was refused, in any round of either server.
@@ -697,7 +700,8 @@ round a p99 rests on two or three waits: too few to settle it.
 
 **`global_queue_interval` of the workers** (`RT_GLOBAL_QUEUE_INTERVAL`; a worker checks its
 injection queue, through which relays, broadcasts and new connections arrive, every that many
-tasks; 31 is Tokio's default for a current-thread runtime). p99 in milliseconds:
+tasks; 31 is Tokio's default for a current-thread runtime and was the pool's default when this
+was measured). p99 in milliseconds:
 
 | `global_queue_interval` | 2 | 4 | 8 | 16 | 31 |
 |---|---:|---:|---:|---:|---:|
@@ -708,11 +712,95 @@ tasks; 31 is Tokio's default for a current-thread runtime). p99 in milliseconds:
 | mixed: `broadcast` | 11.45 | 11.51 | 11.48 | 11.48 | 11.58 |
 | mixed: `churn` | 10.90 | 11.35 | 11.45 | 10.97 | 11.29 |
 
-The setting changes nothing measurable between 2 and 31: the throughput stays within 1.1% and
-the percentiles within what the rounds differ. One of the three mixed rounds at 31 had a single
-stall, with a longest wait of 73 ms for a local echo and 84 ms for a relay. The six rounds of the
-broadcast comparison above also ran at 31 and had no wait above 22 ms, so the stall cannot be put
-down to the setting.
+In these medians the setting changes nothing measurable between 2 and 31: the throughput stays
+within 1.1% and the percentiles within what the rounds differ. One of the three mixed rounds at
+31 had a single stall, with a longest wait of 73 ms for a local echo and 84 ms for a relay. The
+next experiment traced such stalls to the setting, and the pool now defaults to 8. The other
+results in this section were measured at 31.
+
+**Stalls during broadcasts.** At 31, about one mixed round in ten had such a stall: the longest
+wait of every measurement rose to 40–80 ms at once, while the p99s stayed where they were. To find
+the cause, the mixed workload above (5,000 connections) ran 18 interleaved rounds in each of six
+configurations. All but one had probes in the server and in `pipeline`:
+
+- a heartbeat task on every worker that wakes every 2 ms and logs gaps of 12 ms or more;
+- a sample every 10 ms of each worker's global queue depth and of each thread's time waiting for
+  a CPU (`/proc/<pid>/task/<tid>/schedstat`);
+- a record of every echo that took 25 ms or more, with the worker its connection ran on.
+
+The longest wait is that of a local echo in a round; a round counts as stalled when it reached
+35 ms. Times are in milliseconds:
+
+| Configuration | Stalled rounds | Echoes per second | Echo p99 | Longest echo wait, median / worst | Broadcast p99, median / worst |
+|---|---:|---:|---:|---:|---:|
+| dedicated, 31 | 8 / 18 | 1,018,824 | 6.34 | 27.55 / 77.15 | 16.18 / 63.77 |
+| dedicated, 31, broadcast from a snapshot | 6 / 18 | 1,019,158 | 6.33 | 20.80 / 62.87 | 14.88 / 51.29 |
+| dedicated, 31, without probes | 1 / 18 | 1,038,503 | 5.44 | 9.19 / 77.23 | 11.65 / 65.19 |
+| dedicated, 8 | 0 / 18 | 1,020,506 | 6.36 | 9.82 / 19.32 | 11.91 / 20.34 |
+| dedicated, 31, no broadcasts | 0 / 18 | 1,021,829 | 6.27 | 11.02 / 32.40 | — |
+| multi_thread | 0 / 18 | 1,090,475 | 15.16 | 20.42 / 22.87 | 28.22 / 31.23 |
+
+What the probes showed:
+
+- No thread stopped. The probes caught 16 stalls, in 14 rounds. Throughout the slowest echo of
+  each, the heartbeats of all six workers and of the client ran on time. No worker waited more
+  than 0.26 ms for a CPU in any 10 ms sample.
+- Every stall coincided with a broadcast. At its worst moment, 335 to 1,226 echoes of 25 ms or
+  more were in flight. All of them ran on the five workers that did not run the broadcast, while
+  the broadcasting worker went through all sessions in 2.0–2.3 ms.
+- The global queues of those five workers held 195 to 504 tasks. The broadcasting worker's held
+  at most 45.
+- Copying the session list before sending (`snapshot`) did not help, so the lock on the session
+  container is not the cause.
+
+**Why.** The broadcast calls `try_send` for 5,000 sessions from one worker. That wakes about 4,200
+connection tasks that belong to other workers. A task woken from outside its `current_thread`
+runtime goes to that runtime's global queue. A worker whose own queue is not empty takes one task
+from the global queue every `global_queue_interval` tasks.
+
+A rough estimate, assuming one task poll per echo: at about 170,000 echoes per second per
+worker, 31 tasks take about 0.18 ms. A backlog of 195 to 504 tasks then takes 36 to 92 ms to
+drain; at 8 it takes 9 to 24 ms. Relays and new connections come in through the same queue,
+which is why every measurement slowed down at once.
+
+The probes made stalls more frequent, probably because they keep the workers busier (2% fewer
+echoes). Without probes, the setting of 31 stalled in 3 of 30 mixed rounds over three
+measurements.
+
+**Another cause.** One round without broadcasts reached 32 ms for a different reason: two
+workers waited up to 9 ms per 10 ms sample for a CPU, which other processes on the shared machine
+had taken.
+
+**The fix.** The pool's default is therefore 8. `WorkerPoolBuilder::global_queue_interval`
+(`RT_GLOBAL_QUEUE_INTERVAL` here) still overrides it. A smaller interval drains the backlog
+faster but does not prevent it: a broadcast to more sessions still queues more of them.
+
+Measured afterwards without probes, in rounds alternating with 31:
+
+- Closed loop, 3 rounds: at 1,000, 5,000 and 10,000 connections the throughput differed by less
+  than 0.4% and the p99 by less than 3%.
+- The mixed workload, 4 rounds: neither setting stalled, and the medians differed by no more than
+  the rounds did.
+- The mixed workload with 2,000 connections and 2,000 new connections per second, 4 rounds: at 31
+  one round stalled, with every measurement reaching 43–45 ms at once, and the broadcast p99 was
+  8.71 ms. At 8 no local echo waited more than 8.3 ms, the broadcast p99 was 4.58 ms and that of
+  a new connection 4.93 ms instead of 6.01 ms.
+
+**A broadcast per worker.** A prototype in which every worker delivered a broadcast to its own
+sessions ran 8 alternating rounds of the mixed workload at 5,000 and at 10,000 connections. With
+the broadcast from one worker, three rounds at 5,000 stalled at 31, the worst at 52 ms, and none
+at 8. Delivering per worker avoided the stalls at 31 as well, but the broadcast itself got slower.
+At 8, in milliseconds, medians except for the longest wait:
+
+| Connections, broadcast | Longest echo wait, worst round | Echo p99 during a broadcast | Broadcast p50 | Broadcast p99 |
+|---|---:|---:|---:|---:|
+| 5,000, from one worker | 14.32 | 7.34 | 8.21 | 11.68 |
+| 5,000, per worker | 9.94 | 5.94 | 8.08 | 14.06 |
+| 10,000, from one worker | 24.43 | 18.18 | 21.56 | 29.94 |
+| 10,000, per worker | 30.47 | 15.00 | 21.23 | 37.64 |
+
+Echoes waited less during a broadcast, but the slowest deliveries took 20–26% longer. With the
+default of 8 keeping the stalls away, that does not justify a new broadcast API.
 
 **Socket hand-off** (`BENCH_HANDOFF`), with 2,000 connections and 2,000 new connections per
 second (`BENCH_CHURN_RATE=2000`), about 20,000 new connections per round:

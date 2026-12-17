@@ -1,13 +1,13 @@
 use std::{
     collections::HashSet,
     future::poll_fn,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Barrier, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
-    task::Poll,
+    task::{Context, Poll},
     thread::{self, ThreadId},
     time::Duration,
 };
@@ -220,6 +220,147 @@ async fn default_builder_custom_names_and_unstable_knobs() {
         .await
         .expect("timed out shutting down custom pool")
         .expect("custom shutdown succeeds");
+}
+
+/// Counts its polls and wakes itself each time, so the worker's own queue never runs empty.
+struct Busy {
+    polls: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Future for Busy {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// Wakes itself once, which puts the task at the back of the worker's own queue.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// For each of `rounds` tasks spawned onto a busy worker from another thread, how many polls of
+/// the worker's own tasks ran before the spawned task started.
+///
+/// Like a session woken by a send or broadcast from another worker, or a connection handed over
+/// by the accept loop, such a task waits in the worker's global queue, which a worker with work
+/// of its own checks every `global_queue_interval` polls.
+async fn remote_task_delays(pool: &WorkerPool, rounds: usize) -> Vec<usize> {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    for _ in 0..4 {
+        let busy = Busy {
+            polls: Arc::clone(&polls),
+            stop: Arc::clone(&stop),
+        };
+        pool.spawn_on(0, busy).expect("spawn busy task");
+    }
+
+    let handle = pool.handle(0).clone();
+    let (delays_tx, delays_rx) = oneshot::channel();
+    let measure = async move {
+        let mut delays = Vec::with_capacity(rounds);
+        for round in 0..rounds {
+            // A different number of turns each round spawns at another point of the cycle.
+            for _ in 0..round % 7 + 1 {
+                YieldOnce(false).await;
+            }
+
+            let (ran_tx, ran_rx) = oneshot::channel();
+            let ran_polls = Arc::clone(&polls);
+            let remote = async move {
+                let _ = ran_tx.send(ran_polls.load(Ordering::SeqCst));
+            };
+
+            // The worker stays in this poll until the other thread has spawned the task, so no
+            // busy task runs in between.
+            {
+                let handle = &handle;
+                thread::scope(|scope| {
+                    scope.spawn(move || drop(handle.spawn(remote)));
+                });
+            }
+
+            let spawned = polls.load(Ordering::SeqCst);
+            let ran = ran_rx.await.expect("remote task ran");
+            delays.push(ran - spawned);
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = delays_tx.send(delays);
+    };
+    pool.spawn_on(0, measure).expect("spawn measuring task");
+
+    timeout(TIMEOUT, delays_rx)
+        .await
+        .expect("timed out measuring")
+        .expect("measuring task dropped")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_worker_starts_tasks_from_other_threads_within_eight_polls() {
+    let pool = WorkerPool::builder()
+        .workers(1)
+        .build()
+        .expect("pool builds");
+
+    let delays = remote_task_delays(&pool, 64).await;
+
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("timed out shutting down pool")
+        .expect("shutdown succeeds");
+
+    // The pool's docs and both READMEs state 8.
+    assert_eq!(DEFAULT_GLOBAL_QUEUE_INTERVAL, 8);
+    let longest = delays.iter().copied().max().unwrap_or_default();
+    assert!(
+        longest <= DEFAULT_GLOBAL_QUEUE_INTERVAL as usize,
+        "a task spawned from another thread waited for {longest} polls: {delays:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_default_interval_lets_tasks_from_other_threads_wait_longer() {
+    let pool = WorkerPool::builder()
+        .workers(1)
+        .global_queue_interval(31)
+        .build()
+        .expect("pool builds");
+
+    let delays = remote_task_delays(&pool, 64).await;
+
+    timeout(TIMEOUT, pool.shutdown())
+        .await
+        .expect("timed out shutting down pool")
+        .expect("shutdown succeeds");
+
+    // Shows that the measurement sees the interval at all.
+    let longest = delays.iter().copied().max().unwrap_or_default();
+    assert!(
+        longest > 2 * DEFAULT_GLOBAL_QUEUE_INTERVAL as usize,
+        "with an interval of 31, the longest wait was only {longest} polls: {delays:?}"
+    );
 }
 
 #[test]
