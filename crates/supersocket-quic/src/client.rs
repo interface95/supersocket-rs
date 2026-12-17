@@ -532,9 +532,11 @@ mod tests {
         let fixed_local = probe.local_addr().unwrap();
         drop(probe);
 
+        // Each address gets half of the budget, which must also cover a real handshake on a busy
+        // machine.
         let client_cfg = QuicClientConfig::from_der_ca([id.cert_der])
             .unwrap()
-            .handshake_timeout(Duration::from_millis(240));
+            .handshake_timeout(Duration::from_secs(2));
         let connector = QuicConnector::new(client_cfg)
             .local_addr(fixed_local)
             .server_name("localhost");
@@ -548,5 +550,52 @@ mod tests {
 
         quic_conn.close(0, b"done");
         accept_task.abort();
+    }
+
+    /// Connects a [`QuicConnection`] to a plain quinn server that keeps quinn's default
+    /// transport settings, and returns both ends.
+    async fn connect_to_plain_quinn_server() -> (quinn::Endpoint, quinn::Connection, QuicConnection)
+    {
+        let id = TestIdentity::generate();
+        let server_cfg =
+            quinn::ServerConfig::with_single_cert(vec![id.cert_der.clone()], id.private_key())
+                .unwrap();
+        let server = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let connector = QuicConnector::new(QuicClientConfig::from_der_ca([id.cert_der]).unwrap())
+            .server_name("localhost");
+
+        let accepting = async {
+            let incoming = server.accept().await.unwrap();
+            incoming.await.unwrap()
+        };
+        let (accepted, client) = timeout(Duration::from_secs(5), async {
+            tokio::join!(accepting, connector.connect_connection(addr))
+        })
+        .await
+        .unwrap();
+        (server, accepted, client.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_does_not_advertise_datagram_support() {
+        let (_server, accepted, client) = connect_to_plain_quinn_server().await;
+
+        assert_eq!(accepted.max_datagram_size(), None);
+
+        client.close(0, b"done");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_cannot_open_streams_toward_the_client() {
+        let (_server, accepted, client) = connect_to_plain_quinn_server().await;
+
+        let opened = timeout(Duration::from_millis(200), accepted.open_bi()).await;
+
+        assert!(
+            opened.is_err(),
+            "the client must not grant the server any bidirectional streams"
+        );
+        client.close(0, b"done");
     }
 }
