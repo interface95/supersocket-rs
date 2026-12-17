@@ -247,7 +247,7 @@ async fn only_the_assigned_conversation_from_the_same_address_opens_a_session() 
 
 #[tokio::test]
 async fn an_unconfirmed_hello_gets_no_session_and_only_two_probes() {
-    let handshake_timeout = Duration::from_millis(200);
+    let handshake_timeout = Duration::from_millis(300);
     let config = KcpConfig::default()
         .handshake(KcpHandshake::SuperSocket)
         .handshake_timeout(handshake_timeout);
@@ -274,6 +274,44 @@ async fn an_unconfirmed_hello_gets_no_session_and_only_two_probes() {
 
     assert!(retransmitted >= handshake_timeout / 4, "{retransmitted:?}");
     assert!(more.is_err(), "unexpected datagram: {more:?}");
+}
+
+#[tokio::test]
+async fn an_echo_service_at_a_forged_address_cannot_confirm_its_id() {
+    let handshake_timeout = Duration::from_millis(300);
+    let config = KcpConfig::default()
+        .handshake(KcpHandshake::SuperSocket)
+        .handshake_timeout(handshake_timeout);
+    let mut listener = KcpListener::bind(LOCAL.parse().unwrap(), config).unwrap();
+
+    // A UDP echo service stands at the source of a forged hello: it returns every datagram.
+    let reflector = UdpSocket::bind(LOCAL).await.unwrap();
+    reflector.connect(listener.local_addr()).await.unwrap();
+
+    reflector.send(&hello(0)).await.unwrap();
+    let echoing = async {
+        let mut received = Vec::new();
+        let mut packet = [0; 2048];
+        // Every ID offered for the hello expires within two handshake timeouts.
+        let end = Instant::now() + handshake_timeout * 4;
+        while let Ok(length) = tokio::time::timeout_at(end, reflector.recv(&mut packet)).await {
+            let datagram = &packet[..length.unwrap()];
+            reflector.send(datagram).await.unwrap();
+            received.push(datagram.to_vec());
+        }
+        received
+    };
+    let received = tokio::select! {
+        _ = listener.accept() => panic!("an echoed datagram opened a session"),
+        received = echoing => received,
+    };
+
+    // The reply and both window probes, and nothing in answer to the echoes.
+    let conv = u32::from_le_bytes(received[0][..4].try_into().unwrap());
+    assert_eq!(
+        received,
+        [&hello(conv), &window_probe(conv), &window_probe(conv)]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

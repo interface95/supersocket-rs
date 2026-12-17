@@ -4,24 +4,31 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use supersocket_client::{Connection, Connector, Endpoint};
 use tokio::{
     net::UdpSocket,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 
 use crate::{
     KcpConfig, KcpHandshake,
-    packet::{hello, parse_hello, window_probe},
+    packet::{confirmation, hello, inspect_received, parse_hello},
     stream::KcpStream,
 };
+
+/// How often a hello or a confirmation is repeated until the server answers it.
+const RETRY: Duration = Duration::from_millis(250);
 
 /// Opens a KCP stream for [`ClientBuilder::transport`](supersocket_client::ClientBuilder::transport).
 ///
 /// In standard mode, connecting creates a local UDP socket without waiting for the peer.
 /// The server first sees the connection when the client sends data. In SuperSocket mode,
-/// connecting waits for the peer to assign a conversation ID, then sends a KCP window probe
-/// with it, so that the server opens the session before either side sends data.
+/// connecting waits for the peer to assign a conversation ID, then repeats a KCP window size
+/// and window probe with it until the server's KCP engine answers. So `connect` returns only
+/// once the server has opened the session, before either side sends data. It fails with
+/// [`TimedOut`](io::ErrorKind::TimedOut) if that takes longer than the handshake timeout,
+/// which includes a server that closes the session before its engine answers.
 #[derive(Debug, Clone, Default)]
 pub struct KcpConnector {
     config: KcpConfig,
@@ -63,21 +70,15 @@ impl KcpConnector {
         let socket = UdpSocket::bind(local).await?;
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
-        let conv = match self.config.handshake {
-            KcpHandshake::Standard => self.conv.unwrap_or_else(kcp_core::random_conv_id),
+        let (conv, answer) = match self.config.handshake {
+            KcpHandshake::Standard => (self.conv.unwrap_or_else(kcp_core::random_conv_id), None),
             KcpHandshake::SuperSocket => {
-                let conv = timeout(budget, negotiate(&socket)).await.map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "KCP Hello timed out")
-                })??;
-                // The server opens the session only when the ID comes back from this address.
-                socket
-                    .send(&window_probe(conv, self.config.core.rcv_wnd))
-                    .await?;
-                conv
+                let (conv, answer) = handshake(&socket, &self.config, budget).await?;
+                (conv, Some(answer))
             }
         };
 
-        let stream = KcpStream::client(socket, conv, &self.config);
+        let stream = KcpStream::client(socket, conv, answer, &self.config);
         Ok(Connection::from_parts(
             Box::new(stream),
             Some(local),
@@ -139,23 +140,66 @@ impl Connector for KcpConnector {
     }
 }
 
-/// The connected UDP socket admits replies only from the peer. Read whole datagrams so a
-/// longer message with a Hello prefix cannot be mistaken for a valid reply after truncation.
+/// Gets a conversation ID from a SuperSocket listener and confirms it until the server has
+/// opened the session, all within `budget`.
+async fn handshake(
+    socket: &UdpSocket,
+    config: &KcpConfig,
+    budget: Duration,
+) -> io::Result<(u32, Bytes)> {
+    let deadline = Instant::now() + budget;
+    let timed_out = |message| io::Error::new(io::ErrorKind::TimedOut, message);
+    let conv = timeout_at(deadline, negotiate(socket))
+        .await
+        .map_err(|_| timed_out("KCP Hello timed out"))??;
+    let answer = timeout_at(deadline, confirm(socket, conv, config))
+        .await
+        .map_err(|_| timed_out("the KCP server did not open the session"))??;
+    Ok((conv, answer))
+}
+
 async fn negotiate(socket: &UdpSocket) -> io::Result<u32> {
-    let request = hello(0);
-    let mut packet = vec![0; 65_535];
+    exchange(socket, &hello(0), |packet| {
+        parse_hello(packet).filter(|&conv| conv != 0)
+    })
+    .await
+}
+
+/// Confirms the ID until the server's KCP engine answers, which it does only once the server
+/// has opened the session. Returns the answer: it may carry the server's first data, so the
+/// stream must receive it.
+async fn confirm(socket: &UdpSocket, conv: u32, config: &KcpConfig) -> io::Result<Bytes> {
+    let window = config.core.rcv_wnd;
+    let limit = config.receive_limit();
+    exchange(socket, &confirmation(conv, window), |packet| {
+        // Before it opens the session, a SuperSocket listener sends only window probes.
+        inspect_received(packet, conv, window, limit)
+            .filter(|segments| !segments.only_probes)
+            .map(|_| Bytes::copy_from_slice(packet))
+    })
+    .await
+}
+
+/// Sends `request` every 250 ms until `answer` accepts a datagram. The connected UDP socket
+/// admits datagrams only from the peer. Read whole datagrams so a longer message with a valid
+/// prefix cannot be mistaken for an answer after truncation.
+async fn exchange<T>(
+    socket: &UdpSocket,
+    request: &[u8],
+    mut answer: impl FnMut(&[u8]) -> Option<T>,
+) -> io::Result<T> {
+    let mut buffer = vec![0; 65_536];
     loop {
-        socket.send(&request).await?;
-        let retry = sleep(Duration::from_millis(250));
+        socket.send(request).await?;
+        let retry = sleep(RETRY);
         tokio::pin!(retry);
         loop {
             tokio::select! {
                 biased;
                 () = &mut retry => break,
-                received = socket.recv(&mut packet) => {
-                    let length = received?;
-                    if let Some(conv) = parse_hello(&packet[..length]).filter(|&conv| conv != 0) {
-                        return Ok(conv);
+                received = socket.recv(&mut buffer) => {
+                    if let Some(answer) = answer(&buffer[..received?]) {
+                        return Ok(answer);
                     }
                 }
             }

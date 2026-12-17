@@ -16,8 +16,15 @@ pub enum KcpHandshake {
     /// Exchange a 24-byte hello (command 0x80) with the .NET SuperSocket.Kcp transport.
     /// The server assigns the identifier before either side sends application data. It
     /// derives the identifier from the client's address, follows the hello reply with a KCP
-    /// window probe, and opens the session only when a packet with that identifier arrives
-    /// from the same address, so a forged source address cannot open one.
+    /// window probe, and opens the session only when the first data or a window size with that
+    /// identifier arrives from the same address, so a forged source address cannot open one.
+    /// A hello gets at most three 24-byte datagrams in reply: the reply and up to two probes.
+    ///
+    /// The probes let a client whose application waits for the server confirm the identifier,
+    /// as its KCP engine answers them with its window size. For the same reason, a KCP endpoint
+    /// at a forged address that opens a session for any first packet can still open one.
+    /// Applications that must rule this out should authenticate clients or set an
+    /// [idle session timeout](supersocket_server::ServerOptions::idle_session_timeout).
     SuperSocket,
 }
 
@@ -83,9 +90,12 @@ impl KcpConfig {
 
     /// Limit the time to negotiate a hello or wait in the listener backlog. Default: 5 seconds.
     ///
-    /// In SuperSocket mode the listener answers a hello only within this time, repeats its
-    /// window probe once after half of it, and accepts the assigned identifier for one to two
-    /// timeouts. A session that the client has opened that way does not expire in the backlog.
+    /// In SuperSocket mode the listener answers a hello only within this time and repeats its
+    /// window probe once after half of it, if `accept` is polled again within this time of the
+    /// reply. It accepts the assigned identifier for one to two timeouts, but not after its
+    /// session closed: that identifier is neither accepted nor assigned again for two timeouts.
+    /// A session that the client has opened does not expire in the backlog. A client gets this
+    /// time to receive its identifier and to see the server open the session.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self

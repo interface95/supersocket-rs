@@ -112,9 +112,11 @@ async fn oversized_first_datagrams_cannot_open_a_session() {
 async fn a_queued_hello_does_not_succeed_before_acceptance() {
     use supersocket::Listener;
 
+    // Also the epoch of the IDs: the confirmation must arrive within one to two of these.
+    let handshake_timeout = Duration::from_millis(300);
     let config = KcpConfig::default()
         .handshake(KcpHandshake::SuperSocket)
-        .handshake_timeout(Duration::from_millis(60))
+        .handshake_timeout(handshake_timeout)
         .max_pending_connections(1);
     let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -131,9 +133,12 @@ async fn a_queued_hello_does_not_succeed_before_acceptance() {
     let mut response = [0; 24];
 
     assert!(
-        timeout(Duration::from_millis(100), peer.recv(&mut response))
-            .await
-            .is_err()
+        timeout(
+            handshake_timeout + Duration::from_millis(50),
+            peer.recv(&mut response)
+        )
+        .await
+        .is_err()
     );
 
     // The hello has expired by now, so accepting does not answer it either.
@@ -171,6 +176,57 @@ async fn a_queued_hello_does_not_succeed_before_acceptance() {
     let (accepted, ()) = tokio::join!(timeout(WAIT, listener.accept()), confirming);
     let (_stream, info) = accepted.unwrap().unwrap().unwrap();
     assert_eq!(info.remote_addr(), peer.local_addr().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_segments_of_a_closed_supersocket_session_do_not_reopen_it() {
+    use supersocket::CloseReason;
+    use tokio::sync::mpsc;
+
+    let config = KcpConfig::default().handshake(KcpHandshake::SuperSocket);
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
+    let addr = listener.local_addr();
+    let (connected, mut connections) = mpsc::unbounded_channel();
+    let (builder, mut reasons) = common::track_close_reasons(
+        Server::builder(LineFilter::default)
+            .listener(listener)
+            .on_connected(move |session| {
+                let connected = connected.clone();
+                async move {
+                    let _ = connected.send(());
+                    // Closing waits until the client acknowledges this, and its route closes
+                    // with the session.
+                    let _ = session.send("rejected\r\n").await;
+                    session.close(CloseReason::Rejected);
+                }
+            }),
+    );
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    let mut client = EasyClient::builder(LineFilter::default)
+        .transport(KcpConnector::new(config))
+        .connect(addr)
+        .await
+        .unwrap();
+    receive(&mut client, "rejected").await;
+    timeout(WAIT, connections.recv()).await.unwrap();
+    assert_eq!(
+        common::next_reason(&mut reasons).await,
+        CloseReason::Rejected
+    );
+
+    // The closed session never acknowledges this first segment, so KCP retransmits it while
+    // the conversation ID would still be valid.
+    client.send("hello\r\n").await.unwrap();
+
+    assert!(
+        timeout(Duration::from_secs(1), connections.recv())
+            .await
+            .is_err(),
+        "a closed session was opened again"
+    );
+    assert_eq!(server.info().session_count(), 0);
+    timeout(WAIT, server.shutdown()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

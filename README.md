@@ -1043,17 +1043,24 @@ server.shutdown().await;
   when you need to confirm reachability. For .NET SuperSocket.Kcp interoperability, set
   `.handshake(KcpHandshake::SuperSocket)` on both ends (or pass `-- supersocket` to both
   examples): the client retries a 24-byte Hello (`cmd = 0x80`, `conv = 0`) every 250 ms until the
-  server assigns an ID or `handshake_timeout` expires.
-- **Source addresses**: In SuperSocket mode the server answers Hellos only while it accepts. It
-  derives each ID from the client's address and a per-listener key, like a TCP SYN cookie, so
-  unanswered Hellos hold no state, and follows the reply with a KCP window probe (repeated once
-  after half of `handshake_timeout`). It creates the session only when a packet with that ID
-  arrives from the same address within one to two `handshake_timeout`s, so a forged source
-  address cannot open a session. `KcpConnector` confirms with a window probe right after the
-  Hello, and any KCP engine answers the server's probe, so server-first protocols work too.
-  Standard mode cannot verify source addresses: one datagram with a forged source opens a
-  session, which lasts until three keep-alive intervals pass in silence. Neither mode
-  authenticates peers or encrypts traffic.
+  server assigns an ID, then repeats a KCP window size and window probe with that ID every 250 ms
+  until the server's KCP engine answers. So `connect()` returns only once the server has opened
+  the session, and fails with `TimedOut` if both steps together exceed `handshake_timeout`.
+- **Source addresses**: In SuperSocket mode, Hellos wait in a queue bounded by
+  `max_pending_connections`, and the server answers them only while it accepts. It derives each
+  ID from the client's address and a per-listener key, like a TCP SYN cookie, and follows the
+  reply with a KCP window probe that it repeats once after half of `handshake_timeout` while it
+  accepts, so each Hello gets at most three 24-byte datagrams. It creates the session only when
+  the first data or a window size with that ID arrives from the same address within one to two
+  `handshake_timeout`s. A window probe opens nothing, so neither a forged source address nor a
+  UDP echo service at that address can open a session. The ID of a closed session is neither
+  accepted nor assigned again for two `handshake_timeout`s, so its late packets cannot reopen it.
+  Any KCP engine answers the server's probe with its window size, so clients of server-first
+  protocols need not send first. For the same reason, a KCP endpoint at a forged address that
+  opens a session for any first packet can still open one: authenticate clients or set
+  `idle_session_timeout` if that matters. Standard mode cannot verify source addresses: one
+  datagram with a forged source opens a session, which lasts until three keep-alive intervals
+  pass in silence. Neither mode authenticates peers or encrypts traffic.
 - **Framing and shutdown**: Use matching application framing on both ends. The send queue batches
   writes while KCP handles segmentation, ordering, and retransmission. A completed `send` does
   not confirm peer delivery, so leave room for outstanding ACKs in `close_timeout`.

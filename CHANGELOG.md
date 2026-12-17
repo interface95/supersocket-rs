@@ -9,11 +9,17 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 - In SuperSocket mode the listener derives each conversation ID from the client's address and
   a per-listener key, follows the hello reply with a KCP window probe that it repeats once, and
-  creates the session only after a packet with that ID arrives from the same address. A hello
-  from a forged address no longer opens a session, and unanswered hellos hold no state.
-  `KcpConnector` confirms the ID with a window probe right after the hello; other clients
-  confirm it when their KCP engine answers the server's probe or when they send data. Standard
-  KCP still cannot verify source addresses, and neither mode authenticates or encrypts.
+  creates the session only when the first data or a window size with that ID arrives from the
+  same address. A window probe opens nothing, so neither a hello from a forged address nor a UDP
+  echo service at that address opens a session, and each hello gets at most three 24-byte
+  datagrams. Hellos wait for `accept` in a queue bounded by `max_pending_connections`. The ID of
+  a closed session is neither accepted nor assigned again while it could still be valid, so its
+  late packets cannot reopen it. Standard KCP still cannot verify source addresses, and neither
+  mode authenticates or encrypts.
+- In SuperSocket mode `KcpConnector` confirms the assigned ID with a window size and a window
+  probe until the server's KCP engine answers, so `connect` returns only once the server has
+  opened the session, and fails with `TimedOut` otherwise. Other clients confirm the ID when
+  they send data or when their KCP engine answers the server's probe.
 - A handshake reply that cannot be sent to one peer no longer fails `accept` and pauses
   accepting for 100 ms. Datagrams from port 0 or from unspecified, multicast or broadcast
   addresses are dropped.

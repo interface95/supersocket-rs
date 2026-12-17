@@ -7,9 +7,10 @@
 //! Use the same framing filter at both ends. KCP segments and application packages have
 //! independent boundaries.
 //!
-//! With [`KcpHandshake::SuperSocket`] the listener creates a session only after the client
-//! uses its assigned conversation ID from the address that sent the hello. Standard KCP cannot
-//! verify source addresses. Neither KCP nor the optional hello authenticates or encrypts data.
+//! With [`KcpHandshake::SuperSocket`] the listener creates a session only after a KCP engine at
+//! the address that sent the hello uses the assigned conversation ID, and `KcpConnector`
+//! returns only once the server has created it. Standard KCP cannot verify source addresses.
+//! Neither KCP nor the optional hello authenticates or encrypts data.
 
 #[cfg(feature = "client")]
 mod client;

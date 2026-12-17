@@ -65,11 +65,17 @@ impl<P: Send + 'static, S: SessionState> KcpServerBuilderExt for ServerBuilder<P
 /// A shared UDP socket serving KCP streams. After the listener is dropped, existing
 /// streams keep the receive task alive, but no new conversations are admitted.
 ///
-/// With [`KcpHandshake::SuperSocket`], [`accept`](Listener::accept) answers each hello with a
-/// conversation ID derived from the client's address and a key of this listener, followed by
-/// a KCP window probe that uses it. It returns the session only after a packet with that ID
-/// arrives from the same address, so a hello from a forged address opens nothing, and
-/// unanswered hellos hold no state.
+/// With [`KcpHandshake::SuperSocket`], hellos wait in a queue bounded by
+/// [`max_pending_connections`](KcpConfig::max_pending_connections) until
+/// [`accept`](Listener::accept) answers them with a conversation ID derived from the client's
+/// address and a key of this listener. Each reply is followed by a KCP window probe with the
+/// ID, which is repeated once after half of the handshake timeout while `accept` is polled and
+/// the ID is unused, so a hello gets at most three 24-byte datagrams. `accept` returns the
+/// session only after a datagram with the ID arrives from the same address and carries the
+/// first data or a window size, which a KCP engine sends in answer to the probe. A window probe
+/// opens nothing, so neither a forged hello nor an echo service at its source address opens a
+/// session. The ID of a closed session is neither accepted nor assigned again while it would
+/// still be valid. [`KcpHandshake::SuperSocket`] describes what this does not rule out.
 pub struct KcpListener {
     socket: Arc<UdpSocket>,
     local: SocketAddr,
@@ -145,7 +151,76 @@ impl Drop for ReceiverTask {
     }
 }
 
-type Routes = Arc<Mutex<HashMap<(SocketAddr, u32), Entry>>>;
+type Routes = Arc<Mutex<RouteTable>>;
+
+/// The routes of a listener and, in SuperSocket mode, the IDs of its closed sessions.
+struct RouteTable {
+    live: HashMap<(SocketAddr, u32), Entry>,
+    retired: Retired,
+}
+
+impl RouteTable {
+    fn new(config: &KcpConfig) -> Self {
+        // A cookie stays valid for at most two epochs of one handshake timeout each.
+        let retired = Retired {
+            period: (config.handshake == KcpHandshake::SuperSocket)
+                .then(|| config.handshake_timeout * 2),
+            until: HashMap::new(),
+            expiry: VecDeque::new(),
+        };
+        Self {
+            live: HashMap::new(),
+            retired,
+        }
+    }
+
+    /// Whether a live route or a recently closed session uses `conv` for `peer`.
+    fn used(&self, peer: SocketAddr, conv: u32) -> bool {
+        self.live.contains_key(&(peer, conv)) || self.retired.contains(peer, conv)
+    }
+}
+
+/// The IDs of closed SuperSocket sessions while their cookies may still be valid. Otherwise a
+/// late segment would open a closed session again, and a client that reconnects from the same
+/// address would get the same ID and stale segments of its previous session.
+///
+/// Only routes that were opened leave an ID here, so forged hellos cannot fill it. IDs stay for
+/// the same period, so they expire in the order they were retired, and each retirement first
+/// forgets the expired ones.
+struct Retired {
+    /// `None` in standard mode, where the clients choose their IDs.
+    period: Option<Duration>,
+    until: HashMap<(SocketAddr, u32), Instant>,
+    expiry: VecDeque<((SocketAddr, u32), Instant)>,
+}
+
+impl Retired {
+    fn insert(&mut self, peer: SocketAddr, conv: u32) {
+        let Some(period) = self.period else {
+            return;
+        };
+
+        let now = Instant::now();
+        while let Some(&(id, until)) = self.expiry.front() {
+            if until > now {
+                break;
+            }
+
+            self.expiry.pop_front();
+            self.until.remove(&id);
+        }
+
+        let until = now + period;
+        self.until.insert((peer, conv), until);
+        self.expiry.push_back(((peer, conv), until));
+    }
+
+    fn contains(&self, peer: SocketAddr, conv: u32) -> bool {
+        self.until
+            .get(&(peer, conv))
+            .is_some_and(|&until| until > Instant::now())
+    }
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -181,13 +256,16 @@ pub(crate) struct Route {
 impl Drop for Route {
     fn drop(&mut self) {
         let mut routes = self.routes.lock().unwrap();
-        routes.remove(&(self.peer, self.conv));
+        routes.live.remove(&(self.peer, self.conv));
         if routes
+            .live
             .get(&(self.peer, 0))
             .is_some_and(|e| e.conv == self.conv)
         {
-            routes.remove(&(self.peer, 0));
+            routes.live.remove(&(self.peer, 0));
         }
+
+        routes.retired.insert(self.peer, self.conv);
     }
 }
 
@@ -199,6 +277,7 @@ struct Hello {
 
 /// A window probe to repeat once if its peer has not used the conversation ID by then.
 struct Probe {
+    answered: Instant,
     due: Instant,
     peer: SocketAddr,
     conv: u32,
@@ -247,7 +326,7 @@ impl Backlog {
                 biased;
                 route = self.opened.recv() => {
                     if let Some(route) = &route {
-                        // After the session closes, a repeated probe would reopen it.
+                        // Its client has used the ID, so the probes for it are done.
                         self.probes
                             .retain(|probe| probe.peer != route.peer || probe.conv != route.conv);
                     }
@@ -275,44 +354,49 @@ impl Backlog {
             return;
         }
 
-        // A KCP engine answers the probe, even while its application waits for the server.
+        // A KCP engine answers the probe with its window size, even while its application
+        // waits for the server.
         let probe = packet::window_probe(conv, self.config.core.rcv_wnd);
         self.send(&probe, hello.peer);
         if self.probes.len() >= self.config.max_pending_connections {
             self.probes.pop_front();
         }
 
+        let answered = Instant::now();
         self.probes.push_back(Probe {
-            due: Instant::now() + self.config.handshake_timeout / 2,
+            answered,
+            due: answered + self.config.handshake_timeout / 2,
             peer: hello.peer,
             conv,
         });
     }
 
-    /// The first ID for `peer` that no live route uses, so that a client can reconnect from
-    /// the same address while its previous session is still alive.
+    /// The first ID for `peer` that neither a live route nor a recently closed session uses, so
+    /// that a client can reconnect from the same address while its previous session is still
+    /// alive, and does not get the ID of a closed one.
     fn assign(&self, peer: SocketAddr) -> Option<u32> {
         let routes = self.routes.lock().unwrap();
         self.cookies
             .offers(peer)
-            .find(|&conv| !routes.contains_key(&(peer, conv)))
+            .find(|&conv| !routes.used(peer, conv))
     }
 
+    /// Only `accept` repeats probes, so a probe can come due long after its reply.
     fn repeat_probes(&mut self) {
         let now = Instant::now();
         while self.probes.front().is_some_and(|probe| probe.due <= now) {
             let probe = self.probes.pop_front().unwrap();
 
-            // A route means that the peer has used its ID.
-            if !self
-                .routes
-                .lock()
-                .unwrap()
-                .contains_key(&(probe.peer, probe.conv))
+            // The ID may have expired by now. A live or closed route means that the peer has
+            // used it.
+            if now.duration_since(probe.answered) >= self.config.handshake_timeout
+                || self.routes.lock().unwrap().used(probe.peer, probe.conv)
             {
-                let packet = packet::window_probe(probe.conv, self.config.core.rcv_wnd);
-                self.send(&packet, probe.peer);
+                continue;
             }
+
+            let packet = packet::window_probe(probe.conv, self.config.core.rcv_wnd);
+            self.send(&packet, probe.peer);
         }
     }
 
@@ -347,7 +431,7 @@ struct Router {
 impl Drop for Router {
     fn drop(&mut self) {
         // Release the per-stream senders if the socket fails. Each driver observes EOF.
-        self.routes.lock().unwrap().clear();
+        self.routes.lock().unwrap().live.clear();
     }
 }
 
@@ -379,7 +463,7 @@ impl Router {
     fn new(socket: Arc<UdpSocket>, config: &KcpConfig) -> (Self, Backlog) {
         let (opened, waiting) = mpsc::channel(config.max_pending_connections);
         let (hellos, unanswered) = mpsc::channel(config.max_pending_connections);
-        let routes = Routes::default();
+        let routes = Arc::new(Mutex::new(RouteTable::new(config)));
         let cookies = Cookies::new(config.handshake_timeout);
         let backlog = Backlog {
             opened: waiting,
@@ -457,9 +541,9 @@ impl Router {
         }
 
         let mut routes = self.routes.lock().unwrap();
-        let entry = match routes.get(&(peer, wire_conv)) {
+        let entry = match routes.live.get(&(peer, wire_conv)) {
             Some(entry) => entry.clone(),
-            None if !self.opens(peer, &segments) => return,
+            None if !self.opens(&routes, peer, &segments) => return,
             None => {
                 // Never await space in the backlog: active peers still need their ACKs.
                 let Ok(slot) = self.opened.try_reserve() else {
@@ -467,15 +551,15 @@ impl Router {
                 };
 
                 let mut conv = wire_conv;
-                while conv == 0 || routes.contains_key(&(peer, conv)) {
+                while conv == 0 || routes.live.contains_key(&(peer, conv)) {
                     conv = random_conv_id();
                 }
 
                 let (packets, incoming) = mpsc::channel(64);
                 let entry = Entry { conv, packets };
-                routes.insert((peer, conv), entry.clone());
+                routes.live.insert((peer, conv), entry.clone());
                 if wire_conv == 0 {
-                    routes.insert((peer, 0), entry.clone());
+                    routes.live.insert((peer, 0), entry.clone());
                 }
 
                 let route = Route {
@@ -495,21 +579,30 @@ impl Router {
 
         // Once a standard client uses the conversation assigned to its conv=0 packets,
         // a later conv=0 PUSH from the same address starts a new conversation.
-        if wire_conv != 0 && routes.get(&(peer, 0)).is_some_and(|e| e.conv == wire_conv) {
-            routes.remove(&(peer, 0));
+        if wire_conv != 0
+            && routes
+                .live
+                .get(&(peer, 0))
+                .is_some_and(|e| e.conv == wire_conv)
+        {
+            routes.live.remove(&(peer, 0));
         }
         drop(routes);
         entry.deliver(data, wire_conv);
     }
 
     /// Whether a datagram for a conversation without a route opens one. In SuperSocket mode
-    /// only the owner of the address received the ID, and ACKs or later data of a closed
-    /// session do not reopen it.
-    fn opens(&self, peer: SocketAddr, segments: &Segments) -> bool {
+    /// only the owner of the address received the ID, and only its KCP engine sends the first
+    /// data or a window size with it. A window probe opens nothing: the listener sends those
+    /// before the session exists, and an echo service at a forged address would return them.
+    /// No segment of a closed session reopens it.
+    fn opens(&self, routes: &RouteTable, peer: SocketAddr, segments: &Segments) -> bool {
         match self.config.handshake {
             KcpHandshake::Standard => segments.first_push,
             KcpHandshake::SuperSocket => {
-                (segments.first_push || segments.window) && self.cookies.verify(peer, segments.conv)
+                (segments.first_push || segments.window_size)
+                    && !routes.retired.contains(peer, segments.conv)
+                    && self.cookies.verify(peer, segments.conv)
             }
         }
     }
@@ -522,8 +615,8 @@ mod tests {
         net::{Ipv4Addr, Ipv6Addr},
     };
 
-    use kcp_core::constants::{IKCP_CMD_ACK, IKCP_CMD_PUSH, IKCP_CMD_WINS};
-    use tokio::time::timeout;
+    use kcp_core::constants::{IKCP_CMD_ACK, IKCP_CMD_PUSH, IKCP_CMD_WASK, IKCP_CMD_WINS};
+    use tokio::time::{advance, timeout};
 
     use super::*;
 
@@ -634,7 +727,7 @@ mod tests {
                 router.route(peer, &mut push(7, 0));
             }
 
-            assert!(router.routes.lock().unwrap().is_empty());
+            assert!(router.routes.lock().unwrap().live.is_empty());
             assert!(backlog.opened.try_recv().is_err());
             assert!(backlog.hellos.try_recv().is_err());
 
@@ -689,58 +782,219 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_first_push_or_a_window_segment_with_the_offered_id_opens_a_route() {
+    async fn only_a_first_push_or_a_window_size_with_the_offered_id_opens_a_route() {
         let (router, mut backlog) = router(supersocket()).await;
         let conv = backlog.cookies.offers(PEER).next().unwrap();
         let other = SocketAddr::from(([127, 0, 0, 1], 9002));
         let mut later = push(conv, 1);
         later.extend_from_slice(&control(conv, IKCP_CMD_ACK));
+        // The listener itself sends window probes before a route exists, and an echo service
+        // at a forged address would return them.
         let ignored = [
             (PEER, control(conv, IKCP_CMD_ACK)),
+            (PEER, packet::window_probe(conv, 128).to_vec()),
             (PEER, later),
             (PEER, push(conv ^ 1, 0)),
-            (PEER, packet::window_probe(conv ^ 1, 128).to_vec()),
+            (PEER, control(conv ^ 1, IKCP_CMD_WINS)),
             (other, push(conv, 0)),
             (other, control(conv, IKCP_CMD_WINS)),
         ];
-        let opening = [
-            push(conv, 0),
-            packet::window_probe(conv, 128).to_vec(),
-            control(conv, IKCP_CMD_WINS),
+        let opening: [fn(u32) -> Vec<u8>; 3] = [
+            |conv| push(conv, 0),
+            |conv| control(conv, IKCP_CMD_WINS),
+            // What `KcpConnector` sends to confirm its ID.
+            |conv| [control(conv, IKCP_CMD_WINS), control(conv, IKCP_CMD_WASK)].concat(),
         ];
 
         for (peer, mut datagram) in ignored {
             router.route(peer, &mut datagram);
         }
 
-        assert!(router.routes.lock().unwrap().is_empty());
+        assert!(router.routes.lock().unwrap().live.is_empty());
         assert!(backlog.opened.try_recv().is_err());
-        for mut datagram in opening {
-            router.route(PEER, &mut datagram);
+        for (port, opening) in (9003..).zip(opening) {
+            let peer = SocketAddr::from(([127, 0, 0, 1], port));
+            let conv = backlog.cookies.offers(peer).next().unwrap();
+            let mut datagram = opening(conv);
+            router.route(peer, &mut datagram);
             let mut route = backlog.opened.try_recv().unwrap();
 
-            assert_eq!(route.conv, conv);
+            assert_eq!((route.peer, route.conv), (peer, conv));
             assert_eq!(route.incoming.try_recv().unwrap(), datagram);
-            assert_eq!(router.routes.lock().unwrap().len(), 1);
+            assert_eq!(router.routes.lock().unwrap().live.len(), 1);
         }
     }
 
     #[tokio::test]
-    async fn a_hello_gets_an_id_that_no_live_route_of_its_address_uses() {
+    async fn a_hello_forged_with_the_listeners_own_address_opens_nothing() {
+        let handshake_timeout = Duration::from_millis(300);
+        let config = supersocket().handshake_timeout(handshake_timeout);
+        let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
+        let own = listener.local;
+        let (router, backlog) = Router::new(listener.socket.clone(), &listener.config);
+        let routes = router.routes.clone();
+        listener.backlog = Some(backlog);
+
+        let mut forged = Some(own);
+        let mut returned = 0;
+        let receiving = router.run(async |socket, buf| {
+            if let Some(peer) = forged.take() {
+                // Replies use `try_send_to`, which needs the driver to have seen the socket.
+                socket.writable().await?;
+                let hello = packet::hello(0);
+                buf[..hello.len()].copy_from_slice(&hello);
+                return Ok((hello.len(), peer));
+            }
+
+            let (len, peer) = socket.recv_from(buf).await?;
+            returned += usize::from(peer == own);
+            Ok((len, peer))
+        });
+        let accepting = timeout(handshake_timeout * 3, listener.accept());
+        tokio::select! {
+            () = receiving => panic!("the receive task stopped"),
+            accepted = accepting => assert!(accepted.is_err(), "a session opened"),
+        }
+
+        // The reply and both probes came back to the listener without opening anything.
+        assert_eq!(returned, 3);
+        assert!(routes.lock().unwrap().live.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_is_not_reopened_and_its_address_gets_another_id() {
+        let (router, mut backlog) = router(supersocket()).await;
+        let conv = backlog.assign(PEER).unwrap();
+        router.route(PEER, &mut push(conv, 0));
+        drop(backlog.opened.try_recv().unwrap());
+
+        // A retransmitted first segment and a window size of the closed session.
+        for mut late in [push(conv, 0), control(conv, IKCP_CMD_WINS)] {
+            router.route(PEER, &mut late);
+        }
+
+        assert!(backlog.cookies.verify(PEER, conv));
+        assert!(router.routes.lock().unwrap().live.is_empty());
+        assert!(backlog.opened.try_recv().is_err());
+        let next = backlog.assign(PEER).unwrap();
+        assert_ne!(next, conv);
+        router.route(PEER, &mut control(next, IKCP_CMD_WINS));
+        assert_eq!(backlog.opened.try_recv().unwrap().conv, next);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_sessions_retire_their_ids_for_two_handshake_timeouts() {
+        const MS: Duration = Duration::from_millis(1);
+        let config = supersocket();
+        let period = config.handshake_timeout * 2;
+        let (router, mut backlog) = router(config).await;
+        let other = SocketAddr::from(([127, 0, 0, 1], 9002));
+        let mut close = |peer| {
+            let conv = backlog.assign(peer).unwrap();
+            router.route(peer, &mut push(conv, 0));
+            drop(backlog.opened.try_recv().unwrap());
+            conv
+        };
+        let retired = |peer, conv| router.routes.lock().unwrap().retired.contains(peer, conv);
+
+        let first = close(PEER);
+        advance(MS).await;
+        let second = close(other);
+        advance(period - MS).await;
+
+        assert!(!retired(PEER, first));
+        assert!(retired(other, second));
+        advance(MS).await;
+        assert!(!retired(other, second));
+
+        // Retiring an ID forgets the expired ones.
+        let third = close(PEER);
+        let routes = router.routes.lock().unwrap();
+        assert!(routes.retired.contains(PEER, third));
+        assert_eq!(routes.retired.until.len(), 1);
+        assert_eq!(routes.retired.expiry.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn standard_ids_are_not_retired() {
+        let (router, mut backlog) = router(KcpConfig::default()).await;
+        router.route(PEER, &mut push(7, 0));
+        drop(backlog.opened.try_recv().unwrap());
+
+        router.route(PEER, &mut push(7, 0));
+
+        assert_eq!(backlog.opened.try_recv().unwrap().conv, 7);
+        assert!(router.routes.lock().unwrap().retired.until.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hello_gets_an_id_that_no_live_or_recently_closed_route_of_its_address_uses() {
         let (router, mut backlog) = router(supersocket()).await;
         let offers: Vec<_> = backlog.cookies.offers(PEER).collect();
         let other = SocketAddr::from(([127, 0, 0, 1], 9002));
         let mut routes = Vec::new();
 
-        for &conv in &offers {
+        for &conv in &offers[..3] {
             assert_eq!(backlog.assign(PEER), Some(conv));
             router.route(PEER, &mut push(conv, 0));
             routes.push(backlog.opened.try_recv().unwrap());
         }
 
+        routes.swap_remove(1);
+        assert_eq!(backlog.assign(PEER), Some(offers[3]));
+        router.route(PEER, &mut push(offers[3], 0));
+        routes.push(backlog.opened.try_recv().unwrap());
         assert_eq!(backlog.assign(PEER), None);
         assert_eq!(backlog.assign(other), backlog.cookies.offers(other).next());
-        routes.swap_remove(1);
-        assert_eq!(backlog.assign(PEER), Some(offers[1]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_is_dropped_once_its_reply_is_older_than_the_handshake_timeout() {
+        let config = supersocket();
+        let handshake_timeout = config.handshake_timeout;
+        let (_router, mut backlog) = router(config).await;
+        let late = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let timely = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hello = |socket: &UdpSocket| Hello {
+            peer: socket.local_addr().unwrap(),
+            received: Instant::now(),
+        };
+        // Replies use `try_send_to`, which needs the driver to have seen the new socket.
+        backlog.socket.writable().await.unwrap();
+
+        // `accept` answers two hellos, then is not polled until the first reply is too old.
+        backlog.answer(hello(&late));
+        advance(handshake_timeout * 3 / 5).await;
+        backlog.answer(hello(&timely));
+        advance(handshake_timeout * 2 / 5).await;
+        backlog.repeat_probes();
+        advance(handshake_timeout / 10).await;
+        backlog.repeat_probes();
+        for socket in [&late, &timely] {
+            let end = socket.local_addr().unwrap();
+            backlog.socket.send_to(b"end", end).await.unwrap();
+        }
+
+        let late = received(&late).await;
+        let conv = packet::parse_hello(&late[0]).unwrap();
+        let probe = packet::window_probe(conv, 128);
+        assert_eq!(late[1..], [&probe[..], &b"end"[..]]);
+        let timely = received(&timely).await;
+        let conv = packet::parse_hello(&timely[0]).unwrap();
+        let probe = packet::window_probe(conv, 128);
+        assert_eq!(timely[1..], [&probe[..], &probe[..], &b"end"[..]]);
+        assert!(backlog.probes.is_empty());
+    }
+
+    /// The datagrams that `socket` received up to `end`.
+    async fn received(socket: &UdpSocket) -> Vec<Vec<u8>> {
+        let mut datagrams = Vec::new();
+        let mut packet = [0; 64];
+        while datagrams.last().is_none_or(|last: &Vec<u8>| last != b"end") {
+            let len = socket.recv(&mut packet).await.unwrap();
+            datagrams.push(packet[..len].to_vec());
+        }
+
+        datagrams
     }
 }

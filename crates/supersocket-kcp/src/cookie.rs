@@ -14,8 +14,7 @@ const ATTEMPTS: u8 = 4;
 
 /// Derives the conversation ID for a hello from the client's address, the current epoch and a
 /// random key of the listener, like a TCP SYN cookie. Only a client that received the reply at
-/// that address knows the ID, and nothing is stored per hello, so hellos from forged addresses
-/// cannot exhaust any state of the listener.
+/// that address knows the ID, and checking an ID needs no record of the hello it answered.
 #[derive(Clone)]
 pub(crate) struct Cookies {
     key: RandomState,
