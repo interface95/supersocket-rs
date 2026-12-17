@@ -5,6 +5,74 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 ## [Unreleased]
 
+### KCP (`supersocket-kcp`, feature `kcp`)
+
+- In SuperSocket mode the listener derives each conversation ID from the client's address and a
+  per-listener key, follows the hello reply with a KCP window probe, and creates the session
+  only when the first data or a window size with that ID arrives from the same address. A window
+  probe opens nothing, so neither a hello from a forged address nor a UDP echo service at that
+  address opens a session, short of guessing the 32-bit ID: an address has 8 valid IDs at a time,
+  so a blind guess succeeds with a probability of 8 in 2^32 per datagram. Hellos wait for
+  `accept` in a queue bounded by
+  `max_pending_connections`. The ID of a closed session is neither accepted nor assigned again
+  while it could still be valid, so its late packets cannot reopen it. An address gets at most
+  four IDs in each period of `handshake_timeout`, including those of recently closed sessions,
+  so a client bound to a fixed local port that reconnects more often waits for the next period
+  and may time out. Standard KCP still cannot verify source addresses, and neither mode
+  authenticates or encrypts.
+- `accept` repeats the window probe that follows a hello reply after a quarter, a half and three
+  quarters of `handshake_timeout`, each time only while the reply is younger than
+  `handshake_timeout` and its ID is unused, so each hello gets at most five 24-byte datagrams. A
+  retried hello does not repeat the probes of its ID twice, and at most
+  `max_pending_connections` replies have their probes repeated at a time: while that many do,
+  new replies get only their first probe. A reply keeps its place for three quarters of
+  `handshake_timeout` unless its client uses the ID, so hellos that never confirm their IDs, as
+  forged ones do not, fill the places at `max_pending_connections` per three quarters of
+  `handshake_timeout`, which is about 17 per second with the defaults (64 in 3.75 s). Past that
+  rate, a client that relies on the probes to confirm its ID, such as one whose protocol waits
+  for the server, a .NET client or a 0.1.0-preview.1 client that sends nothing first, loses its
+  tolerance of lost datagrams. `KcpConnector` confirms its ID on its own.
+- In SuperSocket mode `KcpConnector` confirms the assigned ID with a window size and a window
+  probe every 250 ms until the server's KCP engine answers, so `connect` takes one round trip
+  more than the hello. It returns once the server has accepted the session, and fails with
+  `TimedOut` otherwise. A server at `max_connections` can hold one accepted session until a slot
+  frees, so its `on_connected` may run later. Other clients confirm the ID when they send data
+  or when their KCP engine answers one of the probes. A client whose protocol waits for the
+  server counts itself connected once it has the reply, so if its engine misses every probe, its
+  session never opens: such protocols should let the client send first or use an application
+  timeout.
+- In SuperSocket mode a session that waited in the listener for `accept`, for example while the
+  server was at `max_connections`, no longer expires by age: its client may have given up, or may
+  still be there. `accept` returns a session at once if it opened during the `accept` call, or less
+  than 100 ms before the call started, however late the task that polls it wakes up. It sends any
+  other session a window probe and returns it once a datagram other than a window probe arrives for
+  it, which a waiting `KcpConnector` sends every 250 ms and any KCP engine sends in answer to the
+  probe, if that datagram arrived during the call or less than 100 ms before it started. An older
+  one may be from a client that has given up since, so the check starts over. The probe is repeated
+  halfway, and a session whose client stays silent for half of `handshake_timeout` after the repeat
+  is dropped and its ID retired, which is `handshake_timeout` after the check started unless
+  `accept` was not polled when the repeat came due. So a client that gave up does not become a
+  session that runs `on_connected` and holds a connection slot until its keep-alive expires. At most
+  `max_pending_connections` sessions are checked at a time. A session that waited while all are
+  taken is dropped and its ID retired: its client's `connect` fails with `TimedOut`, and a client
+  that reconnects from a fixed local port may have to wait for the next period of
+  `handshake_timeout`. This happens in particular after a long pause in calling `accept`, as while a
+  server at `max_connections` waits for long sessions to end, because the checks of clients that
+  stayed silent through the pause then keep their places for half of `handshake_timeout` after
+  `accept` resumes. `accept` keeps answering hellos and returns sessions that did not wait
+  meanwhile. This covers the sessions that wait in the listener only. The server calls `accept`
+  before it waits for a connection slot, so the one session that it holds meanwhile is not checked
+  again: if its client gives up, it still runs `on_connected` and holds the slot until its
+  keep-alive expires, as before.
+- A handshake reply that cannot be sent to one peer no longer fails `accept` and pauses
+  accepting for 100 ms. Datagrams from port 0 or from unspecified, multicast or broadcast
+  addresses are dropped.
+- The receive task no longer backs off for reports of ICMP errors for earlier sends
+  (`ConnectionReset`, `ConnectionRefused`, `HostUnreachable` and `NetworkUnreachable`). On
+  Windows, each probe to a client that is gone draws one, and a burst of them paused receiving
+  for up to 100 ms per report after the first few. Other transient errors still back off, and so
+  do reports after 1,024 of them in a row without a datagram.
+
 ### QUIC (`supersocket-quic`, feature `quic`)
 
 - Once at least half of `max_concurrent_handshakes` are in flight, `QuicListener` answers Initial

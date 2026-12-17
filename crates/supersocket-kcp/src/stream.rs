@@ -27,6 +27,8 @@ enum Link {
     #[cfg(feature = "client")]
     Client {
         socket: tokio::net::UdpSocket,
+        /// The datagram that completed the handshake, received before the engine existed.
+        pending: Option<Bytes>,
         buffer: Vec<u8>,
         conv: u32,
         window: u32,
@@ -45,20 +47,24 @@ impl Link {
             #[cfg(feature = "client")]
             Self::Client {
                 socket,
+                pending,
                 buffer,
                 conv,
                 window,
                 limit,
-            } => loop {
-                let n = socket.recv(buffer).await?;
-                if n > *limit {
-                    continue;
+            } => {
+                if let Some(packet) = pending.take() {
+                    return Ok(packet);
                 }
-                let packet = &buffer[..n];
-                if crate::packet::inspect(packet, *window).is_some_and(|(id, _)| id == *conv) {
-                    return Ok(Bytes::copy_from_slice(packet));
+
+                loop {
+                    let n = socket.recv(buffer).await?;
+                    let packet = &buffer[..n];
+                    if crate::packet::inspect_received(packet, *conv, *window, *limit).is_some() {
+                        return Ok(Bytes::copy_from_slice(packet));
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -94,10 +100,18 @@ impl KcpStream {
         Self::start(Link::Server(route), conv, config)
     }
 
+    /// The engine receives `pending` before any other datagram: it may hold the server's first
+    /// data.
     #[cfg(feature = "client")]
-    pub(crate) fn client(socket: tokio::net::UdpSocket, conv: u32, config: &KcpConfig) -> Self {
+    pub(crate) fn client(
+        socket: tokio::net::UdpSocket,
+        conv: u32,
+        pending: Option<Bytes>,
+        config: &KcpConfig,
+    ) -> Self {
         let link = Link::Client {
             socket,
+            pending,
             buffer: vec![0; 65_536],
             conv,
             window: config.core.rcv_wnd,

@@ -112,9 +112,11 @@ async fn oversized_first_datagrams_cannot_open_a_session() {
 async fn a_queued_hello_does_not_succeed_before_acceptance() {
     use supersocket::Listener;
 
+    // Also the epoch of the IDs: the confirmation must arrive within one to two of these.
+    let handshake_timeout = Duration::from_millis(300);
     let config = KcpConfig::default()
         .handshake(KcpHandshake::SuperSocket)
-        .handshake_timeout(Duration::from_millis(60))
+        .handshake_timeout(handshake_timeout)
         .max_pending_connections(1);
     let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -130,31 +132,126 @@ async fn a_queued_hello_does_not_succeed_before_acceptance() {
     peer.send(&hello).await.unwrap();
     let mut response = [0; 24];
 
+    // Waits for twice the timeout, so that a router that stamps the hello late cannot leave it
+    // alive.
     assert!(
-        timeout(Duration::from_millis(100), peer.recv(&mut response))
-            .await
-            .is_err()
-    );
-    assert!(
-        timeout(Duration::from_millis(40), listener.accept())
+        timeout(handshake_timeout * 2, peer.recv(&mut response))
             .await
             .is_err()
     );
 
-    peer.send(&hello).await.unwrap();
-    let (_stream, _) = timeout(WAIT, listener.accept())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        timeout(WAIT, peer.recv(&mut response))
-            .await
-            .unwrap()
-            .unwrap(),
-        24
+    // The hello has expired by now, so accepting does not answer it either.
+    let (accepted, replied) = tokio::join!(
+        timeout(Duration::from_millis(40), listener.accept()),
+        timeout(Duration::from_millis(40), peer.recv(&mut response)),
     );
-    assert_ne!(&response[..4], &[0; 4]);
+    assert!(accepted.is_err());
+    assert!(replied.is_err());
+
+    peer.send(&hello).await.unwrap();
+    let confirming = async {
+        assert_eq!(
+            timeout(WAIT, peer.recv(&mut response))
+                .await
+                .unwrap()
+                .unwrap(),
+            24
+        );
+        assert_ne!(&response[..4], &[0; 4]);
+
+        // A window probe that uses the assigned conversation follows the reply.
+        let mut probe = [0; 24];
+        assert_eq!(
+            timeout(WAIT, peer.recv(&mut probe)).await.unwrap().unwrap(),
+            24
+        );
+        assert_eq!(probe[..4], response[..4]);
+        assert_eq!(probe[4], 83);
+
+        // The session opens only when the peer answers with the same conversation.
+        probe[4] = 84;
+        peer.send(&probe).await.unwrap();
+    };
+    let (accepted, ()) = tokio::join!(timeout(WAIT, listener.accept()), confirming);
+    let (_stream, info) = accepted.unwrap().unwrap().unwrap();
+    assert_eq!(info.remote_addr(), peer.local_addr().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_segments_of_a_closed_supersocket_session_do_not_reopen_it() {
+    use supersocket::CloseReason;
+    use tokio::sync::mpsc;
+
+    let config = KcpConfig::default().handshake(KcpHandshake::SuperSocket);
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
+    let addr = listener.local_addr();
+    let (connected, mut connections) = mpsc::unbounded_channel();
+    let (builder, mut reasons) = common::track_close_reasons(
+        Server::builder(LineFilter::default)
+            .listener(listener)
+            .on_connected(move |session| {
+                let connected = connected.clone();
+                async move {
+                    let _ = connected.send(());
+                    // Closing waits until the client acknowledges this, and its route closes
+                    // with the session.
+                    let _ = session.send("rejected\r\n").await;
+                    session.close(CloseReason::Rejected);
+                }
+            }),
+    );
+    let server = builder.build().unwrap();
+    server.start().unwrap();
+    let mut client = EasyClient::builder(LineFilter::default)
+        .transport(KcpConnector::new(config))
+        .connect(addr)
+        .await
+        .unwrap();
+    receive(&mut client, "rejected").await;
+    timeout(WAIT, connections.recv()).await.unwrap();
+    assert_eq!(
+        common::next_reason(&mut reasons).await,
+        CloseReason::Rejected
+    );
+
+    // The closed session never acknowledges this first segment, so KCP retransmits it while
+    // the conversation ID would still be valid.
+    client.send("hello\r\n").await.unwrap();
+
+    assert!(
+        timeout(Duration::from_secs(1), connections.recv())
+            .await
+            .is_err(),
+        "a closed session was opened again"
+    );
+    assert_eq!(server.info().session_count(), 0);
+    timeout(WAIT, server.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supersocket_server_can_greet_a_client_that_has_not_sent_anything() {
+    let config = KcpConfig::default().handshake(KcpHandshake::SuperSocket);
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
+    let addr = listener.local_addr();
+    let server = Server::builder(LineFilter::default)
+        .listener(listener)
+        .on_connected(async |session| {
+            let _ = session.send("welcome\r\n").await;
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    let mut client = EasyClient::builder(LineFilter::default)
+        .transport(KcpConnector::new(config))
+        .connect(addr)
+        .await
+        .unwrap();
+
+    receive(&mut client, "welcome").await;
+    assert_eq!(server.info().session_count(), 1);
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    timeout(WAIT, client.close()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -255,6 +352,140 @@ async fn active_sessions_survive_connection_limits_and_draining() {
     drop(waiting);
     drop(active);
     wait_for_port(addr).await;
+}
+
+/// Forwards datagrams between clients and `server`, delaying each one by `delay`. The server sees
+/// one relay address per client.
+async fn delaying_relay(server: SocketAddr, delay: Duration) -> SocketAddr {
+    use std::{collections::HashMap, sync::Arc};
+
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let address = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut upstreams = HashMap::new();
+        let mut buffer = vec![0; 65_536];
+        loop {
+            // A client that has closed its socket can make a receive fail.
+            let Ok((len, client)) = front.recv_from(&mut buffer).await else {
+                continue;
+            };
+
+            let upstream = upstreams
+                .entry(client)
+                .or_insert_with(|| {
+                    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    upstream.set_nonblocking(true).unwrap();
+                    let upstream = Arc::new(UdpSocket::from_std(upstream).unwrap());
+                    tokio::spawn(answer_through(
+                        upstream.clone(),
+                        front.clone(),
+                        client,
+                        delay,
+                    ));
+                    upstream
+                })
+                .clone();
+            let datagram = buffer[..len].to_vec();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = upstream.send_to(&datagram, server).await;
+            });
+        }
+    });
+    address
+}
+
+/// Returns what the server sends to `upstream` to `client` through `front`, after `delay`.
+async fn answer_through(
+    upstream: std::sync::Arc<UdpSocket>,
+    front: std::sync::Arc<UdpSocket>,
+    client: SocketAddr,
+    delay: Duration,
+) {
+    let mut buffer = vec![0; 65_536];
+    loop {
+        let Ok(len) = upstream.recv(&mut buffer).await else {
+            continue;
+        };
+
+        let datagram = buffer[..len].to_vec();
+        let front = front.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = front.send_to(&datagram, client).await;
+        });
+    }
+}
+
+/// While the server is at its connection limit, clients wait for their sessions and some give up.
+/// Once a slot frees, their routes must not become sessions: `on_connected` would run for clients
+/// that are gone, and each such session would hold a slot until its keep-alive expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_that_gave_up_do_not_become_sessions_later() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use supersocket::CloseReason;
+
+    let config = KcpConfig::default()
+        .handshake(KcpHandshake::SuperSocket)
+        .handshake_timeout(Duration::from_millis(800));
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
+    let address = listener.local_addr();
+    let started = Arc::new(AtomicUsize::new(0));
+    let sessions = started.clone();
+    let server = Server::builder(LineFilter::default)
+        .listener(listener)
+        .configure(|options| options.max_connections = Some(1))
+        .on_connected(move |_| {
+            sessions.fetch_add(1, Ordering::SeqCst);
+            async {}
+        })
+        .on_package(async |session, package| {
+            if package.text == "quit" {
+                session.close(CloseReason::LocalClosed);
+            }
+
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    // Over localhost the clients would confirm too quickly to wait in the backlog.
+    let relay = delaying_relay(address, Duration::from_millis(20)).await;
+    let clients = EasyClient::builder(LineFilter::default).transport(KcpConnector::new(config));
+
+    // One client gets the slot and the listener accepts one more, whose session waits for it.
+    // The others confirm their IDs until they give up.
+    let attempts = futures_util::future::join_all((0..6).map(|_| clients.connect(relay))).await;
+    let mut connected: Vec<_> = attempts.into_iter().filter_map(Result::ok).collect();
+    assert!(
+        !connected.is_empty() && connected.len() < 6,
+        "{}",
+        connected.len()
+    );
+
+    // The confirmations that the others sent before they gave up may still be in the relay. Let
+    // them arrive, since any client heard from after its check starts counts as there. Then free
+    // the slot, and again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for client in &mut connected {
+        client.send("quit\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(started.load(Ordering::SeqCst), connected.len());
+    let late = timeout(WAIT, clients.connect(relay))
+        .await
+        .unwrap()
+        .expect("a new client could not connect");
+    late.send("quit\r\n").await.unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), connected.len() + 1);
 }
 
 async fn wait_for_port(addr: SocketAddr) {
