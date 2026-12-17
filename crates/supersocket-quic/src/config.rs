@@ -109,9 +109,9 @@ impl QuicServerConfig {
     /// unidirectional streams that the listener never reads, and leave the connection-level
     /// receive window unbounded, so limit them there when peers are untrusted. The listener
     /// limits still apply: [`handshake_timeout`](Self::handshake_timeout),
-    /// [`max_concurrent_handshakes`](Self::max_concurrent_handshakes) with its Retry packets,
-    /// [`max_concurrent_connections`](Self::max_concurrent_connections) and
-    /// [`max_pending_streams`](Self::max_pending_streams).
+    /// [`max_concurrent_handshakes`](Self::max_concurrent_handshakes) and
+    /// [`max_concurrent_connections`](Self::max_concurrent_connections) with their Retry
+    /// packets, and [`max_pending_streams`](Self::max_pending_streams).
     pub fn with_quinn(config: quinn::ServerConfig) -> Self {
         Self::from_source(ServerSource::Quinn(config))
     }
@@ -202,6 +202,9 @@ impl QuicServerConfig {
 
     /// Time allowed for an incoming QUIC connection to complete its TLS 1.3 handshake.
     /// Default: 10 seconds.
+    ///
+    /// It also bounds how long streams of a closed connection wait for room in a full
+    /// [`max_pending_streams`](Self::max_pending_streams) backlog.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self
@@ -229,8 +232,9 @@ impl QuicServerConfig {
     /// occupy at most half of the connections, rounded up, each for up to
     /// [`handshake_timeout`](Self::handshake_timeout). While that many are in use, a new
     /// connection takes one more round trip, unless its client presents a token that the server
-    /// gave it on an earlier connection. An attempt that finds no connection free is refused,
-    /// after the Retry if it carried no token.
+    /// gave it on an earlier connection. `QuicConnector` keeps no such tokens between
+    /// connections. An attempt that finds no connection free is refused, after the Retry if it
+    /// carried no token.
     ///
     /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections)
     /// counts sessions, one per stream, so it does not limit connections that open no stream.
@@ -243,10 +247,10 @@ impl QuicServerConfig {
     /// Capacity of the accepted bidirectional stream backlog waiting for the server to poll
     /// [`Listener::accept`](supersocket_server::Listener::accept). Default: 128.
     ///
-    /// While the backlog is full, further streams wait for room in it. If their connection
-    /// closes meanwhile, they are dropped together with the data the peer sent on them, and the
-    /// connection gives back its
-    /// [`max_concurrent_connections`](Self::max_concurrent_connections) permit.
+    /// While the backlog is full, further streams wait for room in it. Once their connection has
+    /// closed, they wait at most [`handshake_timeout`](Self::handshake_timeout) longer. Then they
+    /// are dropped together with the data the peer sent on them, and the connection gives back
+    /// its [`max_concurrent_connections`](Self::max_concurrent_connections) permit.
     pub fn max_pending_streams(mut self, limit: usize) -> Self {
         self.max_pending_streams = limit;
         self

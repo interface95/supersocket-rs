@@ -3,7 +3,7 @@ use std::{
     future::Future,
     io,
     net::{SocketAddr, ToSocketAddrs},
-    pin::pin,
+    pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -19,7 +19,7 @@ use tokio::{
         watch,
     },
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{Sleep, sleep, timeout},
 };
 
 use crate::{QuicServerConfig, info::ConnectionMeta, stream::QuicStream};
@@ -382,6 +382,12 @@ async fn serve_connection(
     drop(handshake_permit);
 
     let meta = ConnectionMeta::from_connection(&connection);
+    let mut handover = Handover {
+        streams_tx: &streams_tx,
+        connection: &connection,
+        grace: handshake_timeout,
+        closing: None,
+    };
 
     loop {
         let (send, recv) = tokio::select! {
@@ -400,36 +406,61 @@ async fn serve_connection(
             .secure(true)
             .with_transport_key(quic_info);
         let stream = QuicStream::new(send, recv);
-        if !hand_over((stream, info), &streams_tx, &connection, &mut stop).await {
+        if !handover.run((stream, info), &mut stop).await {
             break;
         }
     }
 }
 
-/// Queues an accepted stream for [`Listener::accept`]. Returns `false` once the connection
-/// should serve no more streams.
-async fn hand_over(
-    accepted: (QuicStream, ConnectionInfo),
-    streams_tx: &mpsc::Sender<(QuicStream, ConnectionInfo)>,
-    connection: &quinn::Connection,
-    stop: &mut watch::Receiver<bool>,
-) -> bool {
-    // A stream that the peer finished before it closed the connection still carries data for a
-    // session, so while the backlog has room it is handed over whether or not the connection
-    // is still open.
-    let accepted = match streams_tx.try_send(accepted) {
-        Ok(()) => return true,
-        Err(TrySendError::Full(accepted)) => accepted,
-        Err(TrySendError::Closed(_)) => return false,
-    };
+/// Queues the accepted streams of one connection for [`Listener::accept`].
+struct Handover<'a> {
+    streams_tx: &'a mpsc::Sender<(QuicStream, ConnectionInfo)>,
+    connection: &'a quinn::Connection,
+    /// How long streams of a closed connection may still wait for room in the backlog.
+    grace: Duration,
+    /// Started when the connection is first seen closed while a stream waits for room.
+    closing: Option<Pin<Box<Sleep>>>,
+}
 
-    tokio::select! {
-        biased;
-        () = wait_stopped(stop) => false,
-        sent = streams_tx.send(accepted) => sent.is_ok(),
-        // Rather than wait for room, a closed connection drops the stream and gives its permit
-        // back.
-        _ = connection.closed() => false,
+impl Handover<'_> {
+    /// Returns `false` once the connection should serve no more streams.
+    async fn run(
+        &mut self,
+        accepted: (QuicStream, ConnectionInfo),
+        stop: &mut watch::Receiver<bool>,
+    ) -> bool {
+        // A stream that the peer finished before it closed the connection still carries data
+        // for a session, so while the backlog has room it is handed over whether or not the
+        // connection is still open.
+        let accepted = match self.streams_tx.try_send(accepted) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(accepted)) => accepted,
+            Err(TrySendError::Closed(_)) => return false,
+        };
+
+        // Kept across both waits, so the stream keeps its place in the queue for room.
+        let mut sending = pin!(self.streams_tx.send(accepted));
+        if self.closing.is_none() {
+            tokio::select! {
+                biased;
+                () = wait_stopped(stop) => return false,
+                sent = &mut sending => return sent.is_ok(),
+                _ = self.connection.closed() => {}
+            }
+
+            // Unlike adding to `Instant::now()`, `sleep` copes with any `handshake_timeout`.
+            self.closing = Some(Box::pin(sleep(self.grace)));
+        }
+
+        // A server that accepts slowly still gets the streams of a closed connection, but one
+        // that accepts nothing must not keep the connection and its permit forever.
+        let closing = self.closing.as_mut().expect("started above");
+        tokio::select! {
+            biased;
+            () = wait_stopped(stop) => false,
+            sent = &mut sending => sent.is_ok(),
+            () = closing.as_mut() => false,
+        }
     }
 }
 
@@ -782,8 +813,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn excess_concurrent_handshakes_are_refused_until_permit_frees() {
         let id = TestIdentity::generate();
-        // Long enough for a real handshake to finish on a busy machine.
-        let handshake_timeout = Duration::from_secs(1);
+
+        // Long enough for a real handshake to finish, and for the refusal below to arrive while
+        // the forged handshake still holds the permit, on a busy machine.
+        let handshake_timeout = Duration::from_secs(3);
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
             .max_concurrent_handshakes(1)
             .handshake_timeout(handshake_timeout);
@@ -800,10 +833,10 @@ mod tests {
         blackhole.send_to(&initial_packet, addr).await.unwrap();
         receive_datagram(&blackhole).await;
 
-        // With the single permit occupied, a second client is refused immediately.
+        // With the single permit occupied, a second client is refused after its Retry.
         let client2 = client_endpoint(id.quinn_client_config(&[]));
         let refused = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(2),
             client2.connect(addr, "localhost").unwrap(),
         )
         .await
@@ -868,6 +901,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unvalidated_initials_get_retry_once_half_of_connection_permits_are_taken() {
         let id = TestIdentity::generate();
+
         // The default 256 handshake permits alone would not ask for a Retry yet.
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
             .max_concurrent_connections(2)
@@ -986,11 +1020,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closed_connection_gives_its_permit_back_while_the_backlog_is_full() {
         let id = TestIdentity::generate();
+
+        // Streams of a closed connection wait this long for room before it gives its permit back.
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
             .max_concurrent_connections(1)
-            .max_pending_streams(1);
+            .max_pending_streams(1)
+            .handshake_timeout(Duration::from_secs(2));
         let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
         let addr = listener.local_addr();
+
         // The server accepts one stream and then no more, like a server at `max_connections`.
         let accept_task = tokio::spawn(async move {
             let accepted = listener.accept().await.unwrap().unwrap();
@@ -1008,6 +1046,7 @@ mod tests {
             let (mut send, recv) = first.open_bi().await.unwrap();
             send.write_all(b"x").await.unwrap();
             send.finish().unwrap();
+
             // The server holds the stream once it has acknowledged its data and FIN.
             let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
             assert_eq!(stopped, None);
@@ -1015,6 +1054,7 @@ mod tests {
         }
 
         let (_listener, _accepted) = timeout(WAIT, accept_task).await.unwrap().unwrap();
+
         // Lets the listener pick up the third stream before the close. Without the pause the
         // test still passes, but no longer covers a listener that waits for backlog space.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1025,8 +1065,75 @@ mod tests {
         second.close(0u32.into(), b"done");
     }
 
-    #[tokio::test]
-    async fn stream_finished_before_the_peer_closed_is_handed_over_while_the_backlog_has_room() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streams_of_a_closed_connection_wait_for_room_until_the_handshake_timeout() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .max_pending_streams(1);
+        let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+
+        // The server accepts one stream and then pauses, like a server that accepts slowly.
+        let accept_task = tokio::spawn(async move {
+            let accepted = listener.accept().await.unwrap().unwrap();
+            (listener, accepted)
+        });
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let connection = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The second stream fills the backlog, and the third waits for room in it.
+        let mut streams = Vec::new();
+        for data in [b"a", b"b", b"c"] {
+            let (mut send, recv) = connection.open_bi().await.unwrap();
+            send.write_all(data).await.unwrap();
+            send.finish().unwrap();
+
+            // Like `EasyClient::close`, the client closes only once the server has acknowledged
+            // every byte.
+            let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
+            assert_eq!(stopped, None);
+            streams.push((send, recv));
+        }
+
+        let (mut listener, _first) = timeout(WAIT, accept_task).await.unwrap().unwrap();
+
+        // Lets the listener pick up the third stream and then see the close while the backlog
+        // is still full. Without the pauses the test may pass without covering that case.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        connection.close(0u32.into(), b"done");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = timeout(WAIT, listener.accept())
+                .await
+                .expect("a stream that the server acknowledged must reach a session")
+                .unwrap()
+                .unwrap();
+            let mut data = Vec::new();
+            timeout(WAIT, stream.read_to_end(&mut data))
+                .await
+                .unwrap()
+                .unwrap();
+            received.push(data);
+        }
+
+        assert_eq!(received, [b"b".to_vec(), b"c".to_vec()]);
+    }
+
+    /// Streams that a client finished, and that the server acknowledged, before the client
+    /// closed the connection, as the listener accepts them after the close. The server endpoint
+    /// is returned to keep it alive.
+    async fn streams_finished_before_close(
+        data: &[&str],
+    ) -> (
+        quinn::Endpoint,
+        quinn::Connection,
+        Vec<(QuicStream, ConnectionInfo)>,
+    ) {
         let id = TestIdentity::generate();
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key());
         let server = quinn::Endpoint::server(
@@ -1048,31 +1155,46 @@ mod tests {
         .unwrap();
 
         // Like `EasyClient::close` on a connection of its own, the client closes the connection
-        // as soon as the server has acknowledged every byte of its last stream.
-        let (mut send, _recv) = client_conn.open_bi().await.unwrap();
-        send.write_all(b"final").await.unwrap();
-        send.finish().unwrap();
-        let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
-        assert_eq!(stopped, None);
+        // as soon as the server has acknowledged every byte of its streams.
+        let mut client_streams = Vec::new();
+        for data in data {
+            let (mut send, recv) = client_conn.open_bi().await.unwrap();
+            send.write_all(data.as_bytes()).await.unwrap();
+            send.finish().unwrap();
+            let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
+            assert_eq!(stopped, None);
+            client_streams.push((send, recv));
+        }
+
         client_conn.close(0u32.into(), b"done");
         timeout(WAIT, server_conn.closed()).await.unwrap();
 
-        // The listener accepts that stream only after the close has arrived.
-        let (send, recv) = timeout(WAIT, server_conn.accept_bi())
-            .await
-            .unwrap()
-            .unwrap();
-        let info = ConnectionInfo::new(server_conn.remote_address(), local);
+        let mut accepted = Vec::new();
+        for _ in data {
+            let (send, recv) = timeout(WAIT, server_conn.accept_bi())
+                .await
+                .unwrap()
+                .unwrap();
+            let info = ConnectionInfo::new(server_conn.remote_address(), local);
+            accepted.push((QuicStream::new(send, recv), info));
+        }
+
+        (server, server_conn, accepted)
+    }
+
+    #[tokio::test]
+    async fn stream_finished_before_the_peer_closed_is_handed_over_while_the_backlog_has_room() {
+        let (_server, connection, mut accepted) = streams_finished_before_close(&["final"]).await;
         let (streams_tx, mut streams_rx) = mpsc::channel(1);
         let (_stop_tx, mut stop) = watch::channel(false);
+        let mut handover = Handover {
+            streams_tx: &streams_tx,
+            connection: &connection,
+            grace: WAIT,
+            closing: None,
+        };
 
-        let handed_over = hand_over(
-            (QuicStream::new(send, recv), info),
-            &streams_tx,
-            &server_conn,
-            &mut stop,
-        )
-        .await;
+        let handed_over = handover.run(accepted.remove(0), &mut stop).await;
 
         assert!(handed_over);
         let (mut stream, _) = streams_rx
@@ -1084,5 +1206,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(received, b"final");
+    }
+
+    #[tokio::test]
+    async fn streams_of_a_closed_connection_wait_for_room_with_any_handshake_timeout() {
+        let (_server, connection, mut accepted) = streams_finished_before_close(&["a", "b"]).await;
+        let (streams_tx, _streams_rx) = mpsc::channel(1);
+        streams_tx.try_send(accepted.remove(0)).unwrap();
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let mut handover = Handover {
+            streams_tx: &streams_tx,
+            connection: &connection,
+            grace: Duration::MAX,
+            closing: None,
+        };
+
+        let waiting = timeout(
+            Duration::from_millis(100),
+            handover.run(accepted.remove(0), &mut stop),
+        )
+        .await;
+
+        assert!(waiting.is_err(), "the stream must keep waiting for room");
     }
 }
