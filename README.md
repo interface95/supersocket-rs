@@ -25,7 +25,7 @@ async fn main() -> Result<(), supersocket::Error> {
 }
 ```
 
-> **Status:** early development, not yet published to crates.io. The API may still change.
+> **Status:** preview. Preview releases are on crates.io; the API may still change between them.
 > Requires Rust 1.85+ (edition 2024). The workspace enforces `unsafe_code = "forbid"` in
 > `[workspace.lints.rust]`.
 
@@ -142,13 +142,16 @@ async fn main() -> Result<(), supersocket::Error> {
 
 ### Installation
 
-Until the first crates.io release, depend on the Git repository:
+Only preview releases exist so far. Cargo does not pick pre-release versions on its own, so
+name the preview explicitly:
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }
+supersocket = "0.1.0-preview.1"
 # Optional features, e.g.:
-# supersocket = { git = "https://github.com/interface95/supersocket-rs", features = ["tls", "websocket", "config"] }
+# supersocket = { version = "0.1.0-preview.1", features = ["tls", "websocket", "config"] }
+# The latest code on main instead:
+# supersocket = { git = "https://github.com/interface95/supersocket-rs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

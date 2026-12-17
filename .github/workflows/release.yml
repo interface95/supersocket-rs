@@ -1,0 +1,69 @@
+name: Release
+
+# Pushing a tag such as `v0.1.0` publishes every crate to crates.io, dependencies first.
+# Running the workflow by hand only packages and verifies the crates, without uploading.
+#
+# Credentials: the `CARGO_REGISTRY_TOKEN` secret if it is set, otherwise crates.io trusted
+# publishing. Trusted-publishing tokens last 30 minutes and can only be configured for crates
+# that already exist, so the first release, which waits out the new-crate rate limit for about
+# an hour, needs the secret. See RELEASING.md.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    # Eleven new crates take about an hour under the crates.io rate limit.
+    timeout-minutes: 120
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+      # Only a pushed tag publishes; a manual run dry-runs even when started from a tag.
+      RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Dry run
+        if: env.RELEASE != 'true'
+        run: python3 scripts/publish.py --dry-run
+
+      - name: Check the tag against main and the crate versions
+        if: env.RELEASE == 'true'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points at a commit that is not on main"
+            exit 1
+          fi
+          python3 scripts/publish.py --check-tag "$GITHUB_REF_NAME"
+
+      - name: Authenticate through trusted publishing
+        id: auth
+        if: env.RELEASE == 'true' && env.HAS_TOKEN != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish
+        if: env.RELEASE == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: python3 scripts/publish.py
