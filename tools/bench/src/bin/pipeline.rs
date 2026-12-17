@@ -12,12 +12,17 @@
 //! warmup (default 5). `mixed` additionally reads `BENCH_REMOTE_PERCENT` (default 10),
 //! `BENCH_BROADCAST_SECONDS` (default 1, 0 disables), `BENCH_BROADCAST_MODE` (`locked` or
 //! `snapshot`, default `locked`) and `BENCH_CHURN_RATE` (connections/s, default 20, 0 disables).
+//! `BENCH_STALL=1` in `mixed` traces the runtime heartbeat, echo progress, broadcast bursts,
+//! slow echoes and deliveries (at least 25 ms), and Linux scheduling to stderr.
 //! `RT_EVENT_INTERVAL`, `RT_GLOBAL_QUEUE_INTERVAL`, `RT_MAX_IO_EVENTS` and
 //! `RT_MAX_IO_EVENTS_BUSY` tune the client's Tokio runtime like the server's in
 //! `examples/bench_pipeline`. In a build with `RUSTFLAGS="--cfg tokio_unstable"`, `RT_METRICS=1`
 //! adds the client runtime's own scheduler counters to the result as `client_scheduler`, to tell
 //! its queueing apart from the server's. The `schedule-latency` feature adds how long the
 //! client's woken tasks waited to be polled.
+
+#[path = "../stall.rs"]
+mod stall;
 
 use std::{
     env, fs,
@@ -398,7 +403,18 @@ async fn run(client_threads: usize) -> BenchResult<()> {
         }
         Some("mixed") if args.len() == 8 => {
             let options = MixedOptions::parse(&args, client_threads)?;
-            mixed(options).await
+            if stall::enabled() {
+                stall::observe();
+                stall::heartbeat("client".into());
+                let result = mixed::<true>(options).await;
+                for (end, index, us, burst) in SLOW_ECHOES.lock().unwrap().drain(..) {
+                    eprintln!("STALL echo {end} {index} {us} {burst}");
+                }
+
+                result
+            } else {
+                mixed::<false>(options).await
+            }
         }
         _ => Err(io::Error::other(
             "usage: pipeline run <address> <connections> <seconds> <payload> <depth> <server pid> <label>\n       pipeline idle <address> <connections> <server pid> <label>\n       pipeline mixed <address> <connections> <seconds> <payload> <server pid> <label>"
@@ -1035,7 +1051,12 @@ struct WorkerContext {
     measure_senders_done: Arc<CountDown>,
 }
 
-async fn run_mixed_worker(
+// Only slow samples enter this buffer. Emit them after the workload so thousands
+// of simultaneous completions do not serialize on stderr during a stall.
+static SLOW_ECHOES: std::sync::Mutex<Vec<(u64, usize, u64, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+async fn run_mixed_worker<const TRACE: bool>(
     mut conn: MixedConnection,
     mut ctx: WorkerContext,
 ) -> BenchResult<(MixedConnection, WorkerStats)> {
@@ -1159,6 +1180,10 @@ async fn run_mixed_worker(
         } else {
             let burst_before = ctx.burst_tracker.state();
             let sent = Instant::now();
+            if TRACE {
+                stall::progress(sent);
+            }
+
             let outcome = conn
                 .exchange_with_pushes(&ctx.echo_request, &mut line_buf, |push| {
                     handle_measured_push(push, ctx.epoch, &ctx.burst_tracker, &mut stats);
@@ -1170,6 +1195,16 @@ async fn run_mixed_worker(
                 Ok(()) if line_buf.as_slice() == &*ctx.echo_response => {
                     let latency_ns = sent.elapsed().as_nanos() as u64;
                     stats.completed_requests += 1;
+                    if TRACE && latency_ns >= 25_000_000 {
+                        let end = stall::now();
+                        SLOW_ECHOES.lock().unwrap().push((
+                            end,
+                            ctx.index,
+                            latency_ns / 1000,
+                            in_burst,
+                        ));
+                    }
+
                     stats.local_samples.push(latency_ns);
                     if in_burst {
                         stats.local_during_burst_samples.push(latency_ns);
@@ -1264,7 +1299,7 @@ struct ControlContext {
     measure_senders_done: Arc<CountDown>,
 }
 
-async fn run_broadcast_control(
+async fn run_broadcast_control<const TRACE: bool>(
     mut conn: MixedConnection,
     mut ctx: ControlContext,
 ) -> BenchResult<(MixedConnection, BroadcastControlStats)> {
@@ -1364,14 +1399,8 @@ async fn run_broadcast_control(
 
         burst_id += 1;
         let burst_guard = ctx.burst_tracker.begin(burst_id);
-        format_broadcast_request(
-            &mut req_buf,
-            ctx.mode,
-            burst_id,
-            1,
-            now_ns(ctx.epoch),
-            ctx.payload,
-        );
+        let send_ns = now_ns(ctx.epoch);
+        format_broadcast_request(&mut req_buf, ctx.mode, burst_id, 1, send_ns, ctx.payload);
         let mut control_seen = false;
         let outcome = conn
             .exchange_with_pushes(&req_buf, &mut line_buf, |push| {
@@ -1422,6 +1451,11 @@ async fn run_broadcast_control(
         }
 
         drop(burst_guard);
+        if TRACE {
+            let elapsed = (now_ns(ctx.epoch) - send_ns) / 1000;
+            eprintln!("STALL burst {} {burst_id} {elapsed}", stall::now());
+        }
+
         next_burst += ctx.interval;
     }
 
@@ -1616,7 +1650,7 @@ async fn open_named_workers(addr: SocketAddr, count: usize) -> BenchResult<Vec<M
     Ok(connected)
 }
 
-async fn mixed(options: MixedOptions) -> BenchResult<()> {
+async fn mixed<const TRACE: bool>(options: MixedOptions) -> BenchResult<()> {
     let worker_conns = open_named_workers(options.address, options.connections).await?;
     let control_conn = if options.broadcast_seconds > 0.0 {
         Some(MixedConnection::open_named(options.address, "ctrl_0").await?)
@@ -1664,7 +1698,7 @@ async fn mixed(options: MixedOptions) -> BenchResult<()> {
             start_rx: start_rx.clone(),
             measure_senders_done: measure_senders_done.clone(),
         };
-        worker_tasks.push(tokio::spawn(run_mixed_worker(conn, ctx)));
+        worker_tasks.push(tokio::spawn(run_mixed_worker::<TRACE>(conn, ctx)));
     }
 
     let control_task = control_conn.map(|conn| {
@@ -1683,7 +1717,7 @@ async fn mixed(options: MixedOptions) -> BenchResult<()> {
             start_rx: start_rx.clone(),
             measure_senders_done: measure_senders_done.clone(),
         };
-        tokio::spawn(run_broadcast_control(conn, ctx))
+        tokio::spawn(run_broadcast_control::<TRACE>(conn, ctx))
     });
 
     let churn_task = has_churn.then(|| {
@@ -1731,6 +1765,7 @@ async fn mixed(options: MixedOptions) -> BenchResult<()> {
     let mut remote_timeouts = 0u64;
     let mut broadcast_samples = Vec::new();
     let mut broadcast_worker_errors = 0u64;
+    let mut slow_deliveries = Vec::new();
 
     for task in worker_tasks {
         let (conn, stats) = task.await??;
@@ -1746,6 +1781,17 @@ async fn mixed(options: MixedOptions) -> BenchResult<()> {
         remote_sent_ok += stats.remote_sent_ok;
         remote_errors += stats.remote_errors;
         remote_timeouts += stats.remote_timeouts;
+
+        if TRACE {
+            // The single control connection serializes broadcasts. Each worker's
+            // FIFO receives them in order. Reject incomplete rounds in analysis.
+            for (index, ns) in stats.broadcast_samples.iter().enumerate() {
+                if *ns >= 25_000_000 {
+                    slow_deliveries.push((index + 1, per_connection.len() - 1, ns / 1000));
+                }
+            }
+        }
+
         broadcast_samples.extend(stats.broadcast_samples);
         broadcast_worker_errors += stats.broadcast_errors;
     }
@@ -1777,6 +1823,12 @@ async fn mixed(options: MixedOptions) -> BenchResult<()> {
 
     let mut remote_json = latency_summary(remote_samples, remote_errors, remote_timeouts);
     remote_json["sent_ok"] = json!(remote_sent_ok);
+
+    if TRACE {
+        for (burst, index, us) in slow_deliveries {
+            eprintln!("STALL delivery {burst} {index} {us}");
+        }
+    }
 
     let broadcast_errors = broadcast_worker_errors + control_stats.errors + control_stats.refused;
     let mut broadcast_json =

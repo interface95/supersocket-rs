@@ -6,6 +6,9 @@
 //!
 //! Environment variables:
 //!
+//! - `BENCH_STALL=1`: trace NAME mappings, echo progress, broadcast traversal and Linux scheduling
+//!   to stderr. Heartbeats cover the multi-thread runtime or the dedicated accept loop and
+//!   each dedicated worker on its first valid NAME.
 //! - `BENCH_PORT`: the port, default 4040.
 //! - `BENCH_THREADS`: the number of Tokio worker threads, default 8.
 //! - `BENCH_MAX_SESSIONS`: how many sessions the connection middleware admits at a time,
@@ -44,6 +47,9 @@
 //!   `tools/bench/README.md`. Rejected in `dedicated` mode.
 //!
 //! `RT_DISABLE_LIFO` and `RT_METRICS` need a build with `RUSTFLAGS="--cfg tokio_unstable"`.
+
+#[path = "../../../tools/bench/src/stall.rs"]
+mod stall;
 
 use std::{
     env, io,
@@ -147,9 +153,9 @@ fn is_valid_payload(payload: &str) -> bool {
     !payload.trim().is_empty() && !payload.chars().any(char::is_control)
 }
 
-struct Name;
+struct Name<const TRACE: bool>;
 
-impl AsyncCommand<CommandPackage, UserState> for Name {
+impl<const TRACE: bool> AsyncCommand<CommandPackage, UserState> for Name<TRACE> {
     fn key(&self) -> String {
         "NAME".into()
     }
@@ -159,6 +165,25 @@ impl AsyncCommand<CommandPackage, UserState> for Name {
         if !is_valid_name(name) {
             session.send("ERR invalid name\r\n").await?;
             return Ok(());
+        }
+
+        if TRACE {
+            thread_local! {
+                static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+
+            let thread = thread::current();
+            let worker = thread.name().unwrap_or("?");
+            if worker.starts_with("ss-") && !STARTED.replace(true) {
+                stall::heartbeat(worker.to_owned());
+            }
+
+            if let Some(index) = name
+                .strip_prefix("w_")
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                eprintln!("STALL map {index} {worker}");
+            }
         }
 
         session.set_name(name.to_owned());
@@ -187,14 +212,18 @@ impl AsyncCommand<CommandPackage, UserState> for WhoAmI {
     }
 }
 
-struct Echo;
+struct Echo<const TRACE: bool>;
 
-impl AsyncCommand<CommandPackage, UserState> for Echo {
+impl<const TRACE: bool> AsyncCommand<CommandPackage, UserState> for Echo<TRACE> {
     fn key(&self) -> String {
         "ECHO".into()
     }
 
     async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
+        if TRACE {
+            stall::progress(std::time::Instant::now());
+        }
+
         session
             .send_vectored(&[b"OK echo=", package.body.as_bytes(), b"\r\n"])
             .await?;
@@ -282,9 +311,9 @@ impl AsyncCommand<CommandPackage, UserState> for Relay {
     }
 }
 
-struct Broadcast;
+struct Broadcast<const TRACE: bool>;
 
-impl AsyncCommand<CommandPackage, UserState> for Broadcast {
+impl<const TRACE: bool> AsyncCommand<CommandPackage, UserState> for Broadcast<TRACE> {
     fn key(&self) -> String {
         "BROADCAST".into()
     }
@@ -310,6 +339,7 @@ impl AsyncCommand<CommandPackage, UserState> for Broadcast {
 
         let mut reached = 0usize;
         let mut refused = 0usize;
+        let start = TRACE.then(std::time::Instant::now);
         if mode == "locked" {
             session.server().sessions().for_each(|target| {
                 if target.try_send(&message).is_ok() {
@@ -327,6 +357,17 @@ impl AsyncCommand<CommandPackage, UserState> for Broadcast {
                     refused += 1;
                 }
             }
+        }
+
+        if let Some(start) = start {
+            let elapsed = start.elapsed().as_micros();
+            let worker = thread::current();
+            eprintln!(
+                "STALL send {} {} {elapsed} {}",
+                stall::now(),
+                worker.name().unwrap_or("?"),
+                stall::thread_id()
+            );
         }
 
         session
@@ -408,14 +449,19 @@ fn server_builder(
         .session::<UserState>()
         .middleware(limit)
         .commands(|commands| {
-            commands
-                .add(Name)
-                .add(WhoAmI)
-                .add(Echo.with_filter(RequireName))
-                .add(Stats)
-                .add(Relay)
-                .add(Broadcast)
-                .add(Quit);
+            if stall::enabled() {
+                commands
+                    .add(Name::<true>)
+                    .add(Echo::<true>.with_filter(RequireName))
+                    .add(Broadcast::<true>);
+            } else {
+                commands
+                    .add(Name::<false>)
+                    .add(Echo::<false>.with_filter(RequireName))
+                    .add(Broadcast::<false>);
+            }
+
+            commands.add(WhoAmI).add(Stats).add(Relay).add(Quit);
             commands.on_unknown(async |session, _package| {
                 session.send("ERR unknown command\r\n").await?;
                 Ok(())
@@ -563,6 +609,10 @@ fn run_multi_thread(
         print_metrics(vec![runtime.handle().clone()]);
     }
 
+    if stall::enabled() {
+        runtime.block_on(async { stall::heartbeat("multi".into()) });
+    }
+
     runtime.block_on(server.run())?;
     Ok(())
 }
@@ -685,6 +735,11 @@ fn run_dedicated(
         pool_builder = pool_builder.event_interval(interval);
     }
 
+    if stall::enabled() {
+        pool_builder = pool_builder.thread_name("ss");
+        runtime.block_on(async { stall::heartbeat("accept".into()) });
+    }
+
     let pool = pool_builder.build()?;
     let server = match server_builder(port, limit, false)
         .worker_pool(pool.clone())
@@ -722,6 +777,10 @@ fn run_dedicated(
 }
 
 fn main() -> Result<(), BoxError> {
+    if stall::enabled() {
+        stall::observe();
+    }
+
     let port = env_number("BENCH_PORT", 4040, 65535)?;
     let threads = env_number("BENCH_THREADS", 8, 1024)?;
     let limit = ConnectionLimit::new(env_number("BENCH_MAX_SESSIONS", 20000, 1_000_000)?);
