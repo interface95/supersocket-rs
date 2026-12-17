@@ -7,7 +7,8 @@
 
 Versions that are already on crates.io are skipped, so a run that stopped halfway can simply be
 repeated. crates.io accepts a burst of five new crates and then one every ten minutes; when it
-answers 429, the script waits until the time crates.io names and tries again.
+answers 429, the script waits until the time crates.io names and tries again; network errors are
+retried after a short pause.
 """
 
 import argparse
@@ -26,6 +27,11 @@ USER_AGENT = "supersocket-rs release script (https://github.com/interface95/supe
 RATE_LIMITED = re.compile(r"429 Too Many Requests|published too many", re.IGNORECASE)
 RETRY_AFTER = re.compile(r"try again after (.+? GMT)")
 ALREADY_EXISTS = re.compile(r"already exists|already uploaded", re.IGNORECASE)
+TRANSIENT = re.compile(
+    r"SSL connect error|Couldn't connect|Could not resolve|Connection reset|timed out|status 5\d\d",
+    re.IGNORECASE,
+)
+TRANSIENT_WAIT_SECONDS = 30
 DEFAULT_WAIT_SECONDS = 10 * 60
 WAIT_MARGIN_SECONDS = 15
 MAX_ATTEMPTS = 12
@@ -117,6 +123,11 @@ def publish(name, version):
             # be verified until its dependency is there.
             wait_for_index(name, version)
             return
+
+        if TRANSIENT.search(output) and not RATE_LIMITED.search(output):
+            print(f"network error, trying {name} again in {TRANSIENT_WAIT_SECONDS} s", flush=True)
+            time.sleep(TRANSIENT_WAIT_SECONDS)
+            continue
 
         if not RATE_LIMITED.search(output):
             sys.exit(f"error: publishing {name} {version} failed")
