@@ -1052,12 +1052,19 @@ server.shutdown().await;
   `max_pending_connections`, and the server answers them only while it accepts. It derives each
   ID from the client's address and a per-listener key, like a TCP SYN cookie, and follows the
   reply with a KCP window probe that it repeats after a quarter, a half and three quarters of
-  `handshake_timeout` while it accepts, so each Hello gets at most five 24-byte datagrams. It
-  creates the session only when the first data or a window size with that ID arrives from the
-  same address within one to two `handshake_timeout`s. A window probe opens nothing, so neither a
-  forged source address nor a UDP echo service at that address can open a session. The ID of a
-  closed session is neither accepted nor assigned again for two `handshake_timeout`s, so its late
-  packets cannot reopen it. An address gets at most four IDs in each period of
+  `handshake_timeout` while it accepts, so each Hello gets at most five 24-byte datagrams. At
+  most `max_pending_connections` replies have their probes repeated at a time, each for up to
+  three quarters of `handshake_timeout`, so about 17 Hellos per second (64 in 3.75 s with the
+  defaults) that never confirm their IDs, as forged ones do not, leave new replies with only
+  their first probe. `KcpConnector` confirms its ID on its own, but a client that relies on the
+  probes, such as one whose protocol waits for the server or a .NET client, then loses its
+  tolerance of lost datagrams. The server creates the session only when the first data or a
+  window size with that ID arrives from the same address within one to two
+  `handshake_timeout`s. A window probe opens nothing, so neither a forged source address nor a
+  UDP echo service at that address can open a session, short of guessing the 32-bit ID: an
+  address has 8 valid IDs at a time, so a blind guess succeeds with a probability of 8 in 2^32
+  per datagram. The ID of a closed session is neither accepted nor assigned again for two
+  `handshake_timeout`s, so its late packets cannot reopen it. An address gets at most four IDs in each period of
   `handshake_timeout`, including those of recently closed sessions: a client that reconnects more
   often from a fixed local port waits for the next period and may time out. Any KCP engine
   answers the server's probe with its window size, so clients of server-first protocols need not
@@ -1068,13 +1075,22 @@ server.shutdown().await;
   matters. Standard mode cannot verify source addresses: one datagram with a forged source opens
   a session, which lasts until three keep-alive intervals pass in silence. Neither mode
   authenticates peers or encrypts traffic.
-- **Waiting sessions**: In SuperSocket mode, a client may give up while its session waits for the
-  server to accept it, for example at `max_connections`. The server accepts a session at once
-  only if it opened less than 100 ms earlier. It sends any other session a window probe and
-  accepts it once a datagram other than a window probe arrives for it: a waiting `KcpConnector`
-  repeats its confirmation every 250 ms, and any KCP engine answers the probe. The server repeats
-  the probe halfway and drops the session if none arrives within `handshake_timeout`. It checks
-  at most `max_pending_connections` sessions at a time and keeps answering Hellos meanwhile.
+- **Waiting sessions**: In SuperSocket mode, a client may give up while its session waits in the
+  listener for the server to accept it, for example at `max_connections`. The server accepts a
+  session at once if it opened while it was accepting, or less than 100 ms before, however late
+  the accepting task wakes up. It sends any other session a window probe and accepts it once a
+  datagram other than a window probe arrives for it, as long as that datagram arrived while the
+  server was accepting or less than 100 ms before: an older one may be from a client that has
+  given up since, so the check starts over. A waiting `KcpConnector` repeats its confirmation
+  every 250 ms, and any KCP engine answers the probe. The server repeats the probe halfway and
+  drops the session if none arrives within half of `handshake_timeout` after the repeat, which is
+  `handshake_timeout` after the check started unless it was not accepting when the repeat came
+  due. It checks at most `max_pending_connections` sessions at a time, drops a session that
+  waited while all are taken (its client has to connect again), and keeps answering Hellos
+  meanwhile. This covers the sessions that wait in the listener only. The server accepts a
+  connection before it waits for a connection slot, so the one session that it holds meanwhile is
+  not checked again: if its client gives up, it still runs `on_connected` and holds the slot
+  until its keep-alive expires.
 - **Framing and shutdown**: Use matching application framing on both ends. The send queue batches
   writes while KCP handles segmentation, ordering, and retransmission. A completed `send` does
   not confirm peer delivery, so leave room for outstanding ACKs in `close_timeout`.
@@ -1085,7 +1101,9 @@ server.shutdown().await;
   `fast_mode()` for low-latency retransmission. `start()` reports
   `ListenAddr::Other("kcp://...")`. A busy route can drop a datagram before KCP acknowledges it
   (KCP retransmits automatically); transient UDP receive errors back off up to `100 ms` without
-  tearing down live streams, and active streams keep draining after `stop_accepting()`. Datagrams
+  tearing down live streams, except reports of ICMP errors for earlier sends (what Windows
+  returns for a probe to a client that is gone), which are received at once unless 1,024 arrive
+  in a row without a datagram, and active streams keep draining after `stop_accepting()`. Datagrams
   from port 0 or from unspecified, multicast or broadcast addresses are dropped, and a handshake
   reply that cannot be sent to one peer does not disturb accepting others.
 

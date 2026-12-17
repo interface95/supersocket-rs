@@ -351,11 +351,14 @@ async fn a_server_first_peer_that_misses_all_but_the_last_probe_is_greeted() {
 
     client.send(&hello(0)).await.unwrap();
     let conv = receive_reply(&client).await;
+
     // The three repeats of the probe that came with the reply.
     for _ in 0..3 {
         assert_eq!(receive(&client).await, window_probe(conv));
     }
 
+    // The route opens while `accept` waits, so `accept` returns it without a check, however late
+    // it wakes up. A check would send a window probe that this test would take for the greeting.
     client.send(&control(conv, 84)).await.unwrap();
     let greeting = receive(&client).await;
 

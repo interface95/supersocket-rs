@@ -74,19 +74,37 @@ impl<P: Send + 'static, S: SessionState> KcpServerBuilderExt for ServerBuilder<P
 /// datagrams. A session opens only when a datagram with the ID arrives from the same address
 /// and carries the first data or a window size, which a KCP engine sends in answer to the
 /// probe. A window probe opens nothing, so neither a forged hello nor an echo service at its
-/// source address opens a session. The ID of a closed session is neither accepted nor assigned
-/// again while it would still be valid. [`KcpHandshake::SuperSocket`] describes what this does
-/// not rule out.
+/// source address opens a session, short of guessing the 32-bit ID: an address has 8 valid IDs
+/// at a time, so a blind guess succeeds with a probability of 8 in 2^32 per datagram. The ID of
+/// a closed session is neither accepted nor assigned again while it would still be valid.
+/// [`KcpHandshake::SuperSocket`] describes what this does not rule out.
 ///
-/// `accept` returns a session that opened less than 100 ms earlier at once. A session that
-/// waited longer, for example while the server was at its
+/// At most `max_pending_connections` replies have their probes repeated at a time, each for up
+/// to three quarters of the handshake timeout. Hellos whose clients never use their IDs, as
+/// forged ones do not, fill that limit at `max_pending_connections` per three quarters of the
+/// handshake timeout, which is about 17 per second with the defaults (64 in 3.75 s). Past that
+/// rate, replies get only their first probe. `KcpConnector` confirms its ID on its own, but a
+/// client that relies on the probes to confirm it, such as one whose protocol waits for the
+/// server or a .NET client, then loses its tolerance of lost datagrams.
+///
+/// `accept` returns a session that opened while it was polled, or less than 100 ms before it
+/// started, at once, however late the task that polls it wakes up. A session that waited longer,
+/// for example while the server was at its
 /// [connection limit](supersocket_server::ServerOptions::max_connections), may belong to a
 /// client that has given up, so `accept` sends it a window probe and returns it only once a
-/// datagram other than a window probe arrives for it. A waiting `KcpConnector` repeats its
-/// confirmation every 250 ms, and any KCP engine answers the probe. The probe is repeated
-/// halfway, and a session without an answer within the handshake timeout is dropped. At most
-/// `max_pending_connections` sessions are checked at a time, and `accept` keeps answering
-/// hellos meanwhile.
+/// datagram other than a window probe arrives for it, which a waiting `KcpConnector` sends every
+/// 250 ms and any KCP engine sends in answer to the probe. A datagram from before that, which
+/// arrived while `accept` was not polled, may be from a client that has given up since, so the
+/// check starts over. The probe is repeated halfway, and the session is dropped if its client
+/// stays silent for half the handshake timeout after the repeat, which is the handshake timeout
+/// unless `accept` was not polled when the repeat came due. At most `max_pending_connections`
+/// sessions are checked at a time, and a session that waited while all are taken is dropped, so
+/// its client has to connect again. `accept` keeps answering hellos meanwhile.
+///
+/// This covers the sessions that wait in the listener. The server calls `accept` before it
+/// waits for a connection slot, so the one session that it holds while it waits is not checked
+/// again. If its client gives up meanwhile, it still runs `on_connected` and holds the slot
+/// until its keep-alive expires.
 pub struct KcpListener {
     socket: Arc<UdpSocket>,
     local: SocketAddr,
@@ -302,9 +320,17 @@ struct Hello {
 /// half and three quarters of the handshake timeout.
 const REPEATS: usize = 3;
 
-/// A route that opened this recently has not waited in the backlog, and a client heard from
-/// this recently is still there. A client that waited longer may have given up since.
+/// A route that opened at most this long before `accept` started has not waited in the backlog,
+/// and a client heard from at most this long before is still there. A client that waited longer
+/// may have given up since.
 const RECENT: Duration = Duration::from_millis(100);
+
+/// Whether something that happened at `at` happened while `accept` was polled, which it has been
+/// without a break since `resumed`, or at most [`RECENT`] before. How late the task that runs
+/// `accept` wakes up does not matter.
+fn recent(at: Instant, resumed: Instant) -> bool {
+    resumed.saturating_duration_since(at) < RECENT
+}
 
 /// A hello reply whose window probe is repeated while its ID is unused.
 struct Probe {
@@ -322,9 +348,11 @@ fn repeat_due(replied: Instant, repeat: usize, handshake_timeout: Duration) -> I
 /// A route that waited in the backlog, while the backlog waits to hear from its client again.
 struct Check {
     route: Route,
-    /// When the check started or, after an answer that `accept` could not take, started over.
+    /// When the check started or, after an answer that `accept` could not take in time, started
+    /// over.
     started: Instant,
-    repeated: bool,
+    /// When the window probe of the check was repeated.
+    repeated: Option<Instant>,
 }
 
 impl Check {
@@ -332,13 +360,11 @@ impl Check {
         (self.route.peer, self.route.conv)
     }
 
-    /// When the check needs attention next: its window probe is repeated halfway, then it ends.
+    /// When the check needs attention next: its window probe is repeated halfway, and it ends
+    /// half the handshake timeout after the repeat. That is the end of the handshake timeout
+    /// unless the repeat went out late, because `accept` was not polled when it came due.
     fn due(&self, handshake_timeout: Duration) -> Instant {
-        if self.repeated {
-            self.started + handshake_timeout
-        } else {
-            self.started + handshake_timeout / 2
-        }
+        self.repeated.unwrap_or(self.started) + handshake_timeout / 2
     }
 }
 
@@ -395,25 +421,27 @@ impl Backlog {
     /// first: it is returned once the client is heard from again and dropped, which retires its
     /// ID, if the client stays silent for the handshake timeout.
     async fn next_confirmed(&mut self) -> Option<Route> {
+        // Whatever happens while this future lives happens while `accept` is polled, however late
+        // the task that polls it runs.
+        let resumed = Instant::now();
         // Clients may have been heard from, or have given up, while `accept` was not polled.
         let mut review = true;
         loop {
             if review {
-                if let Some(route) = self.review() {
+                if let Some(route) = self.review(resumed) {
                     return Some(route);
                 }
             }
 
             review = false;
             let due = self.next_repeat().into_iter().chain(self.check_due).min();
-            let checking = self.checks.len() < self.config.max_pending_connections;
             tokio::select! {
                 biased;
-                route = self.opened.recv(), if checking => {
+                route = self.opened.recv() => {
                     let route = route?;
                     // Its client has used the ID, so the probes for it are done.
                     self.probing.remove(&(route.peer, route.conv));
-                    if route.opened.elapsed() < RECENT {
+                    if recent(route.opened, resumed) {
                         return Some(route);
                     }
 
@@ -528,13 +556,25 @@ impl Backlog {
         }
     }
 
-    /// Starts to wait for the client of a route that waited in the backlog.
+    /// Starts to wait for the client of a route that waited in the backlog. At most
+    /// `max_pending_connections` routes are checked at a time, and a route that finds the checks
+    /// full is dropped, which retires its ID. Letting it replace the check that has waited
+    /// longest for an answer served no more clients when overload runs measured it.
     fn check(&mut self, route: Route) {
+        if self.checks.len() >= self.config.max_pending_connections {
+            tracing::debug!(peer = %route.peer, "no room to check a waiting KCP session");
+            return;
+        }
+
         let id = (route.peer, route.conv);
         let watched = {
             let mut routes = self.routes.lock().unwrap();
-            let entry = routes.live.get_mut(&id);
-            entry.map(|entry| entry.watch = Watch::Waiting).is_some()
+            if let Some(entry) = routes.live.get_mut(&id) {
+                entry.watch = Watch::Waiting;
+                true
+            } else {
+                false
+            }
         };
         // The receive task has stopped, and dropping the route retires its ID.
         if !watched {
@@ -546,18 +586,18 @@ impl Backlog {
         let check = Check {
             route,
             started,
-            repeated: false,
+            repeated: None,
         };
         let due = check.due(self.config.handshake_timeout);
         self.check_due = Some(self.check_due.map_or(due, |first| first.min(due)));
         self.checks.push_back(check);
     }
 
-    /// Returns the first checked route whose client was heard from recently. A client heard from
-    /// longer ago, while `accept` was not polled, may have given up since, so its check starts
-    /// over. Repeats the probes due halfway and drops the routes of clients that stayed silent
-    /// for the handshake timeout.
-    fn review(&mut self) -> Option<Route> {
+    /// Returns the first checked route whose client was heard from while `accept` was polled, or
+    /// shortly before. A client heard from longer ago, while `accept` was not polled, may have
+    /// given up since, so its check starts over. Repeats the probes due halfway and drops the
+    /// routes of clients that stayed silent for half the handshake timeout after the repeat.
+    fn review(&mut self, resumed: Instant) -> Option<Route> {
         if self.checks.is_empty() {
             return None;
         }
@@ -577,7 +617,7 @@ impl Backlog {
             };
 
             if let Watch::Heard(heard) = entry.watch {
-                if now.saturating_duration_since(heard) < RECENT {
+                if recent(heard, resumed) {
                     // The others are returned by the next calls.
                     if returned.is_some() {
                         kept.push_back(check);
@@ -594,22 +634,26 @@ impl Backlog {
                 // starts over.
                 entry.watch = Watch::Waiting;
                 check.started = now;
-                check.repeated = false;
+                check.repeated = None;
                 probes.push(check.id());
                 kept.push_back(check);
                 continue;
             }
 
-            if now >= check.started + handshake_timeout {
+            if now < check.due(handshake_timeout) {
+                kept.push_back(check);
+                continue;
+            }
+
+            // The repeat may go out late, and its client still gets half the handshake timeout
+            // to answer it.
+            if check.repeated.is_some() {
                 ended.push(check);
                 continue;
             }
 
-            if !check.repeated && now >= check.started + handshake_timeout / 2 {
-                check.repeated = true;
-                probes.push(check.id());
-            }
-
+            check.repeated = Some(now);
+            probes.push(check.id());
             kept.push_back(check);
         }
 
@@ -677,6 +721,29 @@ fn answerable(peer: SocketAddr) -> bool {
     peer.port() != 0 && !unanswerable
 }
 
+/// How many reports of ICMP errors in a row, with no datagram in between, the receive task takes
+/// without backing off. A burst of probes to clients that are gone can leave many reports to
+/// receive, but each receive consumes one, so a run this long means that the socket keeps
+/// failing: from then on reports back off like any other retryable error.
+const REPORT_BURST: u32 = 1_024;
+
+/// Whether a failed receive reports an ICMP error for an earlier send to one peer, not a problem
+/// of the socket. On Windows, `recvfrom` on an unconnected UDP socket returns one
+/// `WSAECONNRESET` for each earlier send that drew an ICMP port unreachable message. Neither
+/// the standard library, mio nor tokio disables that with `SIO_UDP_CONNRESET`, which would need
+/// `unsafe`. Window probes to clients that are gone draw many of them, and a receive that
+/// reports one has consumed it, so the next receive goes on at once. On Linux an unconnected
+/// socket reports none, and a connected one reports an error once.
+fn icmp_report(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
+
 // A late ICMP error for one peer must not close all conversations on the shared socket.
 fn retryable_receive_error(kind: io::ErrorKind) -> bool {
     matches!(
@@ -730,11 +797,19 @@ impl Router {
     ) {
         let mut buffer = vec![0; 65_536];
         let mut retry_ms = 0;
+        let mut reports = 0;
         loop {
             match recv_from(&self.socket, &mut buffer).await {
                 Ok((len, peer)) => {
                     retry_ms = 0;
+                    reports = 0;
                     self.route(peer, &mut buffer[..len]);
+                }
+                // The report of an earlier send does not slow down the next receive, up to a
+                // burst: a socket that keeps returning reports without receiving anything is
+                // broken like one that keeps failing in any other retryable way.
+                Err(error) if icmp_report(error.kind()) && reports < REPORT_BURST => {
+                    reports += 1;
                 }
                 Err(error) if retryable_receive_error(error.kind()) => {
                     // Retry once immediately, then avoid spinning if the socket stays ready.
@@ -868,6 +943,8 @@ mod tests {
     use std::{
         io::ErrorKind,
         net::{Ipv4Addr, Ipv6Addr},
+        pin::{Pin, pin},
+        task::{Context, Poll, Waker},
     };
 
     use kcp_core::constants::{IKCP_CMD_ACK, IKCP_CMD_PUSH, IKCP_CMD_WASK, IKCP_CMD_WINS};
@@ -947,7 +1024,7 @@ mod tests {
             .run(async |_, _| {
                 attempts.push(Instant::now());
                 match attempts.len() {
-                    1..=10 | 12 => Err(ErrorKind::ConnectionReset.into()),
+                    1..=10 | 12 => Err(ErrorKind::TimedOut.into()),
                     11 => Ok((0, PEER)),
                     13 => Err(ErrorKind::InvalidInput.into()),
                     _ => panic!("retried a fatal receive error"),
@@ -960,6 +1037,79 @@ mod tests {
             .map(|pair| (pair[1] - pair[0]).as_millis())
             .collect();
         assert_eq!(delays, [0, 1, 2, 4, 8, 16, 32, 64, 100, 100, 0, 0]);
+    }
+
+    const REPORTS: [ErrorKind; 4] = [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionRefused,
+        ErrorKind::HostUnreachable,
+        ErrorKind::NetworkUnreachable,
+    ];
+
+    /// Runs the receive task on the given results, then a fatal error, and returns the time in
+    /// milliseconds between each receive and the next.
+    async fn delays_between_receives(results: Vec<io::Result<()>>) -> Vec<u128> {
+        let (router, _backlog) = router(KcpConfig::default()).await;
+        let mut results = results.into_iter();
+        let mut attempts = Vec::new();
+
+        router
+            .run(async |_, _| {
+                attempts.push(Instant::now());
+                match results.next() {
+                    Some(Ok(())) => Ok((0, PEER)),
+                    Some(Err(error)) => Err(error),
+                    None => Err(ErrorKind::InvalidInput.into()),
+                }
+            })
+            .await;
+
+        attempts
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_millis())
+            .collect()
+    }
+
+    fn reports(count: usize) -> impl Iterator<Item = io::Result<()>> {
+        (0..count).map(|index| Err(REPORTS[index % REPORTS.len()].into()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_of_icmp_errors_for_earlier_sends_are_received_at_once() {
+        // As on Windows, where each probe to a client that is gone draws one report. Reports do
+        // not count toward the back-off of other errors either.
+        let results = reports(100)
+            .chain([Err(ErrorKind::TimedOut.into())])
+            .chain(reports(100))
+            .chain([Err(ErrorKind::TimedOut.into())])
+            .collect();
+
+        let delays = delays_between_receives(results).await;
+
+        // Only the second timeout waits, as the second error after a success would.
+        let mut expected = vec![0; 100];
+        expected.extend([0]);
+        expected.extend(vec![0; 100]);
+        expected.extend([1]);
+        assert_eq!(delays, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_that_keep_coming_without_a_datagram_back_off_after_a_burst() {
+        let burst = REPORT_BURST as usize;
+        let results = reports(burst + 3)
+            .chain([Ok(())])
+            .chain(reports(5))
+            .collect();
+
+        let delays = delays_between_receives(results).await;
+
+        // The first report after the burst is retried at once like any retryable error, then
+        // the delay doubles. A datagram ends the burst.
+        let mut expected = vec![0; burst + 1];
+        expected.extend([1, 2, 0]);
+        expected.extend(vec![0; 5]);
+        assert_eq!(delays, expected);
     }
 
     #[tokio::test]
@@ -1252,10 +1402,18 @@ mod tests {
     /// Confirms the first ID offered to `peer` the way `KcpConnector` does, which opens a route.
     fn confirm(router: &Router, backlog: &Backlog, peer: SocketAddr) -> u32 {
         let conv = backlog.cookies.offers(peer).next().unwrap();
-        let mut confirmation =
-            [control(conv, IKCP_CMD_WINS), control(conv, IKCP_CMD_WASK)].concat();
-        router.route(peer, &mut confirmation);
+        router.route(peer, &mut confirmation(conv));
         conv
+    }
+
+    /// What `KcpConnector` sends to confirm its ID.
+    fn confirmation(conv: u32) -> Vec<u8> {
+        [control(conv, IKCP_CMD_WINS), control(conv, IKCP_CMD_WASK)].concat()
+    }
+
+    /// Polls `future` once, as the task that runs `accept` does each time it wakes.
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
     /// What the listener sent to each client since the last call.
@@ -1306,6 +1464,7 @@ mod tests {
         let (client, peer) = client().await;
         backlog.socket.writable().await.unwrap();
         let conv = confirm(&router, &backlog, peer);
+
         // As while the server is at its connection limit.
         advance(RECENT * 2).await;
 
@@ -1341,6 +1500,7 @@ mod tests {
             !routes.live.contains_key(&(peer, conv)) && routes.retired.contains(peer, conv)
         };
         assert!(retired, "the route was not dropped or its ID not retired");
+
         // Probed when the check started and again halfway.
         assert_eq!(
             sent(&backlog, [&client]).await,
@@ -1378,6 +1538,119 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_route_that_opens_while_accept_waits_is_returned_however_late_accept_wakes() {
+        let (router, mut backlog) = router(supersocket()).await;
+        let (client, peer) = client().await;
+        backlog.socket.writable().await.unwrap();
+        let conv = backlog.cookies.offers(peer).next().unwrap();
+
+        // The task that runs `accept` wakes up long after the client confirms its ID, as on a
+        // busy runtime.
+        let returned = {
+            let mut next = pin!(backlog.next());
+            assert!(poll_once(next.as_mut()).is_pending());
+            router.route(peer, &mut confirmation(conv));
+            advance(RECENT * 3).await;
+            poll_once(next.as_mut())
+        };
+
+        let Poll::Ready(route) = returned else {
+            panic!("the route was checked");
+        };
+        assert_eq!(
+            route.map(|route| (route.peer, route.conv)),
+            Some((peer, conv))
+        );
+        assert_eq!(sent(&backlog, [&client]).await, [Vec::<Vec<u8>>::new()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_heard_from_while_accept_waits_is_accepted_however_late_accept_wakes() {
+        let (router, mut backlog) = router(supersocket()).await;
+        let (client, peer) = client().await;
+        backlog.socket.writable().await.unwrap();
+        let conv = confirm(&router, &backlog, peer);
+        advance(RECENT * 2).await;
+
+        // The client answers the check, and the task that runs `accept` wakes up long after.
+        let returned = {
+            let mut next = pin!(backlog.next());
+            let checking = poll_once(next.as_mut());
+            assert!(
+                checking.is_pending(),
+                "the route was returned without a check"
+            );
+            router.route(peer, &mut control(conv, IKCP_CMD_WINS));
+            advance(RECENT * 3).await;
+            poll_once(next.as_mut())
+        };
+
+        let Poll::Ready(route) = returned else {
+            panic!("the answer was taken for an old one");
+        };
+        assert_eq!(route.map(|route| route.conv), Some(conv));
+        assert_eq!(sent(&backlog, [&client]).await, [[probe(conv)]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_route_is_returned_at_once_however_many_routes_are_checked() {
+        let (router, mut backlog) = router(supersocket().max_pending_connections(2)).await;
+        let clients = [client().await, client().await, client().await];
+        backlog.socket.writable().await.unwrap();
+        for (_, peer) in &clients[..2] {
+            confirm(&router, &backlog, *peer);
+        }
+
+        advance(RECENT * 2).await;
+        let checking = timeout(MS, backlog.next()).await;
+        assert!(checking.is_err(), "a route was returned without a check");
+
+        let conv = confirm(&router, &backlog, clients[2].1);
+        let route = timeout(MS, backlog.next())
+            .await
+            .expect("the route waited behind the checks");
+
+        assert_eq!(route.map(|route| route.conv), Some(conv));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_ends_only_half_the_handshake_timeout_after_its_repeated_probe() {
+        let config = supersocket();
+        let handshake_timeout = config.handshake_timeout;
+        let (router, mut backlog) = router(config).await;
+        let (client, peer) = client().await;
+        backlog.socket.writable().await.unwrap();
+        let conv = confirm(&router, &backlog, peer);
+        advance(RECENT * 2).await;
+        let checking = timeout(MS, backlog.next()).await;
+        assert!(checking.is_err(), "the route was returned without a check");
+
+        // `accept` is not polled for longer than a check lasts, as while the server waits for a
+        // connection slot, and the first probe was lost.
+        advance(handshake_timeout * 6 / 5).await;
+        assert!(timeout(MS, backlog.next()).await.is_err());
+        let live = router
+            .routes
+            .lock()
+            .unwrap()
+            .live
+            .contains_key(&(peer, conv));
+        assert!(live, "the check ended before its probe was repeated");
+        assert_eq!(
+            sent(&backlog, [&client]).await,
+            [[probe(conv), probe(conv)]]
+        );
+
+        // The client answers the repeated probe just in time.
+        advance(handshake_timeout / 2 - MS * 2).await;
+        router.route(peer, &mut control(conv, IKCP_CMD_WINS));
+        let route = timeout(MS, backlog.next())
+            .await
+            .expect("the route was not returned");
+        assert_eq!(route.map(|route| route.conv), Some(conv));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn accept_answers_hellos_while_it_checks_routes() {
         let (router, mut backlog) = router(supersocket()).await;
         let (checked, waited) = client().await;
@@ -1394,6 +1667,15 @@ mod tests {
         assert_eq!(checked, [probe(conv)]);
         let assigned = packet::parse_hello(&greeted[0]).unwrap();
         assert_eq!(greeted, [packet::hello(assigned).to_vec(), probe(assigned)]);
+    }
+
+    /// Whether the route of `conv` is live and its ID retired.
+    fn state(router: &Router, peer: SocketAddr, conv: u32) -> (bool, bool) {
+        let routes = router.routes.lock().unwrap();
+        (
+            routes.live.contains_key(&(peer, conv)),
+            routes.retired.contains(peer, conv),
+        )
     }
 
     #[tokio::test(start_paused = true)]
@@ -1414,13 +1696,15 @@ mod tests {
         let checking = timeout(MS, backlog.next()).await;
         assert!(checking.is_err(), "a route was returned without a check");
 
-        // These wait until a check ends.
+        // These waited too, and there is no room to check them.
         let second: Vec<_> = clients[2..]
             .iter()
             .map(|(_, peer)| confirm(&router, &backlog, *peer))
             .collect();
         advance(RECENT * 2).await;
         assert!(timeout(MS, backlog.next()).await.is_err());
+        assert_eq!(state(&router, clients[2].1, second[0]), (false, true));
+        assert_eq!(state(&router, clients[3].1, second[1]), (false, true));
         router.route(clients[0].1, &mut control(first[0], IKCP_CMD_WINS));
         let route = timeout(MS, backlog.next())
             .await
@@ -1432,7 +1716,7 @@ mod tests {
         let [a, b, c, d] = sent(&backlog, sockets).await;
         assert_eq!(a, [probe(first[0])]);
         assert_eq!(b, [probe(first[1])]);
-        assert_eq!(c, [probe(second[0])]);
+        assert!(c.is_empty(), "{c:?}");
         assert!(d.is_empty(), "{d:?}");
     }
 
@@ -1497,6 +1781,7 @@ mod tests {
         let conv = packet::parse_hello(&replies[0]).unwrap();
         let reply = packet::hello(conv).to_vec();
         assert_eq!(replies, [reply.clone(), probe(conv), reply, probe(conv)]);
+
         // The first repeat came due while accept was not polled, so it and the second are one.
         advance(handshake_timeout / 2).await;
         backlog.repeat_probes();
@@ -1518,6 +1803,7 @@ mod tests {
         let [first_reply, second_reply] = sent(&backlog, [&first, &second]).await;
         let kept = packet::parse_hello(&first_reply[0]).unwrap();
         let refused = packet::parse_hello(&second_reply[0]).unwrap();
+
         // Both are answered, with the probe that follows each reply.
         assert_eq!(first_reply[1..], [probe(kept)]);
         assert_eq!(second_reply[1..], [probe(refused)]);

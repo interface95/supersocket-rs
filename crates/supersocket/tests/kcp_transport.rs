@@ -132,13 +132,12 @@ async fn a_queued_hello_does_not_succeed_before_acceptance() {
     peer.send(&hello).await.unwrap();
     let mut response = [0; 24];
 
+    // Waits for twice the timeout, so that a router that stamps the hello late cannot leave it
+    // alive.
     assert!(
-        timeout(
-            handshake_timeout + Duration::from_millis(50),
-            peer.recv(&mut response)
-        )
-        .await
-        .is_err()
+        timeout(handshake_timeout * 2, peer.recv(&mut response))
+            .await
+            .is_err()
     );
 
     // The hello has expired by now, so accepting does not answer it either.
@@ -454,6 +453,7 @@ async fn clients_that_gave_up_do_not_become_sessions_later() {
         .build()
         .unwrap();
     server.start().unwrap();
+
     // Over localhost the clients would confirm too quickly to wait in the backlog.
     let relay = delaying_relay(address, Duration::from_millis(20)).await;
     let clients = EasyClient::builder(LineFilter::default).transport(KcpConnector::new(config));
