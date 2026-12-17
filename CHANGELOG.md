@@ -5,6 +5,22 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 ## [Unreleased]
 
+### QUIC (`supersocket-quic`, feature `quic`)
+
+- Once at least half of `max_concurrent_handshakes` are in flight, `QuicListener` answers Initial
+  packets without an address validation token with a QUIC Retry packet, so handshakes from forged
+  source addresses can no longer hold every handshake permit.
+- `QuicServerConfig::max_concurrent_connections` optionally limits the connections served at
+  once, including connections that never open a stream and so create no session.
+- `receive_window` on `QuicServerConfig` and `QuicClientConfig` bounds the bytes a peer may send
+  on one connection before they are read. It defaults to 10 000 000 bytes on both ends instead
+  of quinn's unbounded window.
+- Neither end accepts QUIC DATAGRAM frames any more, since nothing reads them.
+- `QuicClientConfig::max_concurrent_bidi_streams` defaults to 0 instead of 100 and accepts 0, so
+  a server can no longer open streams that the client never reads.
+- A quinn config passed to `with_quinn` keeps its own transport settings, so these transport
+  defaults do not apply to it.
+
 ## [0.1.0-preview.1] - 2026-12-17
 
 The first preview release on crates.io. The API may still change between previews.

@@ -13,7 +13,7 @@ use supersocket_server::{
     BoxStream, ConnectionInfo, ListenAddr, Listener, ListenerFactory, ServerBuilder, SessionState,
 };
 use tokio::{
-    sync::{Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -155,11 +155,15 @@ impl QuicListener {
         let state = self.accepting.get_or_insert_with(|| {
             let (streams_tx, streams_rx) = mpsc::channel(self.config.max_pending_streams);
             let (stop_tx, stop_rx) = watch::channel(false);
+            let admission = Admission::new(
+                self.config.max_concurrent_handshakes,
+                self.config.max_concurrent_connections,
+            );
             let coordinator = tokio::spawn(run_coordinator(
                 self.endpoint.clone(),
                 self.local,
+                admission,
                 self.config.handshake_timeout,
-                self.config.max_concurrent_handshakes,
                 streams_tx,
                 stop_rx,
             ));
@@ -214,16 +218,80 @@ async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|&stopped| stopped).await;
 }
 
+/// Decides which incoming QUIC connections the listener serves.
+struct Admission {
+    handshakes: Arc<Semaphore>,
+    /// Unvalidated Initial packets get a Retry once no more permits than this are left.
+    retry_threshold: usize,
+    connections: Option<Arc<Semaphore>>,
+}
+
+/// An accepted connection and the permits it holds while [`serve_connection`] runs.
+struct Admitted {
+    connecting: quinn::Connecting,
+    handshake_permit: OwnedSemaphorePermit,
+    connection_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Admission {
+    fn new(max_concurrent_handshakes: usize, max_concurrent_connections: Option<usize>) -> Self {
+        Self {
+            handshakes: Arc::new(Semaphore::new(max_concurrent_handshakes)),
+            retry_threshold: max_concurrent_handshakes / 2,
+            connections: max_concurrent_connections.map(|limit| Arc::new(Semaphore::new(limit))),
+        }
+    }
+
+    /// Answers `incoming` with a Retry, refuses it or accepts it.
+    fn admit(&self, incoming: quinn::Incoming) -> Option<Admitted> {
+        // Under handshake load, make the client prove that it receives packets at its source
+        // address: a forged source never sees the Retry, so it never returns with the token that
+        // would let it take a handshake permit.
+        if !incoming.remote_address_validated()
+            && incoming.may_retry()
+            && self.handshakes.available_permits() <= self.retry_threshold
+        {
+            if let Err(error) = incoming.retry() {
+                error.into_incoming().refuse();
+            }
+
+            return None;
+        }
+
+        let Ok(connection_permit) = self
+            .connections
+            .clone()
+            .map(Semaphore::try_acquire_owned)
+            .transpose()
+        else {
+            incoming.refuse();
+            return None;
+        };
+        let Ok(handshake_permit) = self.handshakes.clone().try_acquire_owned() else {
+            incoming.refuse();
+            return None;
+        };
+        let Ok(connecting) = incoming.accept() else {
+            return None;
+        };
+
+        Some(Admitted {
+            connecting,
+            handshake_permit,
+            connection_permit,
+        })
+    }
+}
+
 async fn run_coordinator(
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
+    admission: Admission,
     handshake_timeout: Duration,
-    max_concurrent_handshakes: usize,
     streams_tx: mpsc::Sender<(QuicStream, ConnectionInfo)>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
-    let permits = Arc::new(Semaphore::new(max_concurrent_handshakes));
 
     loop {
         while tasks.try_join_next().is_some() {}
@@ -236,17 +304,12 @@ async fn run_coordinator(
                 let Some(incoming) = incoming else {
                     break;
                 };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    incoming.refuse();
-                    continue;
-                };
-                let Ok(connecting) = incoming.accept() else {
+                let Some(admitted) = admission.admit(incoming) else {
                     continue;
                 };
 
                 tasks.spawn(serve_connection(
-                    connecting,
-                    permit,
+                    admitted,
                     local_addr,
                     handshake_timeout,
                     streams_tx.clone(),
@@ -259,13 +322,19 @@ async fn run_coordinator(
 }
 
 async fn serve_connection(
-    connecting: quinn::Connecting,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    admitted: Admitted,
     local_addr: SocketAddr,
     handshake_timeout: Duration,
     streams_tx: mpsc::Sender<(QuicStream, ConnectionInfo)>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let Admitted {
+        connecting,
+        handshake_permit,
+        // Held until this function returns: the connection has closed or the listener stopped.
+        connection_permit: _connection_permit,
+    } = admitted;
+
     let connection = tokio::select! {
         biased;
         () = wait_stopped(&mut stop) => return,
@@ -283,7 +352,7 @@ async fn serve_connection(
             }
         }
     };
-    drop(permit);
+    drop(handshake_permit);
 
     let meta = ConnectionMeta::from_connection(&connection);
 
@@ -324,10 +393,145 @@ pub(crate) fn tokio_runtime() -> io::Result<Arc<dyn quinn::Runtime>> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UdpSocket,
+        time::Instant,
+    };
 
     use super::*;
     use crate::{QuicInfoExt, config::test_support::TestIdentity};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn client_endpoint(config: quinn::ClientConfig) -> quinn::Endpoint {
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(config);
+        endpoint
+    }
+
+    /// Accepts every stream from `listener` and keeps it open without reading from it.
+    fn hold_unread_streams(mut listener: QuicListener) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(Some(accepted)) = listener.accept().await {
+                held.push(accepted);
+            }
+        })
+    }
+
+    /// Returns the first datagram of a fresh quinn connection attempt: a client Initial that
+    /// carries no address validation token.
+    async fn capture_initial(id: &TestIdentity) -> Vec<u8> {
+        let capture = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let capture_addr = capture.local_addr().unwrap();
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let _attempt = client.connect(capture_addr, "localhost").unwrap();
+
+        let mut packet = vec![0u8; 2048];
+        let (len, _) = timeout(WAIT, capture.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        client.close(0u32.into(), b"");
+        packet.truncate(len);
+        packet
+    }
+
+    async fn receive_datagram(socket: &UdpSocket) -> Vec<u8> {
+        let mut datagram = vec![0u8; 2048];
+        let (len, _) = timeout(WAIT, socket.recv_from(&mut datagram))
+            .await
+            .expect("the server must answer the forged Initial")
+            .unwrap();
+        datagram.truncate(len);
+        datagram
+    }
+
+    /// Whether `datagram` starts with a QUIC version 1 Retry packet (RFC 9000, section 17.2.5).
+    fn is_retry(datagram: &[u8]) -> bool {
+        datagram.len() > 5 && datagram[0] & 0xf0 == 0xf0 && datagram[1..5] == [0, 0, 0, 1]
+    }
+
+    /// Opens `streams` bidirectional streams on `connection` and writes to all of them until the
+    /// peer's connection-level flow control blocks the client, failing as soon as the bytes that
+    /// `write` accepted exceed `window`. Then waits until the peer has acknowledged every byte
+    /// without granting more credit, and returns the bytes accepted across all streams.
+    async fn write_until_connection_blocked(
+        connection: &quinn::Connection,
+        streams: usize,
+        window: u64,
+    ) -> u64 {
+        let written = Arc::new(AtomicU64::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut writers = JoinSet::new();
+        for _ in 0..streams {
+            let (mut send, recv) = connection.open_bi().await.unwrap();
+            let written = written.clone();
+            let mut stop = stop_rx.clone();
+            writers.spawn(async move {
+                let chunk = vec![0x5a; 16 * 1024];
+                loop {
+                    // `SendStream::write` is cancel-safe: a cancelled write wrote nothing.
+                    tokio::select! {
+                        biased;
+                        () = wait_stopped(&mut stop) => break,
+                        accepted = send.write(&chunk) => {
+                            written.fetch_add(accepted.unwrap() as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                (send, recv)
+            });
+        }
+
+        // quinn reports DATA_BLOCKED only once the bytes written reach the peer's MAX_DATA.
+        let deadline = Instant::now() + WAIT;
+        while connection.stats().frame_tx.data_blocked == 0 {
+            let total = written.load(Ordering::Relaxed);
+            assert!(
+                total <= window,
+                "the server buffered {total} unread bytes, more than its {window}-byte window"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the client was never blocked by connection-level flow control ({total} bytes)"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        stop_tx.send_replace(true);
+        let mut opened = Vec::new();
+        while let Some(joined) = writers.join_next().await {
+            opened.push(joined.unwrap());
+        }
+
+        // Once the peer acknowledges every byte and FIN it holds all of them unread.
+        for (send, _recv) in &mut opened {
+            send.finish().unwrap();
+            let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
+            assert_eq!(stopped, None);
+        }
+
+        assert_eq!(
+            connection.stats().frame_rx.max_data,
+            0,
+            "the server granted more connection credit without reading"
+        );
+        written.load(Ordering::Relaxed)
+    }
+
+    /// A client whose own send buffer never limits how much it writes before flow control does.
+    fn unthrottled_client(id: &TestIdentity) -> quinn::Endpoint {
+        let mut transport = quinn::TransportConfig::default();
+        transport.send_window(64 << 20);
+        let mut config = id.quinn_client_config(&[]);
+        config.transport_config(Arc::new(transport));
+        client_endpoint(config)
+    }
 
     #[test]
     fn bind_outside_tokio_runtime_returns_error_without_panicking() {
@@ -524,5 +728,185 @@ mod tests {
             refused,
             quinn::ConnectionError::ConnectionClosed(_)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unvalidated_initials_get_retry_once_half_of_handshake_permits_are_taken() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .max_concurrent_handshakes(2)
+            .handshake_timeout(Duration::from_secs(5));
+        let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        let echo_task = tokio::spawn(async move {
+            let (mut stream, _info) = listener.accept().await.unwrap().unwrap();
+            let mut request = [0u8; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.shutdown().await.unwrap();
+            listener
+        });
+
+        // Forged Initials from addresses that never answer: each would hold a handshake permit
+        // until `handshake_timeout`.
+        let first_initial = capture_initial(&id).await;
+        let second_initial = capture_initial(&id).await;
+
+        // With both permits free, the first forged Initial is accepted and holds one permit.
+        let first_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        first_blackhole.send_to(&first_initial, addr).await.unwrap();
+        let first_response = receive_datagram(&first_blackhole).await;
+        assert!(!is_retry(&first_response));
+
+        // With half of the permits taken, the second forged Initial gets a Retry instead.
+        let second_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        second_blackhole
+            .send_to(&second_initial, addr)
+            .await
+            .unwrap();
+        let second_response = receive_datagram(&second_blackhole).await;
+        assert!(
+            is_retry(&second_response),
+            "expected a Retry packet, got first byte {:#04x}",
+            second_response[0]
+        );
+
+        // A real client answers the Retry and takes the permit the second forged Initial left.
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let exchange = async {
+            let connection = client.connect(addr, "localhost").unwrap().await.unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"hello").await.unwrap();
+            send.finish().unwrap();
+            let reply = recv.read_to_end(16).await.unwrap();
+            (connection, reply)
+        };
+        let (connection, reply) = timeout(Duration::from_secs(1), exchange)
+            .await
+            .expect("a client that answers the Retry must connect promptly");
+        assert_eq!(reply, b"hello");
+
+        // The echo waits for the client to acknowledge its FIN, so close only afterwards.
+        drop(timeout(WAIT, echo_task).await.unwrap().unwrap());
+        connection.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listener_does_not_advertise_datagram_support() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key());
+        let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        let server = hold_unread_streams(listener);
+
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let connection = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(connection.max_datagram_size(), None);
+
+        connection.close(0u32.into(), b"done");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unread_streams_stay_within_default_connection_receive_window() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key());
+        let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        let server = hold_unread_streams(listener);
+
+        let client = unthrottled_client(&id);
+        let connection = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Ten streams could hold 12.5 MB with quinn's 1.25 MB stream window alone.
+        let written = write_until_connection_blocked(&connection, 10, 10_000_000).await;
+        assert_eq!(written, 10_000_000);
+
+        connection.close(0u32.into(), b"done");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unread_streams_stay_within_configured_connection_receive_window() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .receive_window(64 * 1024);
+        let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        let server = hold_unread_streams(listener);
+
+        let client = unthrottled_client(&id);
+        let connection = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let written = write_until_connection_blocked(&connection, 4, 64 * 1024).await;
+        assert_eq!(written, 64 * 1024);
+
+        connection.close(0u32.into(), b"done");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn max_concurrent_connections_refuses_new_connections_until_one_closes() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .max_concurrent_connections(1);
+        let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        let server = hold_unread_streams(listener);
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let assert_refused = async || {
+            let attempt = timeout(
+                Duration::from_secs(1),
+                client.connect(addr, "localhost").unwrap(),
+            )
+            .await
+            .expect("a connection over the limit must be refused promptly");
+            let close = match attempt {
+                Err(quinn::ConnectionError::ConnectionClosed(close)) => close,
+                Err(error) => panic!("expected CONNECTION_REFUSED, got {error}"),
+                Ok(_) => panic!("a connection over the limit was admitted"),
+            };
+            assert_eq!(
+                close.error_code,
+                quinn::TransportErrorCode::CONNECTION_REFUSED
+            );
+        };
+
+        // The first connection holds the only permit although it never opens a stream.
+        let first = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_refused().await;
+
+        // Once the server notices the close, a new connection takes the freed permit.
+        first.close(0u32.into(), b"done");
+        let deadline = Instant::now() + WAIT;
+        let second = loop {
+            match client.connect(addr, "localhost").unwrap().await {
+                Ok(connection) => break connection,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no connection was admitted after the first one closed: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        assert_refused().await;
+
+        second.close(0u32.into(), b"done");
+        server.abort();
     }
 }
