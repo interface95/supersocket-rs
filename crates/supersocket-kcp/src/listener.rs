@@ -1428,7 +1428,7 @@ mod tests {
 
         let mut all = Vec::new();
         for client in clients {
-            let mut datagrams = received(client).await;
+            let mut datagrams = received(client, backlog.socket.local_addr().unwrap()).await;
             datagrams.pop();
             all.push(datagrams);
         }
@@ -1816,13 +1816,16 @@ mod tests {
         );
     }
 
-    /// The datagrams that `socket` received up to `end`.
-    async fn received(socket: &UdpSocket) -> Vec<Vec<u8>> {
+    /// The datagrams that `socket` received from `from` up to `end`. Others are ignored: tests
+    /// of other processes may send to a port that this one has just got.
+    async fn received(socket: &UdpSocket, from: SocketAddr) -> Vec<Vec<u8>> {
         let mut datagrams = Vec::new();
         let mut packet = [0; 64];
         while datagrams.last().is_none_or(|last: &Vec<u8>| last != b"end") {
-            let len = socket.recv(&mut packet).await.unwrap();
-            datagrams.push(packet[..len].to_vec());
+            let (len, source) = socket.recv_from(&mut packet).await.unwrap();
+            if source == from {
+                datagrams.push(packet[..len].to_vec());
+            }
         }
 
         datagrams
