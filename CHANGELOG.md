@@ -13,6 +13,9 @@ Notable changes to supersocket-rs are recorded here. The format follows
 - `QuicServerConfig::max_concurrent_connections` optionally limits the connections served at
   once, including connections that never open a stream and so create no session. Once at least
   half of them are in use, Initial packets without a token get a Retry packet as well.
+- While the `max_pending_streams` backlog is full, a connection that closes drops the streams
+  still waiting for room, with the data sent on them, instead of staying alive until there is
+  room.
 - `receive_window` on `QuicServerConfig` and `QuicClientConfig` bounds the bytes a peer may send
   on one connection before they are read. It defaults to 10 000 000 bytes on both ends instead
   of quinn's unbounded window.

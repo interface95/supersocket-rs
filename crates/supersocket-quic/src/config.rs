@@ -242,6 +242,11 @@ impl QuicServerConfig {
 
     /// Capacity of the accepted bidirectional stream backlog waiting for the server to poll
     /// [`Listener::accept`](supersocket_server::Listener::accept). Default: 128.
+    ///
+    /// While the backlog is full, further streams wait for room in it. If their connection
+    /// closes meanwhile, they are dropped together with the data the peer sent on them, and the
+    /// connection gives back its
+    /// [`max_concurrent_connections`](Self::max_concurrent_connections) permit.
     pub fn max_pending_streams(mut self, limit: usize) -> Self {
         self.max_pending_streams = limit;
         self

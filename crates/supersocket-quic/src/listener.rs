@@ -13,7 +13,11 @@ use supersocket_server::{
     BoxStream, ConnectionInfo, ListenAddr, Listener, ListenerFactory, ServerBuilder, SessionState,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch},
+    sync::{
+        OwnedSemaphorePermit, Semaphore, TryAcquireError,
+        mpsc::{self, error::TrySendError},
+        watch,
+    },
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -396,18 +400,36 @@ async fn serve_connection(
             .secure(true)
             .with_transport_key(quic_info);
         let stream = QuicStream::new(send, recv);
-
-        tokio::select! {
-            biased;
-            () = wait_stopped(&mut stop) => break,
-            // While the backlog is full, a closed connection must still give its permit back.
-            _ = connection.closed() => break,
-            sent = streams_tx.send((stream, info)) => {
-                if sent.is_err() {
-                    break;
-                }
-            }
+        if !hand_over((stream, info), &streams_tx, &connection, &mut stop).await {
+            break;
         }
+    }
+}
+
+/// Queues an accepted stream for [`Listener::accept`]. Returns `false` once the connection
+/// should serve no more streams.
+async fn hand_over(
+    accepted: (QuicStream, ConnectionInfo),
+    streams_tx: &mpsc::Sender<(QuicStream, ConnectionInfo)>,
+    connection: &quinn::Connection,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    // A stream that the peer finished before it closed the connection still carries data for a
+    // session, so while the backlog has room it is handed over whether or not the connection
+    // is still open.
+    let accepted = match streams_tx.try_send(accepted) {
+        Ok(()) => return true,
+        Err(TrySendError::Full(accepted)) => accepted,
+        Err(TrySendError::Closed(_)) => return false,
+    };
+
+    tokio::select! {
+        biased;
+        () = wait_stopped(stop) => false,
+        sent = streams_tx.send(accepted) => sent.is_ok(),
+        // Rather than wait for room, a closed connection drops the stream and gives its permit
+        // back.
+        _ = connection.closed() => false,
     }
 }
 
@@ -1001,5 +1023,66 @@ mod tests {
         let second = connect_when_admitted(&client, addr).await;
 
         second.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn stream_finished_before_the_peer_closed_is_handed_over_while_the_backlog_has_room() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key());
+        let server = quinn::Endpoint::server(
+            server_cfg.build_quinn().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let local = server.local_addr().unwrap();
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let connecting = client.connect(local, "localhost").unwrap();
+        let accepting = async {
+            let incoming = server.accept().await.unwrap();
+            incoming.accept().unwrap().await.unwrap()
+        };
+        let (client_conn, server_conn) = timeout(WAIT, async {
+            tokio::join!(async { connecting.await.unwrap() }, accepting)
+        })
+        .await
+        .unwrap();
+
+        // Like `EasyClient::close` on a connection of its own, the client closes the connection
+        // as soon as the server has acknowledged every byte of its last stream.
+        let (mut send, _recv) = client_conn.open_bi().await.unwrap();
+        send.write_all(b"final").await.unwrap();
+        send.finish().unwrap();
+        let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
+        assert_eq!(stopped, None);
+        client_conn.close(0u32.into(), b"done");
+        timeout(WAIT, server_conn.closed()).await.unwrap();
+
+        // The listener accepts that stream only after the close has arrived.
+        let (send, recv) = timeout(WAIT, server_conn.accept_bi())
+            .await
+            .unwrap()
+            .unwrap();
+        let info = ConnectionInfo::new(server_conn.remote_address(), local);
+        let (streams_tx, mut streams_rx) = mpsc::channel(1);
+        let (_stop_tx, mut stop) = watch::channel(false);
+
+        let handed_over = hand_over(
+            (QuicStream::new(send, recv), info),
+            &streams_tx,
+            &server_conn,
+            &mut stop,
+        )
+        .await;
+
+        assert!(handed_over);
+        let (mut stream, _) = streams_rx
+            .try_recv()
+            .expect("a stream finished before the close must reach a session");
+        let mut received = Vec::new();
+        timeout(WAIT, stream.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, b"final");
     }
 }
