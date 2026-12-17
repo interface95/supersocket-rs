@@ -64,9 +64,9 @@ Notable changes to supersocket-rs are recorded here. The format follows
   addresses are dropped.
 - The receive task no longer backs off for reports of ICMP errors for earlier sends
   (`ConnectionReset`, `ConnectionRefused`, `HostUnreachable` and `NetworkUnreachable`). On
-  Windows, each probe to a client that is gone draws one, so a burst of them paused receiving
-  for 100 ms or more at a time. Other transient errors still back off, and so do reports after
-  1,024 of them in a row without a datagram.
+  Windows, each probe to a client that is gone draws one, and a burst of them paused receiving
+  for up to 100 ms per report after the first few. Other transient errors still back off, and so
+  do reports after 1,024 of them in a row without a datagram.
 
 ## [0.1.0-preview.1] - 2026-12-17
 

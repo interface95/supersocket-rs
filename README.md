@@ -1064,17 +1064,17 @@ server.shutdown().await;
   UDP echo service at that address can open a session, short of guessing the 32-bit ID: an
   address has 8 valid IDs at a time, so a blind guess succeeds with a probability of 8 in 2^32
   per datagram. The ID of a closed session is neither accepted nor assigned again for two
-  `handshake_timeout`s, so its late packets cannot reopen it. An address gets at most four IDs in each period of
-  `handshake_timeout`, including those of recently closed sessions: a client that reconnects more
-  often from a fixed local port waits for the next period and may time out. Any KCP engine
-  answers the server's probe with its window size, so clients of server-first protocols need not
-  send first. Such a client counts itself connected once it has the reply, though, so if its
+  `handshake_timeout`s, so its late packets cannot reopen it. An address gets at most four IDs in
+  each period of `handshake_timeout`, including those of recently closed sessions: a client that
+  reconnects more often from a fixed local port waits for the next period and may time out. Any KCP
+  engine answers the server's probe with its window size, so clients of server-first protocols need
+  not send first. Such a client counts itself connected once it has the reply, though, so if its
   engine misses every probe, its session never opens: let it send first or give it an application
   timeout. For the same reason, a KCP endpoint at a forged address that opens a session for any
   first packet can still open one: authenticate clients or set `idle_session_timeout` if that
-  matters. Standard mode cannot verify source addresses: one datagram with a forged source opens
-  a session, which lasts until three keep-alive intervals pass in silence. Neither mode
-  authenticates peers or encrypts traffic.
+  matters. Standard mode cannot verify source addresses: one datagram with a forged source opens a
+  session, which lasts until three keep-alive intervals pass in silence. Neither mode authenticates
+  peers or encrypts traffic.
 - **Waiting sessions**: In SuperSocket mode, a client may give up while its session waits in the
   listener for the server to accept it, for example at `max_connections`. The server accepts a
   session at once if it opened while it was accepting, or less than 100 ms before, however late
@@ -1099,13 +1099,13 @@ server.shutdown().await;
   keep-alive intervals expire, 90 seconds by default), and `max_pending_connections(64)` (which
   also bounds unanswered Hellos, probes to repeat and waiting sessions under check), with
   `fast_mode()` for low-latency retransmission. `start()` reports
-  `ListenAddr::Other("kcp://...")`. A busy route can drop a datagram before KCP acknowledges it
-  (KCP retransmits automatically); transient UDP receive errors back off up to `100 ms` without
-  tearing down live streams, except reports of ICMP errors for earlier sends (what Windows
-  returns for a probe to a client that is gone), which are received at once unless 1,024 arrive
-  in a row without a datagram, and active streams keep draining after `stop_accepting()`. Datagrams
-  from port 0 or from unspecified, multicast or broadcast addresses are dropped, and a handshake
-  reply that cannot be sent to one peer does not disturb accepting others.
+  `ListenAddr::Other("kcp://...")`. A busy route can drop a datagram before KCP acknowledges it (KCP
+  retransmits automatically). Transient UDP receive errors back off up to `100 ms` without tearing
+  down live streams. Reports of ICMP errors for earlier sends, which Windows returns for probes to
+  clients that are gone, do not back off unless 1,024 arrive in a row without a datagram. Active
+  streams keep draining after `stop_accepting()`. Datagrams from port 0 or from unspecified,
+  multicast or broadcast addresses are dropped, and a handshake reply that cannot be sent to one
+  peer does not disturb accepting others.
 
 ### QUIC
 
