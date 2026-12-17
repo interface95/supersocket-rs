@@ -30,7 +30,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 cargo hack check --workspace --each-feature --no-dev-deps       # every feature alone
 cargo +1.85 check --workspace --all-features --all-targets      # MSRV
 cargo deny check                                                # advisories/licenses, deny.toml
+python3 scripts/publish.py --dry-run                            # every crate packages for crates.io
 ```
+
+Releases go to crates.io from a `v*` tag; `RELEASING.md` has the steps.
 
 Tests:
 
