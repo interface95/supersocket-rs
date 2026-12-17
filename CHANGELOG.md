@@ -251,6 +251,9 @@ The first release.
 
 ### Benchmarks (`tools/bench`, `examples/bench_pipeline`)
 
+- Set `BENCH_STALL=1` on `bench_pipeline` and `pipeline mixed` to trace scheduling gaps, slow
+  echoes and broadcasts. Run comparisons with `bench_stall.sh` and correlate the traces with
+  `analyze_stall.py`.
 - `bench_pipeline` has a thread-per-core mode, `BENCH_RUNTIME=percore`, with a current-thread
   runtime and a server on each thread sharing the port, and takes Tokio runtime settings from
   `RT_*` variables. Built with `--cfg tokio_unstable`, it can print the scheduler's counters.

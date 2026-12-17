@@ -721,11 +721,12 @@ results in this section were measured at 31.
 **Stalls during broadcasts.** At 31, about one mixed round in ten had such a stall: the longest
 wait of every measurement rose to 40–80 ms at once, while the p99s stayed where they were. To find
 the cause, the mixed workload above (5,000 connections) ran 18 interleaved rounds in each of six
-configurations. All but one had probes in the server and in `pipeline`:
+configurations. All but one had [probes](#stall-probes) in the server and in `pipeline`:
 
-- a heartbeat task on every worker that wakes every 2 ms and logs gaps of 12 ms or more;
-- a sample every 10 ms of each worker's global queue depth and of each thread's time waiting for
-  a CPU (`/proc/<pid>/task/<tid>/schedstat`);
+- a heartbeat task on every worker that wakes every 2 ms, logs gaps of 12 ms or more and, each
+  time it wakes, the worker's global queue depth when 16 tasks or more are waiting;
+- a sample every 10 ms of each thread's time waiting for a CPU
+  (`/proc/<pid>/task/<tid>/schedstat`);
 - a record of every echo that took 25 ms or more, with the worker its connection ran on.
 
 The longest wait is that of a local echo in a round; a round counts as stalled when it reached
@@ -817,6 +818,29 @@ second (`BENCH_CHURN_RATE=2000`), about 20,000 new connections per round:
 Traffic on established connections is the same. During broadcasts `reregister` had the lower
 p99. No connection failed or timed out with either. Of about 60,000 broadcast deliveries, 8 were
 refused with `enter` and 3 with `reregister` (a full send buffer, or a session that was closing).
+
+### Stall probes
+
+Set `BENCH_STALL=1` on both `bench_pipeline` and `pipeline mixed` on the same host. Each writes
+`STALL` lines to stderr. [The trace format](src/stall.rs) lists the fields for each kind.
+Timestamps are Unix microseconds. Only Linux samples per-thread `schedstat` counters. In the
+investigation the probes cost about 2% of echoes and made stalls more frequent.
+
+On Linux, put the release binaries under a directory in `/var/tmp`, keeping the paths
+`target/release/examples/bench_pipeline` and `target/release/pipeline`. Run the driver as root.
+It runs both programs as `nobody` at nice 10. Pass the result directory it prints to the analyzer.
+
+```sh
+STALL_GROUPS="default gqi31 off" ROUNDS=3 bash tools/bench/bench_stall.sh /var/tmp/run
+python3 tools/bench/analyze_stall.py /var/tmp/run/stall.XXXXXXXX
+```
+
+Omit `STALL_GROUPS` to rotate through all six groups. `default` runs the dedicated pool with its
+default interval of 8, `gqi31` sets 31, `snapshot` copies the session list before a broadcast,
+`nobcast` skips broadcasts, `multi` uses the multi-thread runtime and `off` is `default` without
+probes. The defaults are `SERVER_CPUS=2-7`, `CLIENT_CPUS=8-15,24-31`, `PORT=24040`, `ROUNDS=18`
+and `BUDGET_SECONDS=2280`.
+For traces collected by hand, pass `--workers N` if the dedicated pool had other than six workers.
 
 ## Isolated Rust optimization experiments
 
