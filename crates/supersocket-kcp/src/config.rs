@@ -18,13 +18,20 @@ pub enum KcpHandshake {
     /// derives the identifier from the client's address, follows the hello reply with a KCP
     /// window probe, and opens the session only when the first data or a window size with that
     /// identifier arrives from the same address, so a forged source address cannot open one.
-    /// A hello gets at most three 24-byte datagrams in reply: the reply and up to two probes.
+    /// A hello gets at most five 24-byte datagrams in reply: the reply and up to four probes.
     ///
     /// The probes let a client whose application waits for the server confirm the identifier,
-    /// as its KCP engine answers them with its window size. For the same reason, a KCP endpoint
-    /// at a forged address that opens a session for any first packet can still open one.
-    /// Applications that must rule this out should authenticate clients or set an
+    /// as its KCP engine answers them with its window size. Such a client counts itself
+    /// connected once it has the reply, so if its engine misses every probe, its session never
+    /// opens: protocols where the server speaks first should let the client send first or give
+    /// it an application timeout. For the same reason, a KCP endpoint at a forged address that
+    /// opens a session for any first packet can still open one. Applications that must rule
+    /// this out should authenticate clients or set an
     /// [idle session timeout](supersocket_server::ServerOptions::idle_session_timeout).
+    ///
+    /// A session that waited for the server to accept it, for example at the
+    /// [connection limit](supersocket_server::ServerOptions::max_connections), is accepted only
+    /// once its client is heard from again, which [`KcpListener`](crate::KcpListener) details.
     SuperSocket,
 }
 
@@ -91,11 +98,12 @@ impl KcpConfig {
     /// Limit the time to negotiate a hello or wait in the listener backlog. Default: 5 seconds.
     ///
     /// In SuperSocket mode the listener answers a hello only within this time and repeats its
-    /// window probe once after half of it, if `accept` is polled again within this time of the
-    /// reply. It accepts the assigned identifier for one to two timeouts, but not after its
-    /// session closed: that identifier is neither accepted nor assigned again for two timeouts.
-    /// A session that the client has opened does not expire in the backlog. A client gets this
-    /// time to receive its identifier and to see the server open the session.
+    /// window probe after a quarter, a half and three quarters of it while `accept` is polled.
+    /// It accepts the assigned identifier for one to two timeouts, but not after its session
+    /// closed: that identifier is neither accepted nor assigned again for two timeouts. A
+    /// session that waited in the backlog is dropped if its client stays silent for this time
+    /// after `accept` starts to check it. A client gets this time to receive its identifier and
+    /// to see the listener accept the session.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self
@@ -109,9 +117,10 @@ impl KcpConfig {
     }
 
     /// Bound the number of sessions waiting for the server to accept. Default: 64. In
-    /// SuperSocket mode the same limit applies to unanswered hellos and to window probes that
-    /// may be repeated. Past the limit, new sessions and hellos are dropped like lost
-    /// datagrams and the oldest probe is forgotten. Clients retry.
+    /// SuperSocket mode the same limit applies to unanswered hellos, to hello replies whose
+    /// window probe is repeated, and to waiting sessions that `accept` checks. Past the limit,
+    /// new sessions and hellos are dropped like lost datagrams, the probes of new replies are
+    /// not repeated, and further sessions are checked only as earlier checks end. Clients retry.
     pub fn max_pending_connections(mut self, limit: usize) -> Self {
         self.max_pending_connections = limit;
         self

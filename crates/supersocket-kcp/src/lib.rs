@@ -9,7 +9,7 @@
 //!
 //! With [`KcpHandshake::SuperSocket`] the listener creates a session only after a KCP engine at
 //! the address that sent the hello uses the assigned conversation ID, and `KcpConnector`
-//! returns only once the server has created it. Standard KCP cannot verify source addresses.
+//! returns only once the server has accepted it. Standard KCP cannot verify source addresses.
 //! Neither KCP nor the optional hello authenticates or encrypts data.
 
 #[cfg(feature = "client")]

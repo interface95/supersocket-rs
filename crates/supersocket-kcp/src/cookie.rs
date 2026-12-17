@@ -17,6 +17,12 @@ const ATTEMPTS: u8 = 4;
 /// that address knows the ID, and checking an ID needs no record of the hello it answered.
 #[derive(Clone)]
 pub(crate) struct Cookies {
+    /// Used as a keyed pseudorandom function, which is more than std promises: it promises only
+    /// resistance to HashDoS, and its SipHash-1-3 with a random 128-bit key is an implementation
+    /// detail. `RandomState::new` also derives the keys it makes on one thread from one random
+    /// key by incrementing one half, so the listeners of a thread have related keys. Guessing an
+    /// ID still needs an attack on SipHash that works with related keys. No dependency of this
+    /// crate provides an explicit keyed PRF.
     key: RandomState,
     started: Instant,
     epoch: Duration,

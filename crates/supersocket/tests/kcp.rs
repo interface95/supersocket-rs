@@ -246,8 +246,10 @@ async fn only_the_assigned_conversation_from_the_same_address_opens_a_session() 
 }
 
 #[tokio::test]
-async fn an_unconfirmed_hello_gets_no_session_and_only_two_probes() {
-    let handshake_timeout = Duration::from_millis(300);
+async fn an_unconfirmed_hello_gets_no_session_and_only_four_probes() {
+    // The last probe goes out a quarter of this before the reply expires, which leaves a slow
+    // runner room.
+    let handshake_timeout = Duration::from_millis(600);
     let config = KcpConfig::default()
         .handshake(KcpHandshake::SuperSocket)
         .handshake_timeout(handshake_timeout);
@@ -261,24 +263,36 @@ async fn an_unconfirmed_hello_gets_no_session_and_only_two_probes() {
     let observed = async {
         let conv = receive_reply(&victim).await;
         let replied = Instant::now();
-        assert_eq!(receive(&victim).await, window_probe(conv));
-        let retransmitted = replied.elapsed();
+        let mut repeated = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(receive(&victim).await, window_probe(conv));
+            repeated.push(replied.elapsed());
+        }
+
         let mut packet = [0; 64];
-        let more = timeout(handshake_timeout * 5, victim.recv(&mut packet)).await;
-        (retransmitted, more)
+        let more = timeout(handshake_timeout * 2, victim.recv(&mut packet)).await;
+        (repeated, more)
     };
-    let (retransmitted, more) = tokio::select! {
+    let (repeated, more) = tokio::select! {
         _ = listener.accept() => panic!("an unconfirmed hello opened a session"),
         observed = observed => observed,
     };
 
-    assert!(retransmitted >= handshake_timeout / 4, "{retransmitted:?}");
+    // Repeated after a quarter, a half and three quarters of the handshake timeout.
+    for (quarter, elapsed) in (1..).zip(repeated) {
+        assert!(
+            elapsed >= handshake_timeout * (2 * quarter - 1) / 8,
+            "{elapsed:?}"
+        );
+    }
+
     assert!(more.is_err(), "unexpected datagram: {more:?}");
 }
 
 #[tokio::test]
 async fn an_echo_service_at_a_forged_address_cannot_confirm_its_id() {
-    let handshake_timeout = Duration::from_millis(300);
+    // Leaves a slow runner room to send the last probe before the reply expires.
+    let handshake_timeout = Duration::from_millis(600);
     let config = KcpConfig::default()
         .handshake(KcpHandshake::SuperSocket)
         .handshake_timeout(handshake_timeout);
@@ -293,7 +307,7 @@ async fn an_echo_service_at_a_forged_address_cannot_confirm_its_id() {
         let mut received = Vec::new();
         let mut packet = [0; 2048];
         // Every ID offered for the hello expires within two handshake timeouts.
-        let end = Instant::now() + handshake_timeout * 4;
+        let end = Instant::now() + handshake_timeout * 3;
         while let Ok(length) = tokio::time::timeout_at(end, reflector.recv(&mut packet)).await {
             let datagram = &packet[..length.unwrap()];
             reflector.send(datagram).await.unwrap();
@@ -306,19 +320,18 @@ async fn an_echo_service_at_a_forged_address_cannot_confirm_its_id() {
         received = echoing => received,
     };
 
-    // The reply and both window probes, and nothing in answer to the echoes.
+    // The reply and all four window probes, and nothing in answer to the echoes.
     let conv = u32::from_le_bytes(received[0][..4].try_into().unwrap());
-    assert_eq!(
-        received,
-        [&hello(conv), &window_probe(conv), &window_probe(conv)]
-    );
+    let probe = window_probe(conv);
+    assert_eq!(received, [&hello(conv), &probe, &probe, &probe, &probe]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_server_first_peer_that_answers_only_the_second_probe_is_greeted() {
+async fn a_server_first_peer_that_misses_all_but_the_last_probe_is_greeted() {
+    // Leaves a slow runner room to send the last probe before the reply expires.
     let config = KcpConfig::default()
         .handshake(KcpHandshake::SuperSocket)
-        .handshake_timeout(Duration::from_millis(400));
+        .handshake_timeout(Duration::from_millis(800));
     let listener = KcpListener::bind(LOCAL.parse().unwrap(), config).unwrap();
     let address = listener.local_addr();
     let server = Server::builder(LineFilter::default)
@@ -331,13 +344,18 @@ async fn a_server_first_peer_that_answers_only_the_second_probe_is_greeted() {
     server.start().unwrap();
 
     // A third-party client with a server-first protocol: it sends nothing until it is
-    // greeted, and it misses the first window probe.
+    // greeted. It misses the window probe after the reply and the next two, and its KCP engine
+    // answers the last one with its window size.
     let client = UdpSocket::bind(LOCAL).await.unwrap();
     client.connect(address).await.unwrap();
 
     client.send(&hello(0)).await.unwrap();
     let conv = receive_reply(&client).await;
-    assert_eq!(receive(&client).await, window_probe(conv));
+    // The three repeats of the probe that came with the reply.
+    for _ in 0..3 {
+        assert_eq!(receive(&client).await, window_probe(conv));
+    }
+
     client.send(&control(conv, 84)).await.unwrap();
     let greeting = receive(&client).await;
 

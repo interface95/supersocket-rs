@@ -25,10 +25,14 @@ const RETRY: Duration = Duration::from_millis(250);
 /// In standard mode, connecting creates a local UDP socket without waiting for the peer.
 /// The server first sees the connection when the client sends data. In SuperSocket mode,
 /// connecting waits for the peer to assign a conversation ID, then repeats a KCP window size
-/// and window probe with it until the server's KCP engine answers. So `connect` returns only
-/// once the server has opened the session, before either side sends data. It fails with
-/// [`TimedOut`](io::ErrorKind::TimedOut) if that takes longer than the handshake timeout,
-/// which includes a server that closes the session before its engine answers.
+/// and window probe with it every 250 ms until the server's KCP engine answers, which takes one
+/// round trip more than the hello. A Rust listener starts that engine when `accept` returns the
+/// session, so `connect` returns once the server has accepted the session, before either side
+/// sends data. A server at its
+/// [connection limit](supersocket_server::ServerOptions::max_connections) can hold one accepted
+/// session until a slot frees, so its `on_connected` may run later. `connect` fails with
+/// [`TimedOut`](io::ErrorKind::TimedOut) if this takes longer than the handshake timeout, which
+/// includes a server that closes the session before its engine answers.
 #[derive(Debug, Clone, Default)]
 pub struct KcpConnector {
     config: KcpConfig,
@@ -141,7 +145,7 @@ impl Connector for KcpConnector {
 }
 
 /// Gets a conversation ID from a SuperSocket listener and confirms it until the server has
-/// opened the session, all within `budget`.
+/// accepted the session, all within `budget`.
 async fn handshake(
     socket: &UdpSocket,
     config: &KcpConfig,
@@ -154,7 +158,7 @@ async fn handshake(
         .map_err(|_| timed_out("KCP Hello timed out"))??;
     let answer = timeout_at(deadline, confirm(socket, conv, config))
         .await
-        .map_err(|_| timed_out("the KCP server did not open the session"))??;
+        .map_err(|_| timed_out("the KCP server did not accept the session"))??;
     Ok((conv, answer))
 }
 
@@ -166,7 +170,7 @@ async fn negotiate(socket: &UdpSocket) -> io::Result<u32> {
 }
 
 /// Confirms the ID until the server's KCP engine answers, which it does only once the server
-/// has opened the session. Returns the answer: it may carry the server's first data, so the
+/// has accepted the session. Returns the answer: it may carry the server's first data, so the
 /// stream must receive it.
 async fn confirm(socket: &UdpSocket, conv: u32, config: &KcpConfig) -> io::Result<Bytes> {
     let window = config.core.rcv_wnd;

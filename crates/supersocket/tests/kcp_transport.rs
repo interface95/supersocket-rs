@@ -355,6 +355,139 @@ async fn active_sessions_survive_connection_limits_and_draining() {
     wait_for_port(addr).await;
 }
 
+/// Forwards datagrams between clients and `server`, delaying each one by `delay`. The server sees
+/// one relay address per client.
+async fn delaying_relay(server: SocketAddr, delay: Duration) -> SocketAddr {
+    use std::{collections::HashMap, sync::Arc};
+
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let address = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut upstreams = HashMap::new();
+        let mut buffer = vec![0; 65_536];
+        loop {
+            // A client that has closed its socket can make a receive fail.
+            let Ok((len, client)) = front.recv_from(&mut buffer).await else {
+                continue;
+            };
+
+            let upstream = upstreams
+                .entry(client)
+                .or_insert_with(|| {
+                    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    upstream.set_nonblocking(true).unwrap();
+                    let upstream = Arc::new(UdpSocket::from_std(upstream).unwrap());
+                    tokio::spawn(answer_through(
+                        upstream.clone(),
+                        front.clone(),
+                        client,
+                        delay,
+                    ));
+                    upstream
+                })
+                .clone();
+            let datagram = buffer[..len].to_vec();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = upstream.send_to(&datagram, server).await;
+            });
+        }
+    });
+    address
+}
+
+/// Returns what the server sends to `upstream` to `client` through `front`, after `delay`.
+async fn answer_through(
+    upstream: std::sync::Arc<UdpSocket>,
+    front: std::sync::Arc<UdpSocket>,
+    client: SocketAddr,
+    delay: Duration,
+) {
+    let mut buffer = vec![0; 65_536];
+    loop {
+        let Ok(len) = upstream.recv(&mut buffer).await else {
+            continue;
+        };
+
+        let datagram = buffer[..len].to_vec();
+        let front = front.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = front.send_to(&datagram, client).await;
+        });
+    }
+}
+
+/// While the server is at its connection limit, clients wait for their sessions and some give up.
+/// Once a slot frees, their routes must not become sessions: `on_connected` would run for clients
+/// that are gone, and each such session would hold a slot until its keep-alive expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_that_gave_up_do_not_become_sessions_later() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use supersocket::CloseReason;
+
+    let config = KcpConfig::default()
+        .handshake(KcpHandshake::SuperSocket)
+        .handshake_timeout(Duration::from_millis(800));
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
+    let address = listener.local_addr();
+    let started = Arc::new(AtomicUsize::new(0));
+    let sessions = started.clone();
+    let server = Server::builder(LineFilter::default)
+        .listener(listener)
+        .configure(|options| options.max_connections = Some(1))
+        .on_connected(move |_| {
+            sessions.fetch_add(1, Ordering::SeqCst);
+            async {}
+        })
+        .on_package(async |session, package| {
+            if package.text == "quit" {
+                session.close(CloseReason::LocalClosed);
+            }
+
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+    // Over localhost the clients would confirm too quickly to wait in the backlog.
+    let relay = delaying_relay(address, Duration::from_millis(20)).await;
+    let clients = EasyClient::builder(LineFilter::default).transport(KcpConnector::new(config));
+
+    // One client gets the slot and the listener accepts one more, whose session waits for it.
+    // The others confirm their IDs until they give up.
+    let attempts = futures_util::future::join_all((0..6).map(|_| clients.connect(relay))).await;
+    let mut connected: Vec<_> = attempts.into_iter().filter_map(Result::ok).collect();
+    assert!(
+        !connected.is_empty() && connected.len() < 6,
+        "{}",
+        connected.len()
+    );
+
+    // The confirmations that the others sent before they gave up may still be in the relay. Let
+    // them arrive, since any client heard from after its check starts counts as there. Then free
+    // the slot, and again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for client in &mut connected {
+        client.send("quit\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(started.load(Ordering::SeqCst), connected.len());
+    let late = timeout(WAIT, clients.connect(relay))
+        .await
+        .unwrap()
+        .expect("a new client could not connect");
+    late.send("quit\r\n").await.unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), connected.len() + 1);
+}
+
 async fn wait_for_port(addr: SocketAddr) {
     timeout(WAIT, async {
         loop {

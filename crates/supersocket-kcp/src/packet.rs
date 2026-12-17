@@ -53,8 +53,8 @@ pub(crate) struct Segments {
     /// A window size (WINS), which a KCP engine sends in answer to a window probe.
     pub(crate) window_size: bool,
     /// Nothing but window probes. A SuperSocket listener sends these to a client before the
-    /// session exists, and an echo service at a forged address would return them.
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    /// session exists or while it checks that the client is still there, and an echo service at
+    /// the client's address would return them.
     pub(crate) only_probes: bool,
 }
 

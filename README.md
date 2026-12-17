@@ -1044,36 +1044,50 @@ server.shutdown().await;
   `.handshake(KcpHandshake::SuperSocket)` on both ends (or pass `-- supersocket` to both
   examples): the client retries a 24-byte Hello (`cmd = 0x80`, `conv = 0`) every 250 ms until the
   server assigns an ID, then repeats a KCP window size and window probe with that ID every 250 ms
-  until the server's KCP engine answers. So `connect()` returns only once the server has opened
-  the session, and fails with `TimedOut` if both steps together exceed `handshake_timeout`.
+  until the server's KCP engine answers, which takes one round trip more than the Hello. So
+  `connect()` returns once the server has accepted the session, and fails with `TimedOut` if both
+  steps together exceed `handshake_timeout`. A server at `max_connections` can hold one accepted
+  session until a slot frees, so its `on_connected` may run later.
 - **Source addresses**: In SuperSocket mode, Hellos wait in a queue bounded by
   `max_pending_connections`, and the server answers them only while it accepts. It derives each
   ID from the client's address and a per-listener key, like a TCP SYN cookie, and follows the
-  reply with a KCP window probe that it repeats once after half of `handshake_timeout` while it
-  accepts, so each Hello gets at most three 24-byte datagrams. It creates the session only when
-  the first data or a window size with that ID arrives from the same address within one to two
-  `handshake_timeout`s. A window probe opens nothing, so neither a forged source address nor a
-  UDP echo service at that address can open a session. The ID of a closed session is neither
-  accepted nor assigned again for two `handshake_timeout`s, so its late packets cannot reopen it.
-  Any KCP engine answers the server's probe with its window size, so clients of server-first
-  protocols need not send first. For the same reason, a KCP endpoint at a forged address that
-  opens a session for any first packet can still open one: authenticate clients or set
-  `idle_session_timeout` if that matters. Standard mode cannot verify source addresses: one
-  datagram with a forged source opens a session, which lasts until three keep-alive intervals
-  pass in silence. Neither mode authenticates peers or encrypts traffic.
+  reply with a KCP window probe that it repeats after a quarter, a half and three quarters of
+  `handshake_timeout` while it accepts, so each Hello gets at most five 24-byte datagrams. It
+  creates the session only when the first data or a window size with that ID arrives from the
+  same address within one to two `handshake_timeout`s. A window probe opens nothing, so neither a
+  forged source address nor a UDP echo service at that address can open a session. The ID of a
+  closed session is neither accepted nor assigned again for two `handshake_timeout`s, so its late
+  packets cannot reopen it. An address gets at most four IDs in each period of
+  `handshake_timeout`, including those of recently closed sessions: a client that reconnects more
+  often from a fixed local port waits for the next period and may time out. Any KCP engine
+  answers the server's probe with its window size, so clients of server-first protocols need not
+  send first. Such a client counts itself connected once it has the reply, though, so if its
+  engine misses every probe, its session never opens: let it send first or give it an application
+  timeout. For the same reason, a KCP endpoint at a forged address that opens a session for any
+  first packet can still open one: authenticate clients or set `idle_session_timeout` if that
+  matters. Standard mode cannot verify source addresses: one datagram with a forged source opens
+  a session, which lasts until three keep-alive intervals pass in silence. Neither mode
+  authenticates peers or encrypts traffic.
+- **Waiting sessions**: In SuperSocket mode, a client may give up while its session waits for the
+  server to accept it, for example at `max_connections`. The server accepts a session at once
+  only if it opened less than 100 ms earlier. It sends any other session a window probe and
+  accepts it once a datagram other than a window probe arrives for it: a waiting `KcpConnector`
+  repeats its confirmation every 250 ms, and any KCP engine answers the probe. The server repeats
+  the probe halfway and drops the session if none arrives within `handshake_timeout`. It checks
+  at most `max_pending_connections` sessions at a time and keeps answering Hellos meanwhile.
 - **Framing and shutdown**: Use matching application framing on both ends. The send queue batches
   writes while KCP handles segmentation, ordering, and retransmission. A completed `send` does
   not confirm peer delivery, so leave room for outstanding ACKs in `close_timeout`.
 - **Defaults and resilience**: `KcpConfig` defaults to `mtu(1400)`, `stream_mode(true)`,
   `window_size(32, 128)`, `handshake_timeout(5s)`, `keep_alive(30s)` (peers silent for three
   keep-alive intervals expire, 90 seconds by default), and `max_pending_connections(64)` (which
-  also bounds unanswered Hellos and probes to repeat), with `fast_mode()` for low-latency
-  retransmission. `start()` reports `ListenAddr::Other("kcp://...")`. A busy route can drop a
-  datagram before KCP acknowledges it (KCP retransmits automatically); transient UDP receive
-  errors back off up to `100 ms` without tearing down live streams, and active streams keep
-  draining after `stop_accepting()`. Datagrams from port 0 or from unspecified, multicast or
-  broadcast addresses are dropped, and a handshake reply that cannot be sent to one peer does not
-  disturb accepting others.
+  also bounds unanswered Hellos, probes to repeat and waiting sessions under check), with
+  `fast_mode()` for low-latency retransmission. `start()` reports
+  `ListenAddr::Other("kcp://...")`. A busy route can drop a datagram before KCP acknowledges it
+  (KCP retransmits automatically); transient UDP receive errors back off up to `100 ms` without
+  tearing down live streams, and active streams keep draining after `stop_accepting()`. Datagrams
+  from port 0 or from unspecified, multicast or broadcast addresses are dropped, and a handshake
+  reply that cannot be sent to one peer does not disturb accepting others.
 
 ### QUIC
 
