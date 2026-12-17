@@ -5,7 +5,7 @@ members = ["crates/*", "tools/*"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-preview.1"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -14,16 +14,16 @@ keywords = ["socket", "server", "tcp", "tokio", "protocol"]
 categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
-supersocket-proto = { path = "crates/supersocket-proto", version = "0.1.0" }
-supersocket-connection = { path = "crates/supersocket-connection", version = "0.1.0" }
-supersocket-client = { path = "crates/supersocket-client", version = "0.1.0" }
-supersocket-macros = { path = "crates/supersocket-macros", version = "0.1.0" }
-supersocket-server = { path = "crates/supersocket-server", version = "0.1.0" }
-supersocket-websocket = { path = "crates/supersocket-websocket", version = "0.1.0" }
-supersocket-udp = { path = "crates/supersocket-udp", version = "0.1.0" }
-supersocket-kcp = { path = "crates/supersocket-kcp", version = "0.1.0" }
-supersocket-quic = { path = "crates/supersocket-quic", version = "0.1.0" }
-supersocket-http = { path = "crates/supersocket-http", version = "0.1.0" }
+supersocket-proto = { path = "crates/supersocket-proto", version = "0.1.0-preview.1" }
+supersocket-connection = { path = "crates/supersocket-connection", version = "0.1.0-preview.1" }
+supersocket-client = { path = "crates/supersocket-client", version = "0.1.0-preview.1" }
+supersocket-macros = { path = "crates/supersocket-macros", version = "0.1.0-preview.1" }
+supersocket-server = { path = "crates/supersocket-server", version = "0.1.0-preview.1" }
+supersocket-websocket = { path = "crates/supersocket-websocket", version = "0.1.0-preview.1" }
+supersocket-udp = { path = "crates/supersocket-udp", version = "0.1.0-preview.1" }
+supersocket-kcp = { path = "crates/supersocket-kcp", version = "0.1.0-preview.1" }
+supersocket-quic = { path = "crates/supersocket-quic", version = "0.1.0-preview.1" }
+supersocket-http = { path = "crates/supersocket-http", version = "0.1.0-preview.1" }
 
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 awhile = { version = "0.9", default-features = false }

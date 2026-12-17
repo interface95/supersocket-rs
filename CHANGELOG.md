@@ -5,7 +5,9 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 ## [Unreleased]
 
-The first release.
+## [0.1.0-preview.1] - 2026-12-17
+
+The first preview release on crates.io. The API may still change between previews.
 
 ### Server (`supersocket-server`, `supersocket-proto`, `supersocket-connection`)
 

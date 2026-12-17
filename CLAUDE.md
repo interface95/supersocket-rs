@@ -14,7 +14,7 @@ once the merge is confirmed and the worktree is clean.
 
 supersocket-rs: a socket server framework on tokio that follows the architecture of .NET
 SuperSocket (pipeline filters cut bytes into packages → packages are handled per session →
-commands, middleware, TLS, WebSocket on top). Early development, not on crates.io.
+commands, middleware, TLS, WebSocket on top). Preview releases (`0.1.0-preview.N`) are on crates.io.
 MSRV is Rust 1.85, edition 2024.
 
 ## Commands

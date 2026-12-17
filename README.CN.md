@@ -25,7 +25,7 @@ async fn main() -> Result<(), supersocket::Error> {
 }
 ```
 
-> **状态：** 早期开发阶段，尚未发布到 crates.io，API 仍可能调整。需要 Rust 1.85 及以上版本（edition 2024），工作区在 `[workspace.lints.rust]` 中启用 `unsafe_code = "forbid"`。
+> **状态：** 预览阶段，预览版已发布到 crates.io，各预览版之间 API 仍可能调整。需要 Rust 1.85 及以上版本（edition 2024），工作区在 `[workspace.lints.rust]` 中启用 `unsafe_code = "forbid"`。
 
 ## 目录
 
@@ -105,13 +105,15 @@ async fn main() -> Result<(), supersocket::Error> {
 
 ### 安装依赖
 
-在发布到 crates.io 之前，直接通过 Git 依赖仓库：
+目前只有预览版。Cargo 不会自动选择预发布版本，需要写明预览版号：
 
 ```toml
 [dependencies]
-supersocket = { git = "https://github.com/interface95/supersocket-rs" }
+supersocket = "0.1.0-preview.1"
 # 按需启用可选 feature，例如：
-# supersocket = { git = "https://github.com/interface95/supersocket-rs", features = ["tls", "websocket", "config"] }
+# supersocket = { version = "0.1.0-preview.1", features = ["tls", "websocket", "config"] }
+# 或者直接使用 main 分支的最新代码：
+# supersocket = { git = "https://github.com/interface95/supersocket-rs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -977,7 +977,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supersocket"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "futures-util",
  "inventory",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-bench"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "serde_json",
  "socket2",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-client"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "bytes",
  "supersocket-connection",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-connection"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "async-compression",
  "bytes",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-http"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "bytes",
  "memchr",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-kcp"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "bytes",
  "kcp-core",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-macros"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-proto"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "bytes",
  "memchr",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-quic"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "quinn",
  "rcgen",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-server"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "awhile",
  "bytes",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-udp"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "bytes",
  "supersocket-connection",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "supersocket-websocket"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "bytes",
  "flate2",

@@ -5,6 +5,10 @@ All crates in `crates/` share one version (`workspace.package.version` in the ro
 `.github/workflows/release.yml` publishes them when a `v*` tag is pushed;
 `scripts/publish.py` does the work and can also be run locally.
 
+Until the API settles, releases are previews: `0.1.0-preview.1`, `0.1.0-preview.2`, … with
+tags `v0.1.0-preview.1` and so on. Cargo only picks a pre-release when it is named
+explicitly, so users write `supersocket = "0.1.0-preview.1"`.
+
 ## Steps
 
 1. Raise the version in the root `Cargo.toml`: `workspace.package.version` and the
