@@ -1043,18 +1043,30 @@ server.shutdown().await;
   when you need to confirm reachability. For .NET SuperSocket.Kcp interoperability, set
   `.handshake(KcpHandshake::SuperSocket)` on both ends (or pass `-- supersocket` to both
   examples): the client retries a 24-byte Hello (`cmd = 0x80`, `conv = 0`) every 250 ms until the
-  server assigns an ID or `handshake_timeout` expires. Neither mode authenticates peers or
-  encrypts traffic.
+  server assigns an ID or `handshake_timeout` expires.
+- **Source addresses**: In SuperSocket mode the server answers Hellos only while it accepts. It
+  derives each ID from the client's address and a per-listener key, like a TCP SYN cookie, so
+  unanswered Hellos hold no state, and follows the reply with a KCP window probe (repeated once
+  after half of `handshake_timeout`). It creates the session only when a packet with that ID
+  arrives from the same address within one to two `handshake_timeout`s, so a forged source
+  address cannot open a session. `KcpConnector` confirms with a window probe right after the
+  Hello, and any KCP engine answers the server's probe, so server-first protocols work too.
+  Standard mode cannot verify source addresses: one datagram with a forged source opens a
+  session, which lasts until three keep-alive intervals pass in silence. Neither mode
+  authenticates peers or encrypts traffic.
 - **Framing and shutdown**: Use matching application framing on both ends. The send queue batches
   writes while KCP handles segmentation, ordering, and retransmission. A completed `send` does
   not confirm peer delivery, so leave room for outstanding ACKs in `close_timeout`.
 - **Defaults and resilience**: `KcpConfig` defaults to `mtu(1400)`, `stream_mode(true)`,
   `window_size(32, 128)`, `handshake_timeout(5s)`, `keep_alive(30s)` (peers silent for three
-  keep-alive intervals expire, 90 seconds by default), and `max_pending_connections(64)`, with
-  `fast_mode()` for low-latency retransmission. `start()` reports
-  `ListenAddr::Other("kcp://...")`. A busy route can drop a datagram before KCP acknowledges it
-  (KCP retransmits automatically); transient UDP receive errors back off up to `100 ms` without
-  tearing down live streams, and active streams keep draining after `stop_accepting()`.
+  keep-alive intervals expire, 90 seconds by default), and `max_pending_connections(64)` (which
+  also bounds unanswered Hellos and probes to repeat), with `fast_mode()` for low-latency
+  retransmission. `start()` reports `ListenAddr::Other("kcp://...")`. A busy route can drop a
+  datagram before KCP acknowledges it (KCP retransmits automatically); transient UDP receive
+  errors back off up to `100 ms` without tearing down live streams, and active streams keep
+  draining after `stop_accepting()`. Datagrams from port 0 or from unspecified, multicast or
+  broadcast addresses are dropped, and a handshake reply that cannot be sent to one peer does not
+  disturb accepting others.
 
 ### QUIC
 

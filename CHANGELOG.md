@@ -5,6 +5,19 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 ## [Unreleased]
 
+### KCP (`supersocket-kcp`, feature `kcp`)
+
+- In SuperSocket mode the listener derives each conversation ID from the client's address and
+  a per-listener key, follows the hello reply with a KCP window probe that it repeats once, and
+  creates the session only after a packet with that ID arrives from the same address. A hello
+  from a forged address no longer opens a session, and unanswered hellos hold no state.
+  `KcpConnector` confirms the ID with a window probe right after the hello; other clients
+  confirm it when their KCP engine answers the server's probe or when they send data. Standard
+  KCP still cannot verify source addresses, and neither mode authenticates or encrypts.
+- A handshake reply that cannot be sent to one peer no longer fails `accept` and pauses
+  accepting for 100 ms. Datagrams from port 0 or from unspecified, multicast or broadcast
+  addresses are dropped.
+
 ## [0.1.0-preview.1] - 2026-12-17
 
 The first preview release on crates.io. The API may still change between previews.

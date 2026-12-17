@@ -55,7 +55,7 @@ impl Link {
                     continue;
                 }
                 let packet = &buffer[..n];
-                if crate::packet::inspect(packet, *window).is_some_and(|(id, _)| id == *conv) {
+                if crate::packet::inspect(packet, *window).is_some_and(|s| s.conv == *conv) {
                     return Ok(Bytes::copy_from_slice(packet));
                 }
             },

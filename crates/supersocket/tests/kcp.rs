@@ -11,7 +11,12 @@ use supersocket::{
     prelude::*,
     server::ListenerFactory,
 };
-use tokio::{io::AsyncReadExt, net::UdpSocket, sync::mpsc, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    net::UdpSocket,
+    sync::mpsc,
+    time::{Instant, timeout},
+};
 
 const LOCAL: &str = "127.0.0.1:0";
 
@@ -31,6 +36,39 @@ fn push(conv: u32, sn: u32, data: &[u8]) -> Vec<u8> {
     packet[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
     packet.extend_from_slice(data);
     packet
+}
+
+/// A segment without data, such as a window probe (83) or a window size (84).
+fn control(conv: u32, cmd: u8) -> [u8; 24] {
+    let mut packet = [0; 24];
+    packet[..4].copy_from_slice(&conv.to_le_bytes());
+    packet[4] = cmd;
+    packet[6..8].copy_from_slice(&128u16.to_le_bytes());
+    packet
+}
+
+fn window_probe(conv: u32) -> [u8; 24] {
+    control(conv, 83)
+}
+
+async fn receive(socket: &UdpSocket) -> Vec<u8> {
+    let mut packet = [0; 2048];
+    let len = timeout(WAIT, socket.recv(&mut packet))
+        .await
+        .expect("missing datagram")
+        .unwrap();
+    packet[..len].to_vec()
+}
+
+/// The reply to a hello: the assigned conversation, then a window probe that uses it.
+async fn receive_reply(socket: &UdpSocket) -> u32 {
+    let reply = receive(socket).await;
+    let conv = u32::from_le_bytes(reply[..4].try_into().unwrap());
+
+    assert_ne!(conv, 0);
+    assert_eq!(reply, hello(conv));
+    assert_eq!(receive(socket).await, window_probe(conv));
+    conv
 }
 
 async fn expect_no_session(listener: &mut KcpListener) {
@@ -147,28 +185,22 @@ async fn supersocket_requires_hello_and_replies_to_retries_with_the_same_convers
     client.send(&hello(7)).await.unwrap();
     expect_no_session(&mut listener).await;
 
-    client.send(&hello(0)).await.unwrap();
-    let mut stream = accept_stream(&mut listener).await;
-    let mut reply = [0; 64];
-    let len = timeout(WAIT, client.recv(&mut reply))
-        .await
-        .unwrap()
-        .unwrap();
-    let conv = u32::from_le_bytes(reply[..4].try_into().unwrap());
+    // The listener replies while it accepts, but a hello alone opens no session.
+    let mut accepting = Box::pin(accept_stream(&mut listener));
+    let replies = async {
+        client.send(&hello(0)).await.unwrap();
+        let conv = receive_reply(&client).await;
+        client.send(&hello(0)).await.unwrap();
+        (conv, receive_reply(&client).await)
+    };
+    let (conv, retried) = tokio::select! {
+        _ = &mut accepting => panic!("a hello opened a session"),
+        conv = replies => conv,
+    };
 
-    assert_ne!(conv, 0);
-    assert_eq!(&reply[..len], &hello(conv));
-
-    client.send(&hello(0)).await.unwrap();
-    let len = timeout(WAIT, client.recv(&mut reply))
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(&reply[..len], &hello(conv));
-    expect_no_session(&mut listener).await;
-
+    assert_eq!(retried, conv);
     client.send(&push(conv, 0, b"ready")).await.unwrap();
+    let mut stream = accepting.await;
     let mut bytes = [0; 5];
     timeout(WAIT, stream.read_exact(&mut bytes))
         .await
@@ -176,6 +208,113 @@ async fn supersocket_requires_hello_and_replies_to_retries_with_the_same_convers
         .unwrap();
 
     assert_eq!(&bytes, b"ready");
+}
+
+#[tokio::test]
+async fn only_the_assigned_conversation_from_the_same_address_opens_a_session() {
+    let config = KcpConfig::default().handshake(KcpHandshake::SuperSocket);
+    let mut listener = KcpListener::bind(LOCAL.parse().unwrap(), config).unwrap();
+    let client = UdpSocket::bind(LOCAL).await.unwrap();
+    client.connect(listener.local_addr()).await.unwrap();
+    let mut accepting = Box::pin(accept_stream(&mut listener));
+
+    client.send(&hello(0)).await.unwrap();
+    let conv = tokio::select! {
+        _ = &mut accepting => panic!("a hello opened a session"),
+        conv = receive_reply(&client) => conv,
+    };
+    client.send(&push(conv ^ 1, 0, b"wrong")).await.unwrap();
+
+    // The listener routes datagrams in order, so this reply follows the wrong conversation.
+    client.send(&hello(0)).await.unwrap();
+    let retried = tokio::select! {
+        _ = &mut accepting => panic!("a wrong conversation opened a session"),
+        conv = receive_reply(&client) => conv,
+    };
+
+    assert_eq!(retried, conv);
+    client.send(&push(conv, 0, b"ready")).await.unwrap();
+    let mut stream = accepting.await;
+    let mut bytes = [0; 5];
+    timeout(WAIT, stream.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(&bytes, b"ready");
+    expect_no_session(&mut listener).await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_hello_gets_no_session_and_only_two_probes() {
+    let handshake_timeout = Duration::from_millis(200);
+    let config = KcpConfig::default()
+        .handshake(KcpHandshake::SuperSocket)
+        .handshake_timeout(handshake_timeout);
+    let mut listener = KcpListener::bind(LOCAL.parse().unwrap(), config).unwrap();
+
+    // Stands in for the owner of a forged source address: it never uses the reply.
+    let victim = UdpSocket::bind(LOCAL).await.unwrap();
+    victim.connect(listener.local_addr()).await.unwrap();
+
+    victim.send(&hello(0)).await.unwrap();
+    let observed = async {
+        let conv = receive_reply(&victim).await;
+        let replied = Instant::now();
+        assert_eq!(receive(&victim).await, window_probe(conv));
+        let retransmitted = replied.elapsed();
+        let mut packet = [0; 64];
+        let more = timeout(handshake_timeout * 5, victim.recv(&mut packet)).await;
+        (retransmitted, more)
+    };
+    let (retransmitted, more) = tokio::select! {
+        _ = listener.accept() => panic!("an unconfirmed hello opened a session"),
+        observed = observed => observed,
+    };
+
+    assert!(retransmitted >= handshake_timeout / 4, "{retransmitted:?}");
+    assert!(more.is_err(), "unexpected datagram: {more:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_first_peer_that_answers_only_the_second_probe_is_greeted() {
+    let config = KcpConfig::default()
+        .handshake(KcpHandshake::SuperSocket)
+        .handshake_timeout(Duration::from_millis(400));
+    let listener = KcpListener::bind(LOCAL.parse().unwrap(), config).unwrap();
+    let address = listener.local_addr();
+    let server = Server::builder(LineFilter::default)
+        .listener(listener)
+        .on_connected(async |session| {
+            let _ = session.send("welcome\r\n").await;
+        })
+        .build()
+        .unwrap();
+    server.start().unwrap();
+
+    // A third-party client with a server-first protocol: it sends nothing until it is
+    // greeted, and it misses the first window probe.
+    let client = UdpSocket::bind(LOCAL).await.unwrap();
+    client.connect(address).await.unwrap();
+
+    client.send(&hello(0)).await.unwrap();
+    let conv = receive_reply(&client).await;
+    assert_eq!(receive(&client).await, window_probe(conv));
+    client.send(&control(conv, 84)).await.unwrap();
+    let greeting = receive(&client).await;
+
+    assert_eq!(greeting[..4], conv.to_le_bytes());
+    assert_eq!(greeting[4], 81);
+    assert_eq!(greeting[12..16], [0; 4]);
+    assert_eq!(&greeting[24..], b"welcome\r\n");
+    assert_eq!(server.info().session_count(), 1);
+
+    // Acknowledge the greeting so that closing the session does not wait for it.
+    let mut ack = control(conv, 82);
+    ack[8..12].copy_from_slice(&greeting[8..12]);
+    ack[16..20].copy_from_slice(&1u32.to_le_bytes());
+    client.send(&ack).await.unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap();
 }
 
 #[tokio::test]

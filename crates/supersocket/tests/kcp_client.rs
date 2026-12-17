@@ -32,6 +32,22 @@ async fn receive_hello(socket: &UdpSocket) -> SocketAddr {
     sender
 }
 
+/// In SuperSocket mode the client confirms the assigned conversation with a window probe.
+async fn receive_window_probe(socket: &UdpSocket, client: &EasyClient<TextPackage>) {
+    let mut packet = [0; 64];
+    let (length, sender) = timeout(WAIT, socket.recv_from(&mut packet))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut probe = [0; 24];
+    probe[..4].copy_from_slice(&CONV.to_le_bytes());
+    probe[4] = 83; // WASK
+    probe[6..8].copy_from_slice(&128u16.to_le_bytes());
+
+    assert_eq!(Some(sender), client.local_addr());
+    assert_eq!(&packet[..length], probe);
+}
+
 async fn check_first_packet(socket: &UdpSocket, client: EasyClient<TextPackage>) {
     client.send("hello\r\n").await.unwrap();
 
@@ -96,6 +112,7 @@ async fn hello_retries_and_uses_only_the_peers_valid_response() {
     .await
     .expect("missing Hello retry");
 
+    receive_window_probe(&socket, &client).await;
     check_first_packet(&socket, client).await;
 }
 

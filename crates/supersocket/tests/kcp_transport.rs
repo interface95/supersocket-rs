@@ -135,26 +135,68 @@ async fn a_queued_hello_does_not_succeed_before_acceptance() {
             .await
             .is_err()
     );
-    assert!(
-        timeout(Duration::from_millis(40), listener.accept())
-            .await
-            .is_err()
+
+    // The hello has expired by now, so accepting does not answer it either.
+    let (accepted, replied) = tokio::join!(
+        timeout(Duration::from_millis(40), listener.accept()),
+        timeout(Duration::from_millis(40), peer.recv(&mut response)),
     );
+    assert!(accepted.is_err());
+    assert!(replied.is_err());
 
     peer.send(&hello).await.unwrap();
-    let (_stream, _) = timeout(WAIT, listener.accept())
-        .await
-        .unwrap()
-        .unwrap()
+    let confirming = async {
+        assert_eq!(
+            timeout(WAIT, peer.recv(&mut response))
+                .await
+                .unwrap()
+                .unwrap(),
+            24
+        );
+        assert_ne!(&response[..4], &[0; 4]);
+
+        // A window probe that uses the assigned conversation follows the reply.
+        let mut probe = [0; 24];
+        assert_eq!(
+            timeout(WAIT, peer.recv(&mut probe)).await.unwrap().unwrap(),
+            24
+        );
+        assert_eq!(probe[..4], response[..4]);
+        assert_eq!(probe[4], 83);
+
+        // The session opens only when the peer answers with the same conversation.
+        probe[4] = 84;
+        peer.send(&probe).await.unwrap();
+    };
+    let (accepted, ()) = tokio::join!(timeout(WAIT, listener.accept()), confirming);
+    let (_stream, info) = accepted.unwrap().unwrap().unwrap();
+    assert_eq!(info.remote_addr(), peer.local_addr().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supersocket_server_can_greet_a_client_that_has_not_sent_anything() {
+    let config = KcpConfig::default().handshake(KcpHandshake::SuperSocket);
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
+    let addr = listener.local_addr();
+    let server = Server::builder(LineFilter::default)
+        .listener(listener)
+        .on_connected(async |session| {
+            let _ = session.send("welcome\r\n").await;
+        })
+        .build()
         .unwrap();
-    assert_eq!(
-        timeout(WAIT, peer.recv(&mut response))
-            .await
-            .unwrap()
-            .unwrap(),
-        24
-    );
-    assert_ne!(&response[..4], &[0; 4]);
+    server.start().unwrap();
+
+    let mut client = EasyClient::builder(LineFilter::default)
+        .transport(KcpConnector::new(config))
+        .connect(addr)
+        .await
+        .unwrap();
+
+    receive(&mut client, "welcome").await;
+    assert_eq!(server.info().session_count(), 1);
+    timeout(WAIT, server.shutdown()).await.unwrap();
+    timeout(WAIT, client.close()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

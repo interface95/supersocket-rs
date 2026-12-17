@@ -12,7 +12,7 @@ use tokio::{
 
 use crate::{
     KcpConfig, KcpHandshake,
-    packet::{hello, parse_hello},
+    packet::{hello, parse_hello, window_probe},
     stream::KcpStream,
 };
 
@@ -20,7 +20,8 @@ use crate::{
 ///
 /// In standard mode, connecting creates a local UDP socket without waiting for the peer.
 /// The server first sees the connection when the client sends data. In SuperSocket mode,
-/// connecting waits for the peer to assign a conversation ID.
+/// connecting waits for the peer to assign a conversation ID, then sends a KCP window probe
+/// with it, so that the server opens the session before either side sends data.
 #[derive(Debug, Clone, Default)]
 pub struct KcpConnector {
     config: KcpConfig,
@@ -64,9 +65,16 @@ impl KcpConnector {
         let local = socket.local_addr()?;
         let conv = match self.config.handshake {
             KcpHandshake::Standard => self.conv.unwrap_or_else(kcp_core::random_conv_id),
-            KcpHandshake::SuperSocket => timeout(budget, negotiate(&socket))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "KCP Hello timed out"))??,
+            KcpHandshake::SuperSocket => {
+                let conv = timeout(budget, negotiate(&socket)).await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "KCP Hello timed out")
+                })??;
+                // The server opens the session only when the ID comes back from this address.
+                socket
+                    .send(&window_probe(conv, self.config.core.rcv_wnd))
+                    .await?;
+                conv
+            }
         };
 
         let stream = KcpStream::client(socket, conv, &self.config);

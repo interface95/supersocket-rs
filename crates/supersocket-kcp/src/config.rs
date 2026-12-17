@@ -3,14 +3,21 @@ use std::{io, time::Duration};
 use kcp_core::{KcpCoreConfig, NodeDelayConfig};
 
 /// How the peers agree on the KCP conversation identifier (`conv`).
+///
+/// Neither handshake authenticates peers or encrypts data.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum KcpHandshake {
     /// The client chooses a nonzero identifier. The first KCP data segment opens the
     /// server session. Connecting locally does not establish that the peer is reachable.
+    /// The server cannot verify source addresses: a single datagram with a forged source
+    /// opens a session, which lasts until three keep-alive intervals pass in silence.
     #[default]
     Standard,
     /// Exchange a 24-byte hello (command 0x80) with the .NET SuperSocket.Kcp transport.
-    /// The server assigns the identifier before either side sends application data.
+    /// The server assigns the identifier before either side sends application data. It
+    /// derives the identifier from the client's address, follows the hello reply with a KCP
+    /// window probe, and opens the session only when a packet with that identifier arrives
+    /// from the same address, so a forged source address cannot open one.
     SuperSocket,
 }
 
@@ -75,6 +82,10 @@ impl KcpConfig {
     }
 
     /// Limit the time to negotiate a hello or wait in the listener backlog. Default: 5 seconds.
+    ///
+    /// In SuperSocket mode the listener answers a hello only within this time, repeats its
+    /// window probe once after half of it, and accepts the assigned identifier for one to two
+    /// timeouts. A session that the client has opened that way does not expire in the backlog.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self
@@ -87,7 +98,10 @@ impl KcpConfig {
         self
     }
 
-    /// Bound the number of sessions waiting for the server to accept. Default: 64.
+    /// Bound the number of sessions waiting for the server to accept. Default: 64. In
+    /// SuperSocket mode the same limit applies to unanswered hellos and to window probes that
+    /// may be repeated. Past the limit, new sessions and hellos are dropped like lost
+    /// datagrams and the oldest probe is forgotten. Clients retry.
     pub fn max_pending_connections(mut self, limit: usize) -> Self {
         self.max_pending_connections = limit;
         self
