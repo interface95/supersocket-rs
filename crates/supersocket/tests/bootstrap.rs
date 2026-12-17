@@ -2,7 +2,13 @@
 
 mod common;
 
-use std::{fs, net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    net::TcpListener,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::{Client, WAIT, next_reason};
 use supersocket::{
@@ -11,7 +17,8 @@ use supersocket::{
     ServerOptions, ServerStatus, TextPackage,
 };
 use tokio::{
-    sync::{Barrier, Notify, mpsc},
+    sync::{Barrier, Notify, mpsc, oneshot},
+    task::JoinHandle,
     time::timeout,
 };
 
@@ -77,6 +84,48 @@ async fn wait_until(ready: impl Fn() -> bool) {
     })
     .await
     .unwrap();
+}
+
+/// Peers that keep exchanging lines with their sessions, so that no session goes idle while the
+/// test waits for something else. How long an update or a reload takes depends on the disk and on
+/// the load of the machine, and that must not decide whether a session times out.
+///
+/// The exchanges run on a task of their own: an update blocks the thread that awaits it while it
+/// replaces the file.
+struct Active {
+    done: oneshot::Sender<()>,
+    task: JoinHandle<(Vec<Client>, Instant)>,
+}
+
+fn keep_active(mut peers: Vec<Client>) -> Active {
+    let (done, mut stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        loop {
+            let began = Instant::now();
+            for peer in &mut peers {
+                peer.send("active\r\n").await;
+                assert_eq!(peer.line().await, "active");
+            }
+
+            // A test that fails drops the sender, which ends the task as well.
+            tokio::select! {
+                biased;
+                _ = &mut stopped => return (peers, began),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    });
+
+    Active { done, task }
+}
+
+impl Active {
+    /// Ends the exchanges and returns the peers with the time at which the last exchange began.
+    /// Every session has been active since then.
+    async fn stop(self) -> (Vec<Client>, Instant) {
+        let _ = self.done.send(());
+        self.task.await.unwrap()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -434,6 +483,10 @@ async fn existing_sessions_follow_idle_timeout_changes_across_updates_and_reload
     original.send("first\r\n").await;
     assert_eq!(original.line().await, "first");
 
+    // The timeout applies to a session from the moment the first update is committed until the
+    // second one is. The sessions are kept active for that long, however slow the updates are,
+    // so that only a timeout that outlives its removal can close them.
+    let active = keep_active(vec![original]);
     let second = host
         .update("first", |config| {
             config.options.idle_session_timeout = Some(Duration::from_millis(300));
@@ -445,29 +498,41 @@ async fn existing_sessions_follow_idle_timeout_changes_across_updates_and_reload
     newer.send("second\r\n").await;
     assert_eq!(newer.line().await, "second");
 
+    let (mut peers, _) = active.stop().await;
+    peers.push(newer);
+    let active = keep_active(peers);
     host.update("first", |config| config.options.idle_session_timeout = None)
         .await
         .unwrap();
+    let (mut peers, _) = active.stop().await;
+
+    // Both sessions now stay idle for longer than the timeout that was removed.
     assert!(
         timeout(Duration::from_millis(450), reasons.recv())
             .await
             .is_err()
     );
 
-    for peer in [&mut original, &mut newer] {
+    for peer in &mut peers {
         peer.send("alive\r\n").await;
         assert_eq!(peer.line().await, "alive");
     }
 
     let reloaded = format!(
-        "{SINGLE}idle_session_timeout = \"60ms\"\nclear_idle_session_interval = \"10ms\"\n"
+        "{SINGLE}idle_session_timeout = \"300ms\"\nclear_idle_session_interval = \"10ms\"\n"
     );
     fs::write(&file.0, reloaded).unwrap();
+    let active = keep_active(peers);
     host.reload().await.unwrap();
+    let (mut peers, active_since) = active.stop().await;
 
-    for peer in [&mut original, &mut newer] {
+    // The sessions were active until the reload was done, so however long the reload took, they
+    // are closed no sooner than the reloaded timeout after that. A session records its activity
+    // in whole milliseconds, which is the one allowed for here.
+    for peer in &mut peers {
         peer.expect_closed().await;
         assert_eq!(next_reason(&mut reasons).await, CloseReason::Timeout);
+        assert!(active_since.elapsed() + Duration::from_millis(1) >= Duration::from_millis(300));
     }
 
     host.shutdown().await;
