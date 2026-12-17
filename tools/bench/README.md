@@ -828,7 +828,8 @@ investigation the probes cost about 2% of echoes and made stalls more frequent.
 
 On Linux, put the release binaries under a directory in `/var/tmp`, keeping the paths
 `target/release/examples/bench_pipeline` and `target/release/pipeline`. Run the driver as root.
-It runs both programs as `nobody` at nice 10. Pass the result directory it prints to the analyzer.
+It runs both programs as `nobody` at nice 10 and stops both when it is interrupted. Pass the
+result directory it prints to the analyzer.
 
 ```sh
 STALL_GROUPS="default gqi31 off" ROUNDS=3 bash tools/bench/bench_stall.sh /var/tmp/run
@@ -841,6 +842,10 @@ default interval of 8, `gqi31` sets 31, `snapshot` copies the session list befor
 probes. The defaults are `SERVER_CPUS=2-7`, `CLIENT_CPUS=8-15,24-31`, `PORT=24040`, `ROUNDS=18`
 and `BUDGET_SECONDS=2280`.
 For traces collected by hand, pass `--workers N` if the dedicated pool had other than six workers.
+
+The analyzer rejects a round in which a request failed or timed out or a measured connection
+missed a broadcast. It reports refused deliveries without rejecting the round, because a
+broadcast also goes to churn connections that may be closing.
 
 ## Isolated Rust optimization experiments
 

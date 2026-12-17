@@ -116,13 +116,19 @@ def describe(server, client, a, b, worker_count=6):
 def analyze(path, groups, worker_count=6):
     data = json.loads(path.read_text())
     case = path.stem.rsplit("-r", 1)[0]
-    for key in ("local", "remote", "broadcast", "churn"):
-        if data[key]["errors"] or data[key]["timeouts"]:
-            raise ValueError(f"{key} errors or timeouts")
     broadcast = data["broadcast"]
     local = data["local"]
+    # A refused delivery met a full send buffer or a closing session, such as one opened by churn.
+    # Report it. Every measured connection must still receive every broadcast.
+    refused = broadcast.get("refused", 0)
+    for key in ("local", "remote", "broadcast", "churn"):
+        errors = data[key]["errors"] - (refused if key == "broadcast" else 0)
+        if errors or data[key]["timeouts"]:
+            raise ValueError(f"{key} errors or timeouts")
     if broadcast["count"] != broadcast["bursts"] * data["config"]["connections"]:
         raise ValueError("incomplete broadcast count")
+    if refused:
+        print(path.stem, "refused broadcast deliveries", refused)
     # A high local max also catches stalls in the no-broadcast arm.
     outlier = local["max_us"] >= 35000
     qps = local["count"] / data["seconds"]

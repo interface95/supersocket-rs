@@ -53,6 +53,42 @@ class VerdictTest(unittest.TestCase):
             self.assertIn("all server workers", output.getvalue())
             self.assertIn("missing Linux scheduling data", output.getvalue())
 
+    def test_refused_deliveries_are_reported_but_missing_ones_fail(self):
+        def run(directory):
+            output = io.StringIO()
+            with patch("sys.argv", ["analyze_stall.py", directory]), contextlib.redirect_stdout(output):
+                try:
+                    main()
+                except SystemExit as error:
+                    return error.code, output.getvalue()
+
+            return 0, output.getvalue()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "off-r1.json"
+            data = {key: {"errors": 0, "timeouts": 0}
+                    for key in ("local", "remote", "broadcast", "churn")}
+            data["local"].update(count=100, max_us=1000)
+            data["broadcast"].update(count=4, bursts=2, errors=1, refused=1)
+            data.update(seconds=2, config={"connections": 2})
+            path.write_text(json.dumps(data))
+            code, output = run(directory)
+            self.assertEqual(code, 0)
+            self.assertIn("off-r1 refused broadcast deliveries 1", output)
+            self.assertIn("off slow rounds (local max ≥35ms) 0/1", output)
+
+            data["broadcast"].update(count=3)
+            path.write_text(json.dumps(data))
+            code, output = run(directory)
+            self.assertEqual(code, 1)
+            self.assertIn("incomplete broadcast count", output)
+
+            data["broadcast"].update(count=4, errors=2)
+            path.write_text(json.dumps(data))
+            code, output = run(directory)
+            self.assertEqual(code, 1)
+            self.assertIn("broadcast errors or timeouts", output)
+
     def test_linux_wait_and_context_switches(self):
         trace = Trace([
             "STALL cpu 100 42 ss-2 5000000 2000000 10 3 6",

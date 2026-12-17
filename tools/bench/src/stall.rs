@@ -73,14 +73,15 @@ pub(crate) fn observe() {
 fn sample() {
     use std::fs;
 
+    let mut supported = false;
     loop {
-        let Ok(tasks) = fs::read_dir("/proc/self/task") else {
-            eprintln!("STALL no-schedstat {}", now());
-            return;
-        };
-
+        // A failed read_dir yields no tasks, like a kernel without schedstat.
+        let tasks = fs::read_dir("/proc/self/task")
+            .into_iter()
+            .flatten()
+            .flatten();
         let mut sampled = false;
-        for task in tasks.flatten() {
+        for task in tasks {
             let path = task.path();
             let Ok(status) = fs::read_to_string(path.join("status")) else {
                 continue;
@@ -117,11 +118,14 @@ fn sample() {
             );
         }
 
-        if !sampled {
+        // Give up only if the first pass finds nothing. A later empty pass is transient, for
+        // example while the process has run out of file descriptors.
+        if !sampled && !supported {
             eprintln!("STALL no-schedstat {}", now());
             return;
         }
 
+        supported = true;
         std::thread::sleep(Duration::from_millis(10));
     }
 }

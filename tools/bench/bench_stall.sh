@@ -37,17 +37,25 @@ done
 ulimit -n 100000
 out=$(mktemp -d "$PWD/stall.XXXXXXXX")
 echo "$out"
-pid=
+server_pid=
+client_pid=
+
 stop() {
-    [[ -n $pid ]] || return 0
-    kill -TERM "$pid" 2>/dev/null || true
+    if [[ -n $client_pid ]]; then
+        kill -TERM "$client_pid" 2>/dev/null || true
+        wait "$client_pid" 2>/dev/null || true
+        client_pid=
+    fi
+
+    [[ -n $server_pid ]] || return 0
+    kill -TERM "$server_pid" 2>/dev/null || true
     for ((i=0; i<50; i++)); do
-        kill -0 "$pid" 2>/dev/null || break
+        kill -0 "$server_pid" 2>/dev/null || break
         sleep .1
     done
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" || echo "server exit=$?" >>"$out/progress"
-    pid=
+    kill -KILL "$server_pid" 2>/dev/null || true
+    wait "$server_pid" || echo "server exit=$?" >>"$out/progress"
+    server_pid=
 }
 trap stop EXIT
 trap 'exit 130' INT TERM HUP
@@ -71,7 +79,12 @@ listening() {
     esac
 }
 
-restricted=(setpriv --reuid=nobody --regid=nogroup --clear-groups env -i PATH=/usr/bin:/bin nice -n 10 taskset -c)
+# Debian calls the primary group of nobody nogroup, Red Hat calls it nobody.
+nobody_group=$(id -g nobody) || {
+    echo "no user nobody" >&2
+    exit 1
+}
+restricted=(setpriv --reuid=nobody --regid="$nobody_group" --clear-groups env -i PATH=/usr/bin:/bin nice -n 10 taskset -c)
 one() {
     local label=$1-r$2 runtime=dedicated mode=locked trace=1 interval=1
     local extra=()
@@ -86,11 +99,13 @@ one() {
         echo "port $port already in use" >&2
         exit 1
     fi
+    # ${extra[@]+...} expands an empty array to nothing under set -u, also before Bash 4.4.
     "${restricted[@]}" "$server_cpus" env BENCH_PORT="$port" BENCH_THREADS=6 BENCH_RUNTIME="$runtime" \
-        BENCH_STALL="$trace" "${extra[@]}" "$server" >"$out/$label.out" 2>"$out/$label.server.err" &
-    pid=$!
+        BENCH_STALL="$trace" ${extra[@]+"${extra[@]}"} "$server" \
+        >"$out/$label.out" 2>"$out/$label.server.err" &
+    server_pid=$!
     for ((n=0; n<100; n++)); do
-        kill -0 "$pid" || exit 1
+        kill -0 "$server_pid" || exit 1
         if listening; then break; fi
         sleep .1
     done
@@ -98,11 +113,23 @@ one() {
     check_budget
     local limit=$((budget - SECONDS - 8))
     if ((limit > 35)); then limit=35; fi
+
+    # Wait for the client in the background: a trapped signal interrupts wait at once, while a
+    # foreground command would keep both programs running until it ends.
     timeout -k 2s "${limit}s" "${restricted[@]}" "$client_cpus" env BENCH_THREADS=16 \
         RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 BENCH_STALL="$trace" \
         BENCH_BROADCAST_MODE="$mode" BENCH_BROADCAST_SECONDS="$interval" \
-        "$client" mixed "127.0.0.1:$port" 5000 10 32 "$pid" "$label" \
-        >"$out/$label.json" 2>"$out/$label.err"
+        "$client" mixed "127.0.0.1:$port" 5000 10 32 "$server_pid" "$label" \
+        >"$out/$label.json" 2>"$out/$label.err" &
+    client_pid=$!
+    local status=0
+    wait "$client_pid" || status=$?
+    client_pid=
+    if ((status != 0)); then
+        echo "$label client exit=$status" | tee -a "$out/progress" >&2
+        exit 1
+    fi
+
     stop
     echo "$(date -Is) $label $(cat /proc/loadavg)" | tee -a "$out/progress"
     sleep 1
