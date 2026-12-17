@@ -66,6 +66,7 @@ async fn main() -> Result<(), supersocket::Error> {
   - [Multi-Server Bootstrap](#multi-server-bootstrap)
   - [Hot Reload and Persistent Runtime Changes](#hot-reload-and-persistent-runtime-changes)
 - [Performance and Tuning](#performance-and-tuning)
+  - [Dedicated Worker Pool](#dedicated-worker-pool)
 - [Roadmap](#roadmap)
 - [License](#license)
 
@@ -1682,11 +1683,97 @@ trade-off:
   `max_io_events_per_busy_tick(61)` (Tokio 1.54 or newer). Its p99 was 1.9 to 2.5 times lower
   than .NET's at every count, at 8–32% less throughput than the default.
 
+A [dedicated worker pool](#dedicated-worker-pool) also gives each thread a current-thread runtime
+of its own, with one server and one session container, so nothing is split per core. Measured at
+1,000, 5,000 and 10,000 connections, it performed like a thread per core: a p99 within about 5%
+and throughput within 1.4%, which is a p99 2.1 to 2.7 times lower than .NET's at 1.7 to 2.0 times
+the throughput. Against the default runtime its p99 was 1.6 to 3.1 times lower. The price is a
+higher median, since every connection waits its turn (4.0 ms against 0.8 ms at 5,000
+connections), and 5% less throughput at 5,000 connections and 26% less at 10,000. In a mixed
+workload at 5,000 connections, the p99 of a send to another session was 3.0 times lower than on
+the default runtime and that of a broadcast 2.4 times.
+
 Do not use `global_queue_interval(1)` for this: its percentiles look better still, but it starved
 some connections for seconds.
 
 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections) explains the
 root cause, trade-offs, full measurements, and reproduction steps.
+
+### Dedicated Worker Pool
+
+When a saturated server handles thousands of busy connections and you want to avoid the global
+queue of Tokio's multi-thread runtime without splitting the application into separate
+`reuse_port` servers, pass a `WorkerPool` to `ServerBuilder::worker_pool`. Each worker runs a
+`current_thread` Tokio runtime of its own on a dedicated OS thread (named
+`supersocket-worker-<index>` by default; change it with `WorkerPool::builder().thread_name(...)`),
+while the application keeps one server and one session container. Without `worker_pool`,
+connections from the server's listeners run on the runtime that called `Server::start`, and a
+connection handed to `Server::serve_connection` runs on the runtime that hands it over.
+
+```rust
+use supersocket::{WorkerPool, prelude::*};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = WorkerPool::new(4)?;
+
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .on_package(async |session, package| {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+        .listen("0.0.0.0:4040")
+        .build()?;
+
+    server.run().await?;
+    pool.shutdown().await?;
+    Ok(())
+}
+```
+
+With `worker_pool(pool)`:
+
+- **Connection placement**: connections accepted by the listeners of `ServerOptions` (TCP and
+  Unix, including TLS, the PROXY protocol header, stream layers and connection factories) are
+  assigned to the workers in turn. A connection's task and its socket's I/O stay on that worker
+  for the whole session.
+- **Other transports and handed-over connections**: connections from custom `Listener`s and
+  listener factories (UDP, KCP, QUIC and your own) and from `Server::serve_connection` /
+  `Server::serve_connection_with_handshake` keep running on the runtime that called
+  `Server::start`.
+- **Where callbacks run**: accept loops, middleware `start` and `shutdown`, `on_started` and
+  `on_shutdown` callbacks, and the idle session scan run on the runtime that called
+  `Server::start`. Middleware
+  `register_session` and `unregister_session`, `SessionState` hooks, `on_connected`, `on_closed`
+  and package or command handlers run where the connection runs.
+- **Shared server state**: the session container, `max_connections`, session ids and shutdown
+  stay one per server across all workers, so broadcasts and lookups by id or key reach every
+  session.
+- **Pool lifetime and sharing**: `Server::start` fails with `Error::WorkerPool` if the pool is
+  already closed or has failed. A started server keeps the pool alive until its shutdown has
+  finished and never closes it; several servers may share one pool by cloning `WorkerPool`. A
+  connection on a worker that is taken over with `Session::detach` also keeps the pool alive
+  until it is dropped.
+  Shut down every server that uses the pool before calling `pool.shutdown().await` (or
+  `pool.close()`).
+- **The starting runtime**: the runtime that calls `Server::start` runs the accept loops and
+  finishes the shutdown, so it must outlive the server. If it is dropped while the server runs,
+  the server closes its sessions, and middleware `shutdown` and `on_shutdown` may not run.
+- **Worker failure**: if a worker thread exits unexpectedly, the pool is marked failed
+  (`is_failed()` / `failed().await`) and every server using it shuts down. The sessions that ran
+  on that worker leave the container, but their tasks are dropped rather than finished, so
+  `unregister_session`, `SessionState::on_closed` and `on_closed` do not run for them.
+- **What changes for handlers**:
+  - A blocking or CPU-heavy handler stalls every other connection on its worker, since no other
+    thread takes over; move blocking work away (for example with `tokio::task::spawn_blocking`).
+  - `tokio::task::block_in_place` panics on a worker: `current_thread` runtimes do not support
+    it.
+  - A task started with `tokio::spawn` inside a handler runs on the same worker and is dropped
+    when the pool's threads stop.
+  - Connections never move between workers, so an uneven load stays uneven.
+  - Sending to a session on another worker costs a wake-up across threads.
+  - The pool's threads run in addition to the threads of the caller's own runtime.
 
 ## Roadmap
 

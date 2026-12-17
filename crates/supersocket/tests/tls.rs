@@ -357,9 +357,9 @@ async fn tls_handshakes_must_finish_within_the_handshake_timeout() {
         .unwrap();
     let address = server.start().unwrap()[0].tcp().unwrap();
 
-    // Connected, but never starts the handshake.
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    // Connected, but never starts the handshake. The server can accept before connect() resumes.
     let started = Instant::now();
+    let mut stream = TcpStream::connect(address).await.unwrap();
     let mut rest = Vec::new();
     let _ = timeout(WAIT, stream.read_to_end(&mut rest))
         .await

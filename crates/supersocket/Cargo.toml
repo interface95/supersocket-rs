@@ -207,5 +207,9 @@ required-features = ["quic"]
 name = "quic_transport"
 required-features = ["quic", "client"]
 
+[[test]]
+name = "worker_pool_tls"
+required-features = ["tls"]
+
 [lints]
 workspace = true

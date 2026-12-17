@@ -64,6 +64,7 @@ async fn main() -> Result<(), supersocket::Error> {
   - [多实例启动与托管](#多实例启动与托管)
   - [热重载与持久化运行时变更](#热重载与持久化运行时变更)
 - [性能与调优](#性能与调优)
+  - [独立工作线程池](#独立工作线程池)
 - [路线图](#路线图)
 - [许可证](#许可证)
 
@@ -1202,7 +1203,52 @@ update "first" name primary
 - **每核单线程运行时 + `SO_REUSEPORT`**：在每个核心上各自启动一个单线程运行时和一个服务端，通过 `ListenOptions::reuse_port` 共用端口。各连接数下的 p99 均为 .NET 的 1/2.2 到 1/2.8，代价是每个服务端实例只能看到本核上的会话。
 - **收紧忙碌 worker 的单次 I/O 事件批大小**（需 Tokio 1.54+）：使用 `max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(61)` 构建运行时。各连接数下的 p99 均为 .NET 的 1/1.9 到 1/2.5，应用代码无需改动，吞吐比默认低 8–32%。
 
+[独立工作线程池](#独立工作线程池)同样让每个线程各有一个单线程运行时，但只用一个服务端和一个会话容器，不必按核拆分。在 1000、5000、10000 连接下实测，它的表现与每核单线程运行时相当：p99 相差约 5% 以内，吞吐相差不超过 1.4%，即 p99 为 .NET 的 1/2.1 到 1/2.7，吞吐为其 1.7–2.0 倍。与默认运行时相比，p99 为其 1/1.6 到 1/3.1；代价是中位数升高，因为每条连接都要轮到自己才被处理（5000 连接时 4.0 ms，默认运行时 0.8 ms），吞吐在 5000 连接时低 5%，10000 连接时低 26%。在 5000 连接的混合负载中，发给其他会话的消息 p99 为默认运行时的 1/3.0，广播 p99 为其 1/2.4。
+
 不要为此设置 `global_queue_interval(1)`：它的分位数看似更好，但会导致一部分连接饥饿数秒。完整原因、数据对比与复现方法见 [`tools/bench`](tools/bench/README.md#tail-latency-with-thousands-of-connections)。
+
+### 独立工作线程池
+
+服务端满载、活跃连接上千时，如果想避开 Tokio 多线程运行时的全局队列，又不愿按 `reuse_port` 拆成多个互不相通的服务端，可以创建 `WorkerPool` 并通过 `ServerBuilder::worker_pool` 交给服务端。线程池里的每个工作线程独占一个操作系统线程和一个 `current_thread` 运行时（线程名默认为 `supersocket-worker-<index>`，可用 `WorkerPool::builder().thread_name(...)` 修改），整个应用仍只有一个服务端和一个会话容器。不设置 `worker_pool` 时，监听器接受的连接跑在调用 `Server::start` 的运行时上，通过 `Server::serve_connection` 交入的连接跑在交入它的运行时上。
+
+```rust
+use supersocket::{WorkerPool, prelude::*};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = WorkerPool::new(4)?;
+
+    let server = Server::builder(LineFilter::default)
+        .worker_pool(pool.clone())
+        .on_package(async |session, package| {
+            session.send(format!("{}\r\n", package.text)).await?;
+            Ok(())
+        })
+        .listen("0.0.0.0:4040")
+        .build()?;
+
+    server.run().await?;
+    pool.shutdown().await?;
+    Ok(())
+}
+```
+
+设置 `worker_pool(pool)` 之后：
+
+- **连接归属**：由 `ServerOptions` 里的监听器接受的连接（TCP 和 Unix 套接字，包括 TLS、PROXY protocol 头、流包装层和连接工厂）依次轮流分给各个工作线程。连接的任务和套接字 I/O 在整个会话期间都留在那个工作线程上。
+- **其他传输和交入的连接**：来自自定义 `Listener` 和监听器工厂的连接（UDP、KCP、QUIC 以及自定义传输），以及通过 `Server::serve_connection` / `Server::serve_connection_with_handshake` 交入的连接，仍然跑在调用 `Server::start` 的运行时上。
+- **回调在哪里运行**：accept 循环、中间件的 `start` 和 `shutdown`、`on_started` 与 `on_shutdown` 回调以及空闲会话扫描，都在调用 `Server::start` 的运行时上；中间件的 `register_session` 和 `unregister_session`、`SessionState` 钩子、`on_connected`、`on_closed` 以及包和命令的处理器，在连接所在的运行时上。
+- **全服共享的状态**：会话容器、`max_connections`、会话 ID 和停机仍然是每个服务端一份，跨所有工作线程生效，所以广播以及按 ID 或业务键查找都能覆盖全部会话。
+- **线程池的存活期与共享**：线程池已经关闭或已经失败时，`Server::start` 返回 `Error::WorkerPool`。已启动的服务端在停机完全结束之前一直保持线程池存活，并且绝不替调用方关闭它；多个服务端可以克隆同一个 `WorkerPool` 共用。工作线程上的连接通过 `Session::detach` 被接管后，在被丢弃之前同样保持线程池存活。请先关闭所有使用该线程池的服务端，再调用 `pool.shutdown().await`（或 `pool.close()`）。
+- **启动服务端的运行时**：调用 `Server::start` 的运行时负责 accept 循环和停机收尾，所以必须比服务端活得久。服务端还在运行时它就被销毁的话，服务端会关闭自己的会话，中间件的 `shutdown` 和 `on_shutdown` 可能不会执行。
+- **工作线程异常退出**：任何一个工作线程意外退出，线程池就标记为失败（`is_failed()` / `failed().await`），所有使用它的服务端随之关闭。原先跑在该线程上的会话会从容器里移除，但它们的任务是被直接丢弃而不是正常结束的，所以不会为它们调用 `unregister_session`、`SessionState::on_closed` 和 `on_closed`。
+- **对处理器的影响**：
+  - 阻塞操作或重 CPU 计算会卡住同一工作线程上的其他所有连接，因为没有别的线程接手；请把阻塞逻辑移出去（例如用 `tokio::task::spawn_blocking`）。
+  - 在工作线程上调用 `tokio::task::block_in_place` 会 panic：`current_thread` 运行时不支持它。
+  - 在处理器里用 `tokio::spawn` 启动的任务跑在同一个工作线程上，线程池的线程停止时它会被直接丢弃。
+  - 连接不会在工作线程之间迁移，负载不均时会一直不均。
+  - 向另一个工作线程上的会话发消息，要付出一次跨线程唤醒。
+  - 线程池的线程是在调用方自身运行时的线程之外另开的。
 
 ## 路线图
 

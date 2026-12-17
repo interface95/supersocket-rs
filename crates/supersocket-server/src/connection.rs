@@ -59,8 +59,10 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
     stream: TcpStream,
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
+    deadline: Instant,
+    on_worker: bool,
 ) {
-    let Some((id, span, connection, deadline)) = accept(&server, &stream, &listener) else {
+    let Some((id, span, connection)) = accept(&server, &stream, &listener, deadline) else {
         return;
     };
     async move {
@@ -92,6 +94,7 @@ pub(crate) async fn serve<P: Send + 'static, S: SessionState>(
                 writer,
                 InitialInput::Buffered(buffered),
                 deadline,
+                on_worker,
             )
         }) else {
             return;
@@ -111,8 +114,10 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
     stream: TcpStream,
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
+    deadline: Instant,
+    on_worker: bool,
 ) {
-    let Some((id, span, connection, deadline)) = accept(&server, &stream, &listener) else {
+    let Some((id, span, connection)) = accept(&server, &stream, &listener, deadline) else {
         return;
     };
     async move {
@@ -159,6 +164,7 @@ pub(crate) async fn serve_tls<P: Send + 'static, S: SessionState>(
                 writer,
                 InitialInput::default(),
                 deadline,
+                on_worker,
             )
         }) else {
             return;
@@ -176,13 +182,18 @@ pub(crate) async fn serve_layered_tcp<P: Send + 'static, S: SessionState>(
     stream: TcpStream,
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
+    deadline: Instant,
+    on_worker: bool,
 ) {
-    let Some((id, span, connection, deadline)) = accept(&server, &stream, &listener) else {
+    let Some((id, span, connection)) = accept(&server, &stream, &listener, deadline) else {
         return;
     };
     async move {
         let _permit = permit;
-        serve_endpoint(&server, id, stream, connection, &listener, deadline).await;
+        serve_endpoint(
+            &server, id, stream, connection, &listener, deadline, on_worker,
+        )
+        .await;
     }
     .instrument(span)
     .await
@@ -196,12 +207,16 @@ pub(crate) async fn serve_unix<P: Send + 'static, S: SessionState>(
     stream: tokio::net::UnixStream,
     listener: Arc<Endpoint>,
     permit: Option<Permit>,
+    deadline: Instant,
+    on_worker: bool,
 ) {
+    if deadline_expired(deadline) {
+        tracing::debug!("connection setup timed out");
+        return;
+    }
+
     let id = server.next_session_id();
     let span = tracing::debug_span!("session", id, remote = tracing::field::Empty);
-    let Some(deadline) = handshake_deadline(&server) else {
-        return;
-    };
 
     async move {
         let _permit = permit;
@@ -212,6 +227,7 @@ pub(crate) async fn serve_unix<P: Send + 'static, S: SessionState>(
             ConnectionInfo::default(),
             &listener,
             deadline,
+            on_worker,
         )
         .await;
     }
@@ -229,6 +245,7 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
     connection: ConnectionInfo,
     listener: &Endpoint,
     deadline: Instant,
+    on_worker: bool,
 ) where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -278,6 +295,7 @@ async fn serve_endpoint<P: Send + 'static, S: SessionState, IO>(
         Some(&listener.setup),
         InitialInput::default(),
         deadline,
+        on_worker,
     )
     .await;
 }
@@ -290,12 +308,15 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
     setup: Option<Arc<ListenerSetup>>,
     initial: InitialInput<P>,
     permit: Option<Permit>,
+    deadline: Instant,
 ) {
+    if deadline_expired(deadline) {
+        tracing::debug!("connection setup timed out");
+        return;
+    }
+
     let id = server.next_session_id();
     let span = tracing::debug_span!("session", id, remote = %connection.remote_addr);
-    let Some(deadline) = handshake_deadline(&server) else {
-        return;
-    };
 
     async {
         let _permit = permit;
@@ -310,6 +331,7 @@ pub(crate) async fn serve_stream<P: Send + 'static, S: SessionState>(
             setup.as_deref(),
             initial,
             deadline,
+            false,
         )
         .await;
     }
@@ -336,6 +358,7 @@ fn admit<P, S>(server: &ServerInner<P, S>, connection: &ConnectionInfo) -> bool 
 }
 
 /// Wraps `stream` with the stream layers, in the order they were added, then runs the session.
+#[allow(clippy::too_many_arguments)]
 async fn serve_layered<P: Send + 'static, S: SessionState>(
     server: &Arc<ServerInner<P, S>>,
     id: u64,
@@ -344,6 +367,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
     local: Option<&ListenerSetup>,
     initial: InitialInput<P>,
     deadline: Instant,
+    on_worker: bool,
 ) {
     let wrapping = async {
         let mut stream = stream;
@@ -372,6 +396,7 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
             parts.writer,
             initial,
             deadline,
+            on_worker,
         ) {
             session.await;
         }
@@ -383,7 +408,9 @@ async fn serve_layered<P: Send + 'static, S: SessionState>(
         return;
     };
     let (reader, writer) = tokio::io::split(stream);
-    if let Some(session) = start(server, id, connection, reader, writer, initial, deadline) {
+    if let Some(session) = start(
+        server, id, connection, reader, writer, initial, deadline, on_worker,
+    ) {
         session.await;
     }
 }
@@ -395,6 +422,15 @@ async fn setup_io<T>(
     stage: &'static str,
     setup: impl Future<Output = std::io::Result<T>>,
 ) -> Option<T> {
+    if shutdown.is_cancelled() {
+        return None;
+    }
+
+    if deadline_expired(deadline) {
+        tracing::debug!(stage, "connection setup timed out");
+        return None;
+    }
+
     let result = tokio::select! {
         biased;
         () = shutdown.cancelled() => return None,
@@ -417,13 +453,19 @@ async fn setup_io<T>(
     }
 }
 
-/// Applies the socket settings to an accepted connection and gives it an id, a span and the
-/// deadline for becoming a session. `None` when the connection is already gone.
+/// Applies the socket settings to an accepted connection and gives it an id and a span.
+/// `None` when the connection is already gone or its handshake deadline has passed.
 fn accept<P, S>(
     server: &ServerInner<P, S>,
     stream: &TcpStream,
     listener: &Endpoint,
-) -> Option<(u64, tracing::Span, ConnectionInfo, Instant)> {
+    deadline: Instant,
+) -> Option<(u64, tracing::Span, ConnectionInfo)> {
+    if deadline_expired(deadline) {
+        tracing::debug!("connection setup timed out");
+        return None;
+    }
+
     let (Ok(remote_addr), Ok(local_addr)) = (stream.peer_addr(), stream.local_addr()) else {
         return None;
     };
@@ -436,18 +478,12 @@ fn accept<P, S>(
     }
     let id = server.next_session_id();
     let span = tracing::debug_span!("session", id, remote = %remote_addr);
-    let deadline = handshake_deadline(server)?;
-    Some((
-        id,
-        span,
-        ConnectionInfo::new(remote_addr, local_addr),
-        deadline,
-    ))
+    Some((id, span, ConnectionInfo::new(remote_addr, local_addr)))
 }
 
 // The clock may have advanced since the options were validated. Reject a new connection if
 // its deadline is no longer representable, and never let an overflow prevent cleanup.
-fn handshake_deadline<P, S>(server: &ServerInner<P, S>) -> Option<Instant> {
+pub(crate) fn handshake_deadline<P, S>(server: &ServerInner<P, S>) -> Option<Instant> {
     let deadline = checked_deadline(
         Instant::now(),
         server.info.current_options().handshake_timeout,
@@ -457,6 +493,11 @@ fn handshake_deadline<P, S>(server: &ServerInner<P, S>) -> Option<Instant> {
     }
 
     deadline
+}
+
+#[inline]
+fn deadline_expired(deadline: Instant) -> bool {
+    Instant::now() >= deadline
 }
 
 fn close_deadline<P, S>(server: &ServerInner<P, S>) -> Instant {
@@ -493,6 +534,7 @@ fn read_options(options: &ServerOptions) -> ReadOptions {
 
 /// Creates the session and the reader of its packages, which starts with `initial`, and returns
 /// the task that runs the session; `None` when the pipeline filter cannot be created.
+#[allow(clippy::too_many_arguments)]
 fn start<P, S, R, W>(
     server: &Arc<ServerInner<P, S>>,
     id: u64,
@@ -501,6 +543,7 @@ fn start<P, S, R, W>(
     writer: W,
     initial: InitialInput<P>,
     deadline: Instant,
+    on_worker: bool,
 ) -> Option<impl Future<Output = ()> + use<P, S, R, W>>
 where
     P: Send + 'static,
@@ -508,6 +551,11 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
+    if deadline_expired(deadline) {
+        tracing::debug!("connection setup timed out");
+        return None;
+    }
+
     let state = match catch_panic_sync(|| (server.session_factory)(&connection)) {
         Ok(state) => state,
         Err(panic) => {
@@ -540,6 +588,12 @@ where
             return None;
         }
     };
+
+    if deadline_expired(deadline) {
+        tracing::debug!("connection setup timed out");
+        return None;
+    }
+
     let limits = read_options(&server.info.current_options());
     let packages = PackageReader::with_buffered(reader, filter, limits, buffered);
     let session = Session::new(
@@ -557,12 +611,13 @@ where
         writer,
         handshake,
         deadline,
+        on_worker,
     ))
 }
 
 /// Makes sure a session never outlives its connection task, even if the task unwinds: the send
-/// queue closes and the session leaves the container. On the normal path these already happened
-/// and repeating them has no effect.
+/// queue closes, any pending detach handover is cancelled, and the session leaves the container.
+/// On the normal path these already happened and repeating them has no effect.
 struct Cleanup<S> {
     session: Session<S>,
 }
@@ -571,6 +626,7 @@ impl<S> Drop for Cleanup<S> {
     fn drop(&mut self) {
         self.session.close(CloseReason::InternalError);
         self.session.close_send_queue();
+        self.session.hand_over(None);
         self.session.server().sessions().remove(&self.session);
         self.session.mark_closed();
     }
@@ -718,6 +774,7 @@ async fn run_session<P, S, R, W>(
     writer: W,
     initial_handshake: Option<Box<P>>,
     deadline: Instant,
+    on_worker: bool,
 ) where
     P: Send + 'static,
     S: SessionState,
@@ -778,10 +835,14 @@ async fn run_session<P, S, R, W>(
         .flatten();
     if detaching {
         let (reader, buffered) = packages.into_parts();
-        session.hand_over(transport.map(|writer| crate::Detached {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
-            buffered,
+        let lease = on_worker.then(|| server.clone_pool_lease()).flatten();
+        session.hand_over(transport.map(|writer| match lease {
+            Some(lease) => crate::Detached::with_lease(reader, writer, buffered, lease),
+            None => crate::Detached {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                buffered,
+            },
         }));
     } else {
         drop(packages);
@@ -853,39 +914,66 @@ async fn register<P, S: SessionState>(
     deadline: Instant,
 ) -> Result<(), CloseReason> {
     for (index, middleware) in server.middlewares.iter().enumerate() {
-        let result = tokio::select! {
-            biased;
-            () = session.closed() => Err(cancelled_reason(server)),
-            () = tokio::time::sleep_until(deadline) => Err(CloseReason::Timeout),
-            accepted = catch_panic(async { middleware.register_session(session).await }) => {
-                match accepted {
-                    Ok(true) => Ok(()),
-                    Ok(false) => Err(CloseReason::Rejected),
-                    Err(panic) => {
-                        tracing::error!(%panic, "Middleware::register_session panicked");
-                        Err(CloseReason::Rejected)
+        let result = if session.is_closed() {
+            Err(cancelled_reason(server))
+        } else if deadline_expired(deadline) {
+            Err(CloseReason::Timeout)
+        } else {
+            tokio::select! {
+                biased;
+                () = session.closed() => Err(cancelled_reason(server)),
+                () = tokio::time::sleep_until(deadline) => Err(CloseReason::Timeout),
+                accepted = catch_panic(async { middleware.register_session(session).await }) => {
+                    match accepted {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(CloseReason::Rejected),
+                        Err(panic) => {
+                            tracing::error!(%panic, "Middleware::register_session panicked");
+                            Err(CloseReason::Rejected)
+                        }
                     }
                 }
             }
         };
         if let Err(reason) = result {
-            session.close(reason);
-
-            // Rollback may try to send into a full queue or await a pending handover.
-            // Reject new sends while the writer drains any reply already accepted.
-            session.close_send_queue();
-            session.hand_over(None);
-            for registered in server.middlewares[..index].iter().rev() {
-                if let Err(panic) =
-                    catch_panic(async { registered.unregister_session(session).await }).await
-                {
-                    tracing::error!(%panic, "Middleware::unregister_session panicked");
-                }
-            }
+            rollback_registration(server, session, index, reason).await;
             return Err(reason);
         }
     }
+
+    if deadline_expired(deadline) {
+        rollback_registration(
+            server,
+            session,
+            server.middlewares.len(),
+            CloseReason::Timeout,
+        )
+        .await;
+        return Err(CloseReason::Timeout);
+    }
+
     Ok(())
+}
+
+async fn rollback_registration<P, S: SessionState>(
+    server: &ServerInner<P, S>,
+    session: &Session<S>,
+    registered: usize,
+    reason: CloseReason,
+) {
+    session.close(reason);
+
+    // Rollback may try to send into a full queue or await a pending handover.
+    // Reject new sends while the writer drains any reply already accepted.
+    session.close_send_queue();
+    session.hand_over(None);
+    for middleware in server.middlewares[..registered].iter().rev() {
+        if let Err(panic) =
+            catch_panic(async { middleware.unregister_session(session).await }).await
+        {
+            tracing::error!(%panic, "Middleware::unregister_session panicked");
+        }
+    }
 }
 
 /// Reads packages and hands them to the package handler until the session ends. Returns why it
@@ -1142,6 +1230,10 @@ where
 
         if session.is_handshake_complete() {
             return Ok(());
+        }
+
+        if deadline_expired(deadline) {
+            return timed_out(session);
         }
 
         // A multi-package handshake keeps its original deadline. The next package uses

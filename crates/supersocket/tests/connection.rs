@@ -157,8 +157,9 @@ async fn proxy_headers_must_arrive_within_the_handshake_timeout() {
         address_echo().configure(|options| options.handshake_timeout = limit),
         behind_proxy(),
     );
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    // The server's deadline can start before connect() resumes here.
     let started = Instant::now();
+    let mut stream = TcpStream::connect(address).await.unwrap();
     let mut rest = Vec::new();
     let _ = timeout(WAIT, stream.read_to_end(&mut rest))
         .await

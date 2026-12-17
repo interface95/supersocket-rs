@@ -2,7 +2,7 @@
 //!
 //! Run with `cargo run --release --example bench_pipeline`; `tools/bench/README.md` has the
 //! load generator and how to measure. The listener is loopback-only. Commands use CRLF: NAME,
-//! WHOAMI, ECHO, STATS and QUIT. No per-request logging is enabled.
+//! WHOAMI, ECHO, STATS, RELAY, BROADCAST and QUIT. No per-request logging is enabled.
 //!
 //! Environment variables:
 //!
@@ -14,23 +14,34 @@
 //!   multi-thread runtime. `percore` starts `BENCH_THREADS` threads, each with a current-thread
 //!   runtime and a server of its own, all listening on the port with `SO_REUSEPORT` (Unix except
 //!   Solaris, illumos, Cygwin and NuttX); Linux spreads new connections among them. A connection
-//!   stays on the thread that accepted it and each server only sees its own sessions, but the
-//!   session limit counts them all. If one server fails, all of them stop.
+//!   stays on the thread that accepted it and each server only sees its own sessions (so `RELAY`
+//!   and `BROADCAST` only reach sessions on the same server), while the session limit counts them
+//!   all. If one server fails, all of them stop. `dedicated` builds one `WorkerPool` with
+//!   `BENCH_THREADS` dedicated `current_thread` worker threads and one server started from a small
+//!   `current_thread` runtime that only accepts and coordinates; accepted connections are assigned
+//!   round-robin across the workers and share one `SessionContainer`, so `RELAY` and `BROADCAST`
+//!   reach every session, unlike `percore`.
+//! - `BENCH_HANDOFF`: `enter` (the default) or `reregister`; applies to `BENCH_RUNTIME=dedicated`
+//!   and selects how accepted sockets reach a worker (`WorkerHandoff::Enter` or
+//!   `WorkerHandoff::Reregister`).
 //!
 //! Tokio runtime settings for experiments, unset by default (see `tokio::runtime::Builder`):
 //!
 //! - `RT_EVENT_INTERVAL`: how many tasks a worker runs between polls for I/O and timers
-//!   (`event_interval`, 61 by default).
+//!   (`event_interval`, 61 by default). In `dedicated` mode, applies to the workers' runtimes.
 //! - `RT_GLOBAL_QUEUE_INTERVAL`: how many tasks a worker runs between checks of the global
 //!   queue (`global_queue_interval`). With 1, it runs its own tasks only while the global queue
-//!   is empty, which starves them on a saturated server.
+//!   is empty, which starves them on a saturated server. In `dedicated` mode, applies to the
+//!   workers' runtimes.
 //! - `RT_MAX_IO_EVENTS`: the most I/O events one poll of the driver takes
-//!   (`max_io_events_per_tick`, 1024 by default).
+//!   (`max_io_events_per_tick`, 1024 by default). Rejected in `dedicated` mode.
 //! - `RT_MAX_IO_EVENTS_BUSY`: the same for a worker that still has tasks to run
-//!   (`max_io_events_per_busy_tick`, by default the value of `RT_MAX_IO_EVENTS`).
+//!   (`max_io_events_per_busy_tick`, by default the value of `RT_MAX_IO_EVENTS`). Rejected in
+//!   `dedicated` mode.
 //! - `RT_DISABLE_LIFO=1`: no LIFO slot in the multi-thread runtime (`disable_lifo_slot`).
+//!   Rejected in `dedicated` mode.
 //! - `RT_METRICS=1`: prints the scheduler's counters every 500 ms, as described in
-//!   `tools/bench/README.md`.
+//!   `tools/bench/README.md`. Rejected in `dedicated` mode.
 //!
 //! `RT_DISABLE_LIFO` and `RT_METRICS` need a build with `RUSTFLAGS="--cfg tokio_unstable"`.
 
@@ -45,7 +56,9 @@ use std::{
     time::Duration,
 };
 
-use supersocket::{BoxError, ListenOptions, prelude::*, shutdown_signal};
+use supersocket::{
+    BoxError, ListenOptions, ServerBuilder, WorkerHandoff, WorkerPool, prelude::*, shutdown_signal,
+};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::watch,
@@ -122,6 +135,18 @@ impl Middleware<UserState> for ConnectionLimit {
     }
 }
 
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_valid_payload(payload: &str) -> bool {
+    !payload.trim().is_empty() && !payload.chars().any(char::is_control)
+}
+
 struct Name;
 
 impl AsyncCommand<CommandPackage, UserState> for Name {
@@ -131,16 +156,13 @@ impl AsyncCommand<CommandPackage, UserState> for Name {
 
     async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
         let name = package.body.trim();
-        if name.is_empty()
-            || name.len() > 32
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
+        if !is_valid_name(name) {
             session.send("ERR invalid name\r\n").await?;
             return Ok(());
         }
+
         session.set_name(name.to_owned());
+        let _ = session.bind_key(name);
         session.send(format!("OK name={name}\r\n")).await?;
         Ok(())
     }
@@ -224,6 +246,98 @@ impl AsyncCommand<CommandPackage, UserState> for Stats {
     }
 }
 
+struct Relay;
+
+impl AsyncCommand<CommandPackage, UserState> for Relay {
+    fn key(&self) -> String {
+        "RELAY".into()
+    }
+
+    async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
+        let Some((target_name, payload)) = package.body.split_once(' ') else {
+            session
+                .send("ERR usage: RELAY <target> <payload>\r\n")
+                .await?;
+            return Ok(());
+        };
+        if !is_valid_name(target_name) || !is_valid_payload(payload) {
+            session
+                .send("ERR usage: RELAY <target> <payload>\r\n")
+                .await?;
+            return Ok(());
+        }
+
+        let Some(target) = session.server().sessions().get_by_key(target_name) else {
+            session.send("ERR not found\r\n").await?;
+            return Ok(());
+        };
+
+        let reply = match target.try_send_vectored(&[b"RELAY ", payload.as_bytes(), b"\r\n"]) {
+            Ok(()) => "OK relay\r\n",
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => "ERR busy\r\n",
+            Err(_) => "ERR not found\r\n",
+        };
+        session.send(reply).await?;
+        Ok(())
+    }
+}
+
+struct Broadcast;
+
+impl AsyncCommand<CommandPackage, UserState> for Broadcast {
+    fn key(&self) -> String {
+        "BROADCAST".into()
+    }
+
+    async fn execute(&self, session: &UserSession, package: CommandPackage) -> HandlerResult {
+        let Some((mode, payload)) = package.body.split_once(' ') else {
+            session
+                .send("ERR usage: BROADCAST <locked|snapshot> <payload>\r\n")
+                .await?;
+            return Ok(());
+        };
+        if !matches!(mode, "locked" | "snapshot") || !is_valid_payload(payload) {
+            session
+                .send("ERR usage: BROADCAST <locked|snapshot> <payload>\r\n")
+                .await?;
+            return Ok(());
+        }
+
+        let mut message = Vec::with_capacity(12 + payload.len());
+        message.extend_from_slice(b"BROADCAST ");
+        message.extend_from_slice(payload.as_bytes());
+        message.extend_from_slice(b"\r\n");
+
+        let mut reached = 0usize;
+        let mut refused = 0usize;
+        if mode == "locked" {
+            session.server().sessions().for_each(|target| {
+                if target.try_send(&message).is_ok() {
+                    reached += 1;
+                } else {
+                    refused += 1;
+                }
+            });
+        } else {
+            let targets = session.server().sessions().all();
+            for target in &targets {
+                if target.try_send(&message).is_ok() {
+                    reached += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+
+        session
+            .send(format!(
+                "OK broadcast reached={reached} refused={refused}\r\n"
+            ))
+            .await?;
+        Ok(())
+    }
+}
+
 struct Quit;
 
 impl AsyncCommand<CommandPackage, UserState> for Quit {
@@ -270,13 +384,27 @@ fn env_flag(name: &str) -> bool {
     env::var(name).is_ok_and(|value| value == "1")
 }
 
-/// The benchmark server. `reuse_port` lets the servers of the `percore` mode share the port.
-fn build_server(
+/// The socket hand-off strategy in `BENCH_HANDOFF` (`enter` by default, or `reregister`).
+fn env_handoff() -> Result<WorkerHandoff, BoxError> {
+    match env::var("BENCH_HANDOFF") {
+        Err(env::VarError::NotPresent) => Ok(WorkerHandoff::Enter),
+        Err(error) => Err(format!("BENCH_HANDOFF: {error}").into()),
+        Ok(value) => match value.as_str() {
+            "enter" => Ok(WorkerHandoff::Enter),
+            "reregister" => Ok(WorkerHandoff::Reregister),
+            _ => Err("BENCH_HANDOFF must be enter or reregister".into()),
+        },
+    }
+}
+
+/// Configures the benchmark server builder. `reuse_port` lets the servers of the `percore` mode
+/// share the port.
+fn server_builder(
     port: usize,
     limit: ConnectionLimit,
     reuse_port: bool,
-) -> Result<Server<CommandPackage, UserState>, BoxError> {
-    let server = Server::builder(CommandLineFilter::default)
+) -> ServerBuilder<CommandPackage, UserState> {
+    Server::builder(CommandLineFilter::default)
         .session::<UserState>()
         .middleware(limit)
         .commands(|commands| {
@@ -285,6 +413,8 @@ fn build_server(
                 .add(WhoAmI)
                 .add(Echo.with_filter(RequireName))
                 .add(Stats)
+                .add(Relay)
+                .add(Broadcast)
                 .add(Quit);
             commands.on_unknown(async |session, _package| {
                 session.send("ERR unknown command\r\n").await?;
@@ -307,8 +437,15 @@ fn build_server(
                 ..ListenOptions::new(format!("127.0.0.1:{port}"))
             });
         })
-        .build()?;
-    Ok(server)
+}
+
+/// The benchmark server. `reuse_port` lets the servers of the `percore` mode share the port.
+fn build_server(
+    port: usize,
+    limit: ConnectionLimit,
+    reuse_port: bool,
+) -> Result<Server<CommandPackage, UserState>, BoxError> {
+    Ok(server_builder(port, limit, reuse_port).build()?)
 }
 
 /// Tokio runtime settings from the `RT_*` variables. Unset ones keep Tokio's defaults.
@@ -323,19 +460,22 @@ struct Tuning {
 
 impl Tuning {
     fn from_env() -> Result<Self, BoxError> {
-        let tuning = Self {
+        Ok(Self {
             event_interval: env_positive("RT_EVENT_INTERVAL")?,
             global_queue_interval: env_positive("RT_GLOBAL_QUEUE_INTERVAL")?,
             max_io_events: env_positive("RT_MAX_IO_EVENTS")?,
             max_io_events_busy: env_positive("RT_MAX_IO_EVENTS_BUSY")?,
             disable_lifo: env_flag("RT_DISABLE_LIFO"),
             metrics: env_flag("RT_METRICS"),
-        };
-        if cfg!(not(tokio_unstable)) && (tuning.disable_lifo || tuning.metrics) {
+        })
+    }
+
+    fn require_unstable(&self) -> Result<(), BoxError> {
+        if cfg!(not(tokio_unstable)) && (self.disable_lifo || self.metrics) {
             return Err("RT_DISABLE_LIFO and RT_METRICS need --cfg tokio_unstable".into());
         }
 
-        Ok(tuning)
+        Ok(())
     }
 
     /// Builds a runtime with I/O, timers and these settings.
@@ -498,6 +638,89 @@ fn run_per_core(
     Ok(())
 }
 
+/// Runs one server backed by a `WorkerPool` of `threads` dedicated `current_thread` workers,
+/// started from a small `current_thread` runtime that only accepts and coordinates, until Ctrl+C,
+/// SIGTERM, or a worker thread failure.
+fn run_dedicated(
+    port: usize,
+    threads: usize,
+    limit: ConnectionLimit,
+    tuning: &Tuning,
+) -> Result<(), BoxError> {
+    let mut unsupported = Vec::new();
+    if tuning.max_io_events.is_some() {
+        unsupported.push("RT_MAX_IO_EVENTS");
+    }
+
+    if tuning.max_io_events_busy.is_some() {
+        unsupported.push("RT_MAX_IO_EVENTS_BUSY");
+    }
+
+    if tuning.disable_lifo {
+        unsupported.push("RT_DISABLE_LIFO");
+    }
+
+    if tuning.metrics {
+        unsupported.push("RT_METRICS");
+    }
+
+    if !unsupported.is_empty() {
+        return Err(format!(
+            "{} cannot be applied in BENCH_RUNTIME=dedicated mode",
+            unsupported.join(", ")
+        )
+        .into());
+    }
+
+    let handoff = env_handoff()?;
+
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+
+    let mut pool_builder = WorkerPool::builder().workers(threads);
+    if let Some(interval) = tuning.global_queue_interval {
+        pool_builder = pool_builder.global_queue_interval(interval);
+    }
+
+    if let Some(interval) = tuning.event_interval {
+        pool_builder = pool_builder.event_interval(interval);
+    }
+
+    let pool = pool_builder.build()?;
+    let server = match server_builder(port, limit, false)
+        .worker_pool(pool.clone())
+        .worker_handoff(handoff)
+        .build()
+    {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = runtime.block_on(pool.shutdown());
+            return Err(error.into());
+        }
+    };
+
+    runtime.block_on(async move {
+        let run_result = match server.start() {
+            Ok(_) => {
+                let signal = tokio::select! {
+                    result = shutdown_signal() => result.map_err(BoxError::from),
+                    () = pool.failed() => Err("a worker pool thread exited unexpectedly".into()),
+                };
+
+                server.shutdown().await;
+                signal
+            }
+            Err(error) => Err(error.into()),
+        };
+
+        drop(server);
+
+        let pool_result = pool.shutdown().await;
+        run_result?;
+        pool_result?;
+        Ok(())
+    })
+}
+
 fn main() -> Result<(), BoxError> {
     let port = env_number("BENCH_PORT", 4040, 65535)?;
     let threads = env_number("BENCH_THREADS", 8, 1024)?;
@@ -505,9 +728,14 @@ fn main() -> Result<(), BoxError> {
     let tuning = Tuning::from_env()?;
     match env::var("BENCH_RUNTIME").as_deref() {
         Err(env::VarError::NotPresent) | Ok("multithread") => {
+            tuning.require_unstable()?;
             run_multi_thread(port, threads, limit, &tuning)
         }
-        Ok("percore") => run_per_core(port, threads, limit, &tuning),
-        _ => Err("BENCH_RUNTIME must be multithread or percore".into()),
+        Ok("percore") => {
+            tuning.require_unstable()?;
+            run_per_core(port, threads, limit, &tuning)
+        }
+        Ok("dedicated") => run_dedicated(port, threads, limit, &tuning),
+        _ => Err("BENCH_RUNTIME must be multithread, percore or dedicated".into()),
     }
 }

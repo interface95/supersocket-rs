@@ -3,13 +3,15 @@ use std::{
     borrow::Borrow,
     collections::HashMap,
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::SocketAddr,
+    pin::pin,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -17,20 +19,26 @@ use supersocket_connection::{Stream, catch_panic, catch_panic_sync};
 use supersocket_proto::PipelineFilter;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
+    runtime::Handle,
     sync::{Semaphore, watch},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::{TaskTracker, task_tracker::TrackedFuture},
+};
 
 use crate::{
     BoxError, BoxFuture, Error, HandlerResult, connection,
     connection_factory::{ConnectionFactory, ListenerSetup},
     filter_factory::{FilterContext, FilterFactory},
+    handoff::{self, WorkerHandoff},
     layer::{DynStreamLayer, StreamLayer},
     listener::{DynListener, ListenAddr, Listener, ListenerFactory},
     middleware::{DynMiddleware, Middleware},
     options::{ListenOptions, ServerOptions, checked_deadline},
     scheduler::{DynPackageHandlingScheduler, PackageHandlingScheduler},
     session::{CloseReason, ConnectionInfo, Session, SessionContainer, SessionState, SessionStore},
+    worker_pool::{Lease, WorkerPool},
 };
 
 mod admission;
@@ -364,6 +372,8 @@ pub struct ServerBuilder<P, S = ()> {
     scheduler: Option<Box<dyn DynPackageHandlingScheduler<P, S>>>,
     /// Listeners of other transports, besides those in the options.
     listeners: Vec<ListenerRegistration>,
+    worker_pool: Option<WorkerPool>,
+    worker_handoff: WorkerHandoff,
 }
 
 impl<P: Send + 'static> ServerBuilder<P> {
@@ -421,6 +431,8 @@ impl<P: Send + 'static> ServerBuilder<P> {
             sessions: None,
             scheduler: None,
             listeners: self.listeners,
+            worker_pool: self.worker_pool,
+            worker_handoff: self.worker_handoff,
         }
     }
 }
@@ -600,6 +612,44 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
     /// listeners and [`Server::serve_connection`]. A listener-specific factory takes precedence.
     pub fn connection_factory(mut self, factory: impl ConnectionFactory) -> Self {
         self.setup = self.setup.connection_factory(factory);
+        self
+    }
+
+    /// Runs the connections this server accepts on the workers of `pool` instead of the runtime
+    /// that called [`Server::start`]: each TCP or Unix connection is assigned to one worker in
+    /// turn and stays there. The sessions of all workers share this server's session container,
+    /// connection limit and shutdown. Connections from custom listeners and
+    /// [`Server::serve_connection`] run on the runtime that called [`Server::start`]; a stream
+    /// that is handed over keeps the I/O driver of the runtime it was created on. See
+    /// [`WorkerPool`] for what running on a worker means for handlers. Several servers may share
+    /// a pool; a server never shuts it down.
+    ///
+    /// [`Server::start`] fails with [`Error::WorkerPool`] and starts nothing if the pool is
+    /// closed or has failed. A started server keeps the pool's threads alive until its shutdown
+    /// has finished. So does each half of a connection on a worker that was taken over with
+    /// [`Session::detach`], until it is dropped.
+    ///
+    /// If a worker thread dies, the server shuts down. The sessions that ran on that worker are
+    /// removed from the container, but their tasks are dropped rather than finished, so
+    /// [`Middleware::unregister_session`], [`SessionState::on_closed`] and
+    /// [`on_closed`](Self::on_closed) do not run for them.
+    ///
+    /// The runtime that calls [`Server::start`] runs the accept loops and finishes the shutdown,
+    /// so it must outlive the server. If it is dropped while the server runs, the server closes
+    /// its sessions, and [`Middleware::shutdown`] and [`on_shutdown`](Self::on_shutdown) may not
+    /// run.
+    ///
+    /// Do not pause Tokio's clock on that runtime (`tokio::time::pause` in tests): the workers
+    /// keep the real clock, so the deadlines computed for their connections no longer match.
+    pub fn worker_pool(mut self, pool: WorkerPool) -> Self {
+        self.worker_pool = Some(pool);
+        self
+    }
+
+    /// Chooses how accepted sockets reach a worker. Unstable: for benchmarks and tests.
+    #[doc(hidden)]
+    pub fn worker_handoff(mut self, handoff: WorkerHandoff) -> Self {
+        self.worker_handoff = handoff;
         self
     }
 
@@ -796,6 +846,10 @@ impl<P: Send + 'static, S: SessionState> ServerBuilder<P, S> {
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
                 idle_scan: OnceLock::new(),
+                uses_worker_pool: self.worker_pool.is_some(),
+                worker_pool: Mutex::new(self.worker_pool),
+                worker_handoff: self.worker_handoff,
+                active_runtime: Mutex::new(None),
             }),
         })
     }
@@ -863,6 +917,17 @@ enum ConnectionLimit {
     Hosted(Arc<Admission>),
 }
 
+struct ActiveRuntime {
+    handle: Option<Handle>,
+    lease: Option<Lease>,
+    _supervisor_stop: Option<DropGuard>,
+}
+
+pub(crate) enum ConnectionTarget<'a> {
+    Caller,
+    Worker { pool: &'a WorkerPool, worker: usize },
+}
+
 pub(crate) struct ServerInner<P, S> {
     pub(crate) info: Arc<ServerInfo<S>>,
     pub(crate) filter_factory: Box<dyn FilterFactory<P>>,
@@ -890,12 +955,109 @@ pub(crate) struct ServerInner<P, S> {
     // The idle scanner must run while a replaced server drains, but cannot itself keep
     // the drain open. Shutdown waits for it separately before finalizing middleware.
     idle_scan: OnceLock<TaskTracker>,
+    uses_worker_pool: bool,
+    worker_pool: Mutex<Option<WorkerPool>>,
+    worker_handoff: WorkerHandoff,
+    active_runtime: Mutex<Option<ActiveRuntime>>,
 }
 
 impl<P, S> ServerInner<P, S> {
     pub(crate) fn cancel_shutdown(&self) {
         self.info.shutting_down.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
+    }
+
+    pub(crate) fn clone_pool_lease(&self) -> Option<Lease> {
+        self.active_runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|active| active.lease.clone())
+    }
+
+    /// Keeps the workers alive for a `shutdown` caller while it is polled on one of them, and
+    /// stops doing so once it is polled anywhere else. Returns `true` if the server has
+    /// stopped, in which case nothing is left to wait for.
+    ///
+    /// Finishing a shutdown releases the server's own lease, which may stop the workers before
+    /// a task on one of them that awaits the shutdown is polled again, so such a caller holds a
+    /// lease of its own in `held`. A caller anywhere else must hold none: it does not depend on
+    /// the workers, and a future that is kept but no longer polled must not keep them alive.
+    ///
+    /// The lease comes from the pool, not from the server's own lease, so it does not depend on
+    /// what the server is doing: an idle server has no lease to share, a starting one keeps its
+    /// own inside `start`, and either may be running by the time this caller shuts it down.
+    /// `finish_shutdown` takes the pool handle and publishes `Stopped` under the lifecycle lock
+    /// held here, so a caller on a worker either asks the pool or learns that the server has
+    /// stopped. A start takes its lease under the same lock, before its startup token exists,
+    /// and one that rolls back releases it under that lock after the token. So while a shutdown
+    /// waits for the server's own work (a start, its tasks, finalization), the server holds a
+    /// lease and a caller here gets one. The pool refuses once the workers have been told to
+    /// stop, which takes a server without a lease: idle, or with a start that has failed. The
+    /// one wait left there is for another caller that is finishing the shutdown, dropping the
+    /// listeners of an idle server for instance, and nothing keeps this caller's task for it.
+    /// This runs before every poll, because a future can be handed from one task to another
+    /// between two polls.
+    fn follow_shutdown_caller(&self, held: &mut Option<Lease>) -> bool {
+        let released = {
+            let lifecycle = self.info.lifecycle.lock().unwrap();
+            if matches!(*lifecycle, Lifecycle::Stopped) {
+                return true;
+            }
+
+            let pool = self.worker_pool.lock().unwrap();
+            match pool.as_ref().filter(|pool| pool.current_worker().is_some()) {
+                Some(pool) if held.is_none() => {
+                    *held = pool.lease_on_worker();
+                    None
+                }
+                Some(_) => None,
+                None => held.take(),
+            }
+        };
+
+        // Outside the locks: releasing a lease may stop the workers.
+        drop(released);
+        false
+    }
+
+    fn caller_runtime(&self) -> Option<Handle> {
+        self.active_runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|active| active.handle.clone())
+    }
+
+    /// Dispatches an already tracked connection task. Callers that must register with
+    /// `self.tracker` under the lifecycle lock track the future before releasing it and
+    /// hand the tracked future here afterwards.
+    pub(crate) fn spawn_connection<F>(&self, target: ConnectionTarget<'_>, task: TrackedFuture<F>)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match target {
+            ConnectionTarget::Caller => {
+                if self.uses_worker_pool {
+                    if let Some(runtime) = self.caller_runtime() {
+                        runtime.spawn(task);
+                        return;
+                    }
+                }
+
+                tokio::spawn(task);
+            }
+            ConnectionTarget::Worker { pool, worker } => {
+                if let Err(error) = pool.spawn_on(worker, task) {
+                    tracing::warn!(
+                        server = self.info.name(),
+                        worker,
+                        %error,
+                        "dropping accepted connection because worker pool is unavailable"
+                    );
+                }
+            }
+        }
     }
 
     /// The first registered global layer is closest to the underlying transport.
@@ -987,17 +1149,28 @@ enum Accepted {
 }
 
 impl Bound {
-    async fn accept(&self) -> io::Result<Accepted> {
-        match self {
-            Self::Tcp(listener) => listener
+    /// Accepts a connection. With `enter`, the accepted stream registers with the next worker
+    /// of that pool instead of the runtime that polls this future, and that worker is returned.
+    async fn accept(&self, enter: Option<&WorkerPool>) -> io::Result<(Accepted, Option<usize>)> {
+        match (self, enter) {
+            (Self::Tcp(listener), None) => listener
                 .accept()
                 .await
-                .map(|(stream, _)| Accepted::Tcp(stream)),
+                .map(|(stream, _)| (Accepted::Tcp(stream), None)),
+            (Self::Tcp(listener), Some(pool)) => handoff::accept_tcp_on_pool(listener, pool)
+                .await
+                .map(|(stream, _, worker)| (Accepted::Tcp(stream), Some(worker))),
             #[cfg(unix)]
-            Self::Unix { listener, .. } => listener
+            (Self::Unix { listener, .. }, None) => listener
                 .accept()
                 .await
-                .map(|(stream, _)| Accepted::Unix(stream)),
+                .map(|(stream, _)| (Accepted::Unix(stream), None)),
+            #[cfg(unix)]
+            (Self::Unix { listener, .. }, Some(pool)) => {
+                handoff::accept_unix_on_pool(listener, pool)
+                    .await
+                    .map(|(stream, _, worker)| (Accepted::Unix(stream), Some(worker)))
+            }
         }
     }
 
@@ -1232,6 +1405,8 @@ impl<P: Send + 'static> Server<P> {
             scheduler: None,
             session_factory: Arc::new(|_| ()),
             listeners: Vec::new(),
+            worker_pool: None,
+            worker_handoff: WorkerHandoff::default(),
         }
     }
 }
@@ -1283,18 +1458,26 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
         activate: Option<&CancellationToken>,
     ) -> Result<Vec<ListenAddr>, Error> {
         let server = &self.inner;
+        // Only a server with a worker pool needs to find its way back to this runtime.
+        let caller_runtime = server.uses_worker_pool.then(Handle::current);
 
         // Shutdown must wait for synchronous startup, including rollback and the registration
         // of listener tasks. Never hold the lifecycle lock while calling application code.
-        let (_startup, listeners) = {
+        let (startup, listeners, pool, mut lease) = {
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
             let Lifecycle::Idle(listeners) = &mut *lifecycle else {
                 return Err(Error::AlreadyStarted);
             };
 
+            // The lease comes first, under the lock: from the moment the startup token exists
+            // a `shutdown` may wait for it, and a caller on a worker takes its own lease only
+            // while the workers have not been told to stop. Without a lease the server stays
+            // idle. A start that fails gives the lease up at the end of its rollback.
+            let pool = server.worker_pool.lock().unwrap().clone();
+            let lease = pool.as_ref().map(WorkerPool::lease).transpose()?;
             let listeners = std::mem::take(listeners);
             *lifecycle = Lifecycle::Starting;
-            (server.tracker.token(), listeners)
+            (server.tracker.token(), listeners, pool, lease)
         };
 
         let mut started = 0;
@@ -1352,29 +1535,79 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
                 addresses.push(address);
             }
 
+            // A callback above may have closed the pool, and a worker may have failed since the
+            // lease was taken.
+            if let Some(pool) = &pool {
+                pool.check_usable()?;
+            }
+
+            // The supervisor must outlive the start of a shutdown, so that a worker failing
+            // while the server drains still finishes it. Only `finish_shutdown`, or dropping
+            // the server, stops the supervisor.
+            let supervisor_stop = pool.as_ref().map(|_| CancellationToken::new());
             let mut lifecycle = server.info.lifecycle.lock().unwrap();
             if !matches!(*lifecycle, Lifecycle::Starting) {
                 return Err(Error::NotRunning);
             }
 
+            if pool.is_some() {
+                *server.active_runtime.lock().unwrap() = Some(ActiveRuntime {
+                    handle: caller_runtime.clone(),
+                    lease: lease.take(),
+                    _supervisor_stop: supervisor_stop
+                        .as_ref()
+                        .map(|token| token.clone().drop_guard()),
+                });
+            }
+
             *lifecycle = Lifecycle::Running;
-            Ok((bound, created, addresses))
+            Ok((bound, created, addresses, supervisor_stop))
         };
-        let (bound, created, addresses) = match prepare() {
+        let (bound, created, addresses, supervisor_stop) = match prepare() {
             Ok(result) => result,
             Err(error) => {
                 for middleware in server.middlewares[..started].iter().rev() {
                     server.shutdown_middleware(middleware.as_ref());
                 }
 
-                let mut lifecycle = server.info.lifecycle.lock().unwrap();
-                if matches!(*lifecycle, Lifecycle::Starting) {
-                    *lifecycle = Lifecycle::Idle(listeners);
-                }
+                let interrupted = {
+                    let mut lifecycle = server.info.lifecycle.lock().unwrap();
+                    if matches!(*lifecycle, Lifecycle::Starting) {
+                        *lifecycle = Lifecycle::Idle(listeners);
+                        None
+                    } else {
+                        Some(listeners)
+                    }
+                };
 
+                // A shutdown that interrupted this start waits for the startup token, and with
+                // it for everything this start still holds, as it would at the end of this
+                // function.
+                drop(pool);
+                drop(interrupted);
+                drop(startup);
+
+                // A task on a worker that awaits the shutdown of this server takes a lease of
+                // its own, and until it has one this lease may be all that keeps the workers
+                // running. So it goes last: after the startup token, for which such a task
+                // waits, and under the lifecycle lock, which a caller holds while it takes its
+                // lease.
+                let lifecycle = server.info.lifecycle.lock().unwrap();
+                drop(lease);
+                drop(lifecycle);
                 return Err(error);
             }
         };
+
+        if let (Some(pool), Some(stop), Some(runtime)) = (&pool, supervisor_stop, caller_runtime) {
+            // The guard exists before the task does: a supervisor that is dropped before its
+            // first poll, or that the runtime refuses, must still close the sessions.
+            let orphaned = Orphaned {
+                server: Some(Arc::downgrade(server)),
+                stop,
+            };
+            runtime.spawn(supervise_worker_pool(orphaned, pool.failed_token()));
+        }
 
         if server.package_handler.is_none() {
             tracing::warn!(
@@ -1392,7 +1625,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         for ((bound, endpoint), address) in bound.into_iter().zip(&addresses) {
             tracing::info!(server = server.info.name(), %address, tls = endpoint.is_secure(), "listening");
-            self.spawn_listener(activate, accept_loop(server.clone(), bound, endpoint));
+            self.spawn_listener(
+                activate,
+                accept_loop(server.clone(), bound, endpoint, pool.clone()),
+            );
         }
 
         let mut fresh = created.into_iter();
@@ -1536,6 +1772,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             }
         };
 
+        let Some(deadline) = connection::handshake_deadline(server) else {
+            return Ok(());
+        };
+
         // Register before shutdown can close the tracker. Spawn outside the lock.
         let task = server.tracker.track_future(connection::serve_stream(
             server.clone(),
@@ -1544,9 +1784,10 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             None,
             initial,
             permit,
+            deadline,
         ));
         drop(lifecycle);
-        tokio::spawn(task);
+        server.spawn_connection(ConnectionTarget::Caller, task);
         Ok(())
     }
 
@@ -1564,7 +1805,35 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
     /// Stops accepting connections, closes every session with [`CloseReason::ServerShutdown`] and
     /// waits for them to finish. During startup this waits for the current synchronous
     /// callback and rolls back middleware that already started.
+    ///
+    /// The shutdown waits for handlers that are running, so a handler or another session
+    /// callback of this server must not await it: it would wait for itself. Start a task for it
+    /// instead, with `tokio::spawn`. Such a task may run anywhere, a worker of the server's
+    /// [`WorkerPool`] included: while it waits there it keeps the pool's threads running, so it
+    /// is resumed before they stop. Two things are beyond it. A pool that is closed or dropped
+    /// while nothing uses it, neither a starting or running server nor a detached connection,
+    /// stops its threads at once: the server still stops, but a task on those threads may not
+    /// get to see it. And the thread the task is on may die. A future that was last polled on a
+    /// worker keeps the pool's threads alive until it completes or is dropped.
     pub async fn shutdown(&self) {
+        let server = &self.inner;
+        if !server.uses_worker_pool {
+            return self.run_shutdown().await;
+        }
+
+        let mut shutdown = pin!(self.run_shutdown());
+        let mut lease = None;
+        poll_fn(|cx| {
+            if server.follow_shutdown_caller(&mut lease) {
+                return Poll::Ready(());
+            }
+
+            shutdown.as_mut().poll(cx)
+        })
+        .await;
+    }
+
+    async fn run_shutdown(&self) {
         let server = &self.inner;
         tracing::info!(server = server.info.name(), "shutting down");
         let previous = {
@@ -1606,6 +1875,31 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
             return;
         };
 
+        if started && server.uses_worker_pool {
+            if let Some(runtime) = server.caller_runtime() {
+                // With a worker pool, finalization runs on the runtime that started the server,
+                // wherever the waiters are, and must outlive any one of them.
+                // Constructing the guard before spawning guarantees `finish_shutdown` runs even
+                // if the runtime rejects the task.
+                let guard = FinalizeGuard {
+                    owner: Some(self.clone()),
+                };
+                runtime.spawn(async move {
+                    let guard = guard;
+                    let server = &guard.owner.as_ref().expect("guard owns server").inner;
+                    for middleware in &server.middlewares {
+                        server.shutdown_middleware(middleware.as_ref());
+                    }
+
+                    if !server.on_shutdown.is_empty() {
+                        server.run_shutdown_hooks().await;
+                    }
+                });
+                server.stopped.cancelled().await;
+                return;
+            }
+        }
+
         if started {
             for middleware in &server.middlewares {
                 server.shutdown_middleware(middleware.as_ref());
@@ -1614,11 +1908,13 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
         if started && !server.on_shutdown.is_empty() {
             // Finalization must outlive any one waiter. The tracker is already drained.
-            let owner = self.clone();
+            let guard = FinalizeGuard {
+                owner: Some(self.clone()),
+            };
             tokio::spawn(async move {
-                let server = &owner.inner;
+                let guard = guard;
+                let server = &guard.owner.as_ref().expect("guard owns server").inner;
                 server.run_shutdown_hooks().await;
-                owner.finish_shutdown();
             });
             server.stopped.cancelled().await;
         } else {
@@ -1628,7 +1924,17 @@ impl<P: Send + 'static, S: SessionState> Server<P, S> {
 
     fn finish_shutdown(&self) {
         let server = &self.inner;
-        *server.info.lifecycle.lock().unwrap() = Lifecycle::Stopped;
+        let (active, pool) = {
+            let mut lifecycle = server.info.lifecycle.lock().unwrap();
+            let active = server.active_runtime.lock().unwrap().take();
+            let pool = server.worker_pool.lock().unwrap().take();
+            *lifecycle = Lifecycle::Stopped;
+            (active, pool)
+        };
+
+        // Outside the lock: releasing the lease may stop the workers.
+        drop(active);
+        drop(pool);
         server.stopped.cancel();
         tracing::info!(server = server.info.name(), "stopped");
     }
@@ -1666,71 +1972,339 @@ impl<P, S> fmt::Debug for Server<P, S> {
     }
 }
 
+struct FinalizeGuard<P: Send + 'static, S: SessionState> {
+    owner: Option<Server<P, S>>,
+}
+
+impl<P: Send + 'static, S: SessionState> Drop for FinalizeGuard<P, S> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            owner.finish_shutdown();
+        }
+    }
+}
+
+/// Closes the sessions of a server whose supervisor is dropped while the server still runs:
+/// the runtime that started the server is gone, and with it every task that could shut the
+/// server down. Sessions on the workers would otherwise keep the server and its pool alive.
+struct Orphaned<P, S> {
+    server: Option<Weak<ServerInner<P, S>>>,
+    stop: CancellationToken,
+}
+
+impl<P, S> Drop for Orphaned<P, S> {
+    fn drop(&mut self) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+
+        let Some(server) = self.server.take().and_then(|server| server.upgrade()) else {
+            return;
+        };
+
+        tracing::warn!(
+            server = server.info.name(),
+            "the runtime that started the server is gone, closing its sessions"
+        );
+        server.cancel_shutdown();
+    }
+}
+
+/// Watches a server's worker pool for unexpected worker exits without holding the pool, any
+/// lease or a strong server reference alive, and triggers a normal server shutdown on failure.
+/// It runs until the server has stopped, so a worker that fails during a shutdown whose
+/// callers gave up still finishes that shutdown.
+async fn supervise_worker_pool<P: Send + 'static, S: SessionState>(
+    mut orphaned: Orphaned<P, S>,
+    failed: CancellationToken,
+) {
+    tokio::select! {
+        biased;
+        () = orphaned.stop.cancelled() => return,
+        () = failed.cancelled() => {}
+    }
+
+    // From here on `shutdown` itself closes the sessions, in its first poll.
+    let Some(inner) = orphaned.server.take().and_then(|server| server.upgrade()) else {
+        return;
+    };
+
+    tracing::error!(
+        server = inner.info.name(),
+        "worker pool thread exited unexpectedly, shutting down server"
+    );
+    Server { inner }.shutdown().await;
+}
+
 /// Accepts connections on a listener of the options until the server stops accepting.
 async fn accept_loop<P: Send + 'static, S: SessionState>(
     server: Arc<ServerInner<P, S>>,
     bound: impl Borrow<Bound>,
     endpoint: Arc<Endpoint>,
+    pool: Option<WorkerPool>,
 ) {
+    // With `Enter` the socket registers with its worker while it is accepted.
+    let enter = pool
+        .as_ref()
+        .filter(|_| server.worker_handoff == WorkerHandoff::Enter);
     let mut listener = Some(bound);
     while let Some(bound) = listener.as_ref() {
         let accepted = tokio::select! {
             biased;
             _ = server.shutdown.cancelled() => break,
             _ = server.info.accepting.cancelled() => break,
-            accepted = bound.borrow().accept() => accepted,
+            accepted = bound.borrow().accept(enter) => accepted,
         };
-        let accepted = match accepted {
+        let (accepted, enter_worker) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 // Typically running out of file descriptors; back off instead of spinning.
                 tracing::error!(server = server.info.name(), %error, "accept failed");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    biased;
+                    _ = server.shutdown.cancelled() => break,
+                    _ = server.info.accepting.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
                 continue;
             }
         };
+
         let Some(permit) = acquire_permit(&server, &mut listener).await else {
             break;
         };
+        let Some(deadline) = connection::handshake_deadline(&server) else {
+            continue;
+        };
+
         // The TLS handshake and session setup run in the connection's own task, so a slow
         // client never holds up the accept loop.
-        match accepted {
-            Accepted::Tcp(stream) => {
-                if !server.setup.is_empty() || !endpoint.setup.is_empty() {
-                    server.tracker.spawn(connection::serve_layered_tcp(
+        match (&pool, enter_worker) {
+            (None, _) => {
+                dispatch_ready(
+                    &server,
+                    accepted,
+                    &endpoint,
+                    permit,
+                    deadline,
+                    ConnectionTarget::Caller,
+                    false,
+                );
+            }
+            (Some(pool), Some(worker)) => {
+                dispatch_ready(
+                    &server,
+                    accepted,
+                    &endpoint,
+                    permit,
+                    deadline,
+                    ConnectionTarget::Worker { pool, worker },
+                    true,
+                );
+            }
+            (Some(pool), None) => {
+                dispatch_reregister(&server, accepted, &endpoint, permit, deadline, pool);
+            }
+        }
+    }
+}
+
+fn dispatch_ready<P: Send + 'static, S: SessionState>(
+    server: &Arc<ServerInner<P, S>>,
+    accepted: Accepted,
+    endpoint: &Arc<Endpoint>,
+    permit: Option<Permit>,
+    deadline: tokio::time::Instant,
+    target: ConnectionTarget<'_>,
+    on_worker: bool,
+) {
+    match accepted {
+        Accepted::Tcp(stream) => {
+            if !server.setup.is_empty() || !endpoint.setup.is_empty() {
+                server.spawn_connection(
+                    target,
+                    server.tracker.track_future(connection::serve_layered_tcp(
                         server.clone(),
                         stream,
                         endpoint.clone(),
                         permit,
-                    ));
-                    continue;
-                }
-                #[cfg(feature = "tls")]
-                if endpoint.tls.is_some() {
-                    server.tracker.spawn(connection::serve_tls(
+                        deadline,
+                        on_worker,
+                    )),
+                );
+                return;
+            }
+
+            #[cfg(feature = "tls")]
+            if endpoint.tls.is_some() {
+                server.spawn_connection(
+                    target,
+                    server.tracker.track_future(connection::serve_tls(
                         server.clone(),
                         stream,
                         endpoint.clone(),
                         permit,
-                    ));
-                    continue;
+                        deadline,
+                        on_worker,
+                    )),
+                );
+                return;
+            }
+
+            server.spawn_connection(
+                target,
+                server.tracker.track_future(connection::serve(
+                    server.clone(),
+                    stream,
+                    endpoint.clone(),
+                    permit,
+                    deadline,
+                    on_worker,
+                )),
+            );
+        }
+        #[cfg(unix)]
+        Accepted::Unix(stream) => {
+            server.spawn_connection(
+                target,
+                server.tracker.track_future(connection::serve_unix(
+                    server.clone(),
+                    stream,
+                    endpoint.clone(),
+                    permit,
+                    deadline,
+                    on_worker,
+                )),
+            );
+        }
+    }
+}
+
+fn dispatch_reregister<P: Send + 'static, S: SessionState>(
+    server: &Arc<ServerInner<P, S>>,
+    accepted: Accepted,
+    endpoint: &Arc<Endpoint>,
+    permit: Option<Permit>,
+    deadline: tokio::time::Instant,
+    pool: &WorkerPool,
+) {
+    match accepted {
+        Accepted::Tcp(stream) => {
+            let stream = match handoff::detach_tcp(stream) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    tracing::debug!(
+                        server = server.info.name(),
+                        %error,
+                        "detaching accepted TCP stream failed"
+                    );
+                    return;
                 }
-                server.tracker.spawn(connection::serve(
-                    server.clone(),
-                    stream,
-                    endpoint.clone(),
-                    permit,
-                ));
+            };
+            let worker = pool.next_worker();
+            let target = ConnectionTarget::Worker { pool, worker };
+            let owner = server.clone();
+            let endpoint = endpoint.clone();
+
+            if !server.setup.is_empty() || !endpoint.setup.is_empty() {
+                server.spawn_connection(
+                    target,
+                    server.tracker.track_future(async move {
+                        let stream = match handoff::attach_tcp(stream) {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                tracing::debug!(
+                                    server = owner.info.name(),
+                                    %error,
+                                    "attaching TCP stream on worker failed"
+                                );
+                                return;
+                            }
+                        };
+                        connection::serve_layered_tcp(
+                            owner, stream, endpoint, permit, deadline, true,
+                        )
+                        .await;
+                    }),
+                );
+                return;
             }
-            #[cfg(unix)]
-            Accepted::Unix(stream) => {
-                server.tracker.spawn(connection::serve_unix(
-                    server.clone(),
-                    stream,
-                    endpoint.clone(),
-                    permit,
-                ));
+
+            #[cfg(feature = "tls")]
+            if endpoint.tls.is_some() {
+                server.spawn_connection(
+                    target,
+                    server.tracker.track_future(async move {
+                        let stream = match handoff::attach_tcp(stream) {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                tracing::debug!(
+                                    server = owner.info.name(),
+                                    %error,
+                                    "attaching TCP stream on worker failed"
+                                );
+                                return;
+                            }
+                        };
+                        connection::serve_tls(owner, stream, endpoint, permit, deadline, true)
+                            .await;
+                    }),
+                );
+                return;
             }
+
+            server.spawn_connection(
+                target,
+                server.tracker.track_future(async move {
+                    let stream = match handoff::attach_tcp(stream) {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::debug!(
+                                server = owner.info.name(),
+                                %error,
+                                "attaching TCP stream on worker failed"
+                            );
+                            return;
+                        }
+                    };
+                    connection::serve(owner, stream, endpoint, permit, deadline, true).await;
+                }),
+            );
+        }
+        #[cfg(unix)]
+        Accepted::Unix(stream) => {
+            let stream = match handoff::detach_unix(stream) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    tracing::debug!(
+                        server = server.info.name(),
+                        %error,
+                        "detaching accepted Unix stream failed"
+                    );
+                    return;
+                }
+            };
+            let worker = pool.next_worker();
+            let target = ConnectionTarget::Worker { pool, worker };
+            let owner = server.clone();
+            let endpoint = endpoint.clone();
+            server.spawn_connection(
+                target,
+                server.tracker.track_future(async move {
+                    let stream = match handoff::attach_unix(stream) {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::debug!(
+                                server = owner.info.name(),
+                                %error,
+                                "attaching Unix stream on worker failed"
+                            );
+                            return;
+                        }
+                    };
+                    connection::serve_unix(owner, stream, endpoint, permit, deadline, true).await;
+                }),
+            );
         }
     }
 }
@@ -1758,21 +2332,34 @@ async fn custom_accept_loop<P: Send + 'static, S: SessionState>(
             }
             Err(error) => {
                 tracing::error!(server = server.info.name(), address = %listener.local_addr(), %error, "accept failed");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    biased;
+                    _ = server.shutdown.cancelled() => return,
+                    _ = server.info.accepting.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
                 continue;
             }
         };
         let Some(permit) = acquire_permit(&server, &mut incoming).await else {
             return;
         };
-        server.tracker.spawn(connection::serve_stream(
-            server.clone(),
-            stream,
-            connection,
-            setup.clone(),
-            connection::InitialInput::default(),
-            permit,
-        ));
+        let Some(deadline) = connection::handshake_deadline(&server) else {
+            continue;
+        };
+
+        server.spawn_connection(
+            ConnectionTarget::Caller,
+            server.tracker.track_future(connection::serve_stream(
+                server.clone(),
+                stream,
+                connection,
+                setup.clone(),
+                connection::InitialInput::default(),
+                permit,
+                deadline,
+            )),
+        );
     }
 }
 
@@ -1928,6 +2515,10 @@ pub async fn shutdown_signal() -> io::Result<()> {
 pub async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
+
+#[cfg(test)]
+#[path = "server_worker_pool_tests.rs"]
+mod worker_pool_tests;
 
 #[cfg(test)]
 mod tests {

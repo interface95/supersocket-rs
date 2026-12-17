@@ -150,6 +150,68 @@ filter and state construction) runs under `catch_panic` / `catch_panic_sync`: a 
 `PackageError::Panicked` or a log line, never a crashed server. Keep that invariant when adding
 new callbacks.
 
+### Worker pool
+
+`ServerBuilder::worker_pool(pool)` runs the connections of the options' TCP and Unix listeners
+(with TLS, PROXY header, stream layers and connection factories) on the `current_thread` runtimes
+of a `WorkerPool`, one worker per connection for its whole life. Everything else stays on the
+runtime that called `Server::start`: accept loops, custom `Listener`s and `serve_connection*`,
+middleware `start`/`shutdown`, `on_started`/`on_shutdown`, the idle scan, the pool supervisor and
+shutdown finalization. The container, `max_connections`, session ids and shutdown stay one per
+server. `ServerInner::spawn_connection` is the one place that starts a connection task; without
+a pool its `ConnectionTarget::Caller` is a plain `tokio::spawn`.
+
+- Hand-off (`handoff.rs`, selected by the hidden `WorkerHandoff`): `Enter` accepts through
+  `accept_tcp_on_pool` / `accept_unix_on_pool`, which enter the next worker's `Handle` only inside
+  the synchronous `poll_fn` step around `poll_accept` (the guard never crosses an await).
+  `Reregister` accepts normally, takes the socket off the caller's driver with `into_std` and
+  registers it on the worker with `from_std` inside the connection task.
+- Round-robin: one mutex in the pool orders the workers. `Enter` chooses the worker and accepts
+  under it (`WorkerPool::poll_next_worker`) and gives the turn away only when a connection was
+  accepted, because the accepted socket already belongs to that worker. `Reregister` takes its
+  turn with `next_worker`. Do not read the position and advance it in two steps: listeners that
+  are polled at the same time would put two connections on one turn.
+- Lifetime (`worker_pool.rs`): workers stop when the pool is closed or its last handle is dropped
+  **and** no `Lease` is left. `Server::start` takes a lease in the critical section that
+  publishes `Starting`, before the startup token exists (`Error::WorkerPool` and still `Idle` if
+  the pool is closed or failed), and checks the pool again (`check_usable`) after the startup
+  callbacks, just before `Running`. A start that fails drops what it still owns (its pool
+  handle, the listeners of an interrupted start), then the startup token, and releases its
+  lease last, under the lifecycle lock: a `shutdown()` caller on a worker may be taking its own
+  lease, or waiting for that token, and this lease may be all that keeps the workers running.
+  So while a shutdown waits for the server's own work (a start, its tasks, finalization), the
+  server holds a lease. A second caller that waits while a first one finishes the shutdown of an
+  idle server has no such lease behind it. `finish_shutdown` releases the lease together with
+  the server's pool handle. A session on a worker (`on_worker` in `connection.rs`) clones that
+  lease into each half it hands to `Session::detach` (`LeasedIo` in `session.rs`). A server
+  never closes a pool. The pool's own lock is a leaf: a server takes it under its lifecycle
+  lock, so nothing that runs under it may call out (`WorkerPool`'s `Debug` copies the state
+  first and writes without the lock).
+- Failure: `supervise_worker_pool` holds only a `Weak<ServerInner>` and the pool's failed token,
+  is not tracked by the server, and calls `shutdown` when a worker dies. It runs until
+  `finish_shutdown` (its stop token belongs to `ActiveRuntime`, not to `server.shutdown`), so a
+  worker that fails during a shutdown whose callers gave up still finishes it. The tasks of the
+  dead worker are dropped, so only the `Cleanup` guard runs for its sessions: they leave the
+  container, but `unregister_session` and the close callbacks do not run.
+- Shutdown of a server with a pool spawns finalization on the runtime that started it
+  (`ActiveRuntime`), wherever `shutdown` is awaited. That is a worker only if `Server::start`
+  was called on one. `FinalizeGuard` runs `finish_shutdown` even if that task is dropped. A
+  `shutdown()` future holds a lease of its own while it is polled on a worker of
+  the server's pool, so the task is resumed before the workers stop (unless the pool is closed
+  or dropped while nothing uses it, in which case the server still reaches `Stopped`, or its
+  worker dies), and holds none while it is polled anywhere else: a future that is kept but no
+  longer polled must not keep the pool alive. `follow_shutdown_caller` decides this before every
+  poll, since a future can be handed to another task between polls, under the lifecycle lock in
+  which `finish_shutdown` takes the server's pool handle and publishes `Stopped`. The lease
+  comes from the pool (`WorkerPool::lease_on_worker`, which also works on a closed pool until
+  the workers are told to stop), not from the server's lease: an idle server has none to share,
+  and may be running by the time the same poll shuts it down.
+- The runtime that started the server must outlive it. If it is dropped first, the supervisor's
+  `Orphaned` guard cancels the server's shutdown token, so sessions on workers close instead of
+  keeping the server and the pool alive; a later `shutdown()` still reaches `Stopped`. The guard
+  is built before the supervisor is spawned and moved into it, so it also fires for a supervisor
+  that is dropped before its first poll.
+
 ### Trait pattern
 
 Public extension traits use `impl Future` return types (async-fn-in-trait style):
