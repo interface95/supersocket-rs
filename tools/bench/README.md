@@ -773,9 +773,34 @@ had taken.
 
 **The fix.** The pool's default is therefore 8. `WorkerPoolBuilder::global_queue_interval`
 (`RT_GLOBAL_QUEUE_INTERVAL` here) still overrides it. A smaller interval drains the backlog
-faster but does not prevent it: a broadcast to more sessions still queues more of them. Sending
-one message to each worker and letting it deliver to its own sessions would avoid the backlog
-altogether, but needs a new broadcast API.
+faster but does not prevent it: a broadcast to more sessions still queues more of them.
+
+Measured afterwards without probes, in rounds alternating with 31:
+
+- Closed loop, 3 rounds: at 1,000, 5,000 and 10,000 connections the throughput differed by less
+  than 0.4% and the p99 by less than 3%.
+- The mixed workload, 4 rounds: neither setting stalled, and the medians differed by no more than
+  the rounds did.
+- The mixed workload with 2,000 connections and 2,000 new connections per second, 4 rounds: at 31
+  one round stalled, with every measurement reaching 43–45 ms at once, and the broadcast p99 was
+  8.71 ms. At 8 no local echo waited more than 8.3 ms, the broadcast p99 was 4.58 ms and that of
+  a new connection 4.93 ms instead of 6.01 ms.
+
+**A broadcast per worker.** A prototype in which every worker delivered a broadcast to its own
+sessions ran 8 alternating rounds of the mixed workload at 5,000 and at 10,000 connections. With
+the broadcast from one worker, three rounds at 5,000 stalled at 31, the worst at 52 ms, and none
+at 8. Delivering per worker avoided the stalls at 31 as well, but the broadcast itself got slower.
+At 8, in milliseconds, medians except for the longest wait:
+
+| Connections, broadcast | Longest echo wait, worst round | Echo p99 during a broadcast | Broadcast p50 | Broadcast p99 |
+|---|---:|---:|---:|---:|
+| 5,000, from one worker | 14.32 | 7.34 | 8.21 | 11.68 |
+| 5,000, per worker | 9.94 | 5.94 | 8.08 | 14.06 |
+| 10,000, from one worker | 24.43 | 18.18 | 21.56 | 29.94 |
+| 10,000, per worker | 30.47 | 15.00 | 21.23 | 37.64 |
+
+Echoes waited less during a broadcast, but the slowest deliveries took 20–26% longer. With the
+default of 8 keeping the stalls away, that does not justify a new broadcast API.
 
 **Socket hand-off** (`BENCH_HANDOFF`), with 2,000 connections and 2,000 new connections per
 second (`BENCH_CHURN_RATE=2000`), about 20,000 new connections per round:
