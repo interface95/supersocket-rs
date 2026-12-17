@@ -189,8 +189,11 @@ impl QuicServerConfig {
     /// against both windows from the moment they arrive, including bytes of streams that wait in
     /// the [`max_pending_streams`](Self::max_pending_streams) backlog or that the listener has
     /// not accepted yet, and stop counting once a session reads them. Once the window is full,
-    /// every stream of that connection waits until one of them is read. Must be between 1 and
-    /// 2^62 - 1.
+    /// every stream of that connection waits until one of them is read. So while the server
+    /// accepts no new sessions, for example at
+    /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections),
+    /// streams that wait to be accepted can stall the sessions of the same connection. Must be
+    /// between 1 and 2^62 - 1.
     pub fn receive_window(mut self, bytes: u64) -> Self {
         self.receive_window = bytes;
         self.transport_configured = true;
@@ -204,21 +207,30 @@ impl QuicServerConfig {
         self
     }
 
-    /// Maximum number of incoming QUIC handshakes in flight at once; excess attempts are refused
-    /// immediately. Default: 256.
+    /// Maximum number of incoming QUIC handshakes in flight at once. Default: 256.
     ///
-    /// Once at least half of them are in flight, an Initial packet that carries no address
-    /// validation token is answered with a QUIC Retry packet instead of a handshake. Only a
-    /// client that receives packets at its source address can answer it, so Initial packets with
-    /// forged source addresses occupy at most half of the handshakes, rounded up. quinn clients
-    /// answer Retry packets automatically.
+    /// Once at least half of them, rounded up, are in flight, an Initial packet that carries no
+    /// address validation token is answered with a QUIC Retry packet instead of a handshake. Only
+    /// a client that receives packets at its source address can answer it, so Initial packets
+    /// with forged source addresses occupy at most half of the handshakes, rounded up. quinn
+    /// clients answer Retry packets automatically. An attempt that finds no handshake free is
+    /// refused, after the Retry if it carried no token.
     pub fn max_concurrent_handshakes(mut self, limit: usize) -> Self {
         self.max_concurrent_handshakes = limit;
         self
     }
 
     /// Maximum number of QUIC connections served at once, counted from the start of their
-    /// handshake until they close; excess attempts are refused immediately. Default: unlimited.
+    /// handshake until they close. Default: unlimited.
+    ///
+    /// Like with [`max_concurrent_handshakes`](Self::max_concurrent_handshakes), once at least
+    /// half of these connections, rounded up, are in use, an Initial packet without an address
+    /// validation token gets a Retry packet. So Initial packets with forged source addresses
+    /// occupy at most half of the connections, rounded up, each for up to
+    /// [`handshake_timeout`](Self::handshake_timeout). While that many are in use, a new
+    /// connection takes one more round trip, unless its client presents a token that the server
+    /// gave it on an earlier connection. An attempt that finds no connection free is refused,
+    /// after the Retry if it carried no token.
     ///
     /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections)
     /// counts sessions, one per stream, so it does not limit connections that open no stream.

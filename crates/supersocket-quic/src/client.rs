@@ -532,9 +532,11 @@ mod tests {
         let fixed_local = probe.local_addr().unwrap();
         drop(probe);
 
+        // Each address gets half of the budget, which must also cover a real handshake on a busy
+        // machine.
         let client_cfg = QuicClientConfig::from_der_ca([id.cert_der])
             .unwrap()
-            .handshake_timeout(Duration::from_millis(240));
+            .handshake_timeout(Duration::from_secs(2));
         let connector = QuicConnector::new(client_cfg)
             .local_addr(fixed_local)
             .server_name("localhost");

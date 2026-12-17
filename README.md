@@ -1107,16 +1107,17 @@ server.shutdown().await;
   bytes (or `FIN`) on it. Use matching application framing on both ends.
 - **Admission and buffering limits**: `QuicServerConfig` bounds admission with
   `max_concurrent_handshakes` (default `256`), `max_concurrent_connections` (default unlimited)
-  and `max_pending_streams` (default `128`). Once at least half of the handshakes are in flight,
-  an Initial packet without an address validation token gets a QUIC Retry packet, which quinn
-  clients answer automatically, so Initials with forged source addresses hold at most half of
-  them. `max_concurrent_connections` counts a connection from the start of its handshake until it
-  closes, including connections that never open a stream and so create no session for
-  `ServerOptions::max_connections` to count. On both ends, `receive_window` (default
-  `10_000_000` bytes) bounds the bytes a peer may send on one connection before they are read,
-  including bytes of streams still waiting to be accepted; quinn's stream window adds a limit of
-  1.25 MB per stream. Neither end accepts QUIC DATAGRAM frames, and a client lets the server open
-  no streams.
+  and `max_pending_streams` (default `128`). Once at least half of the handshakes or half of the
+  connections, rounded up, are in use, an Initial packet without an address validation token gets
+  a QUIC Retry packet, which quinn clients answer automatically, so Initials with forged source
+  addresses hold at most half of each, rounded up. `max_concurrent_connections` counts a
+  connection from the start of its handshake until it closes, including connections that never
+  open a stream and so create no session for `ServerOptions::max_connections` to count. While at
+  least half of the connections are in use, every new connection takes one more round trip for
+  the Retry. On both ends, `receive_window` (default `10_000_000` bytes) bounds the bytes a peer
+  may send on one connection before they are read, including bytes of streams still waiting to be
+  accepted; quinn's stream window adds a limit of 1.25 MB per stream. Neither end accepts QUIC
+  DATAGRAM frames, and a client lets the server open no streams.
 - **Client and stream multiplexing**: Pass `QuicConnector::new(config)` to `.transport(...)` to
   open a QUIC connection and stream in one step (use `.server_name(...)` when dialing an IP
   address and `.local_addr(...)` to choose the local UDP bind address). Calling

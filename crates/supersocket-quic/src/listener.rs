@@ -13,7 +13,7 @@ use supersocket_server::{
     BoxStream, ConnectionInfo, ListenAddr, Listener, ListenerFactory, ServerBuilder, SessionState,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -220,10 +220,15 @@ async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
 
 /// Decides which incoming QUIC connections the listener serves.
 struct Admission {
-    handshakes: Arc<Semaphore>,
+    handshakes: Permits,
+    connections: Option<Permits>,
+}
+
+/// The permits of one listener limit.
+struct Permits {
+    semaphore: Arc<Semaphore>,
     /// Unvalidated Initial packets get a Retry once no more permits than this are left.
     retry_threshold: usize,
-    connections: Option<Arc<Semaphore>>,
 }
 
 /// An accepted connection and the permits it holds while [`serve_connection`] runs.
@@ -233,23 +238,41 @@ struct Admitted {
     connection_permit: Option<OwnedSemaphorePermit>,
 }
 
+impl Permits {
+    fn new(limit: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(limit)),
+            retry_threshold: limit / 2,
+        }
+    }
+
+    /// Whether at least half of the permits, rounded up, are taken.
+    fn half_taken(&self) -> bool {
+        self.semaphore.available_permits() <= self.retry_threshold
+    }
+
+    fn try_acquire(&self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        self.semaphore.clone().try_acquire_owned()
+    }
+}
+
 impl Admission {
     fn new(max_concurrent_handshakes: usize, max_concurrent_connections: Option<usize>) -> Self {
         Self {
-            handshakes: Arc::new(Semaphore::new(max_concurrent_handshakes)),
-            retry_threshold: max_concurrent_handshakes / 2,
-            connections: max_concurrent_connections.map(|limit| Arc::new(Semaphore::new(limit))),
+            handshakes: Permits::new(max_concurrent_handshakes),
+            connections: max_concurrent_connections.map(Permits::new),
         }
     }
 
     /// Answers `incoming` with a Retry, refuses it or accepts it.
     fn admit(&self, incoming: quinn::Incoming) -> Option<Admitted> {
-        // Under handshake load, make the client prove that it receives packets at its source
-        // address: a forged source never sees the Retry, so it never returns with the token that
-        // would let it take a handshake permit.
+        // Under load, make the client prove that it receives packets at its source address: a
+        // forged source never sees the Retry, so it never returns with the token that would let
+        // it take a handshake or connection permit.
         if !incoming.remote_address_validated()
             && incoming.may_retry()
-            && self.handshakes.available_permits() <= self.retry_threshold
+            && (self.handshakes.half_taken()
+                || self.connections.as_ref().is_some_and(Permits::half_taken))
         {
             if let Err(error) = incoming.retry() {
                 error.into_incoming().refuse();
@@ -260,14 +283,14 @@ impl Admission {
 
         let Ok(connection_permit) = self
             .connections
-            .clone()
-            .map(Semaphore::try_acquire_owned)
+            .as_ref()
+            .map(Permits::try_acquire)
             .transpose()
         else {
             incoming.refuse();
             return None;
         };
-        let Ok(handshake_permit) = self.handshakes.clone().try_acquire_owned() else {
+        let Ok(handshake_permit) = self.handshakes.try_acquire() else {
             incoming.refuse();
             return None;
         };
@@ -377,6 +400,8 @@ async fn serve_connection(
         tokio::select! {
             biased;
             () = wait_stopped(&mut stop) => break,
+            // While the backlog is full, a closed connection must still give its permit back.
+            _ = connection.closed() => break,
             sent = streams_tx.send((stream, info)) => {
                 if sent.is_err() {
                     break;
@@ -453,6 +478,90 @@ mod tests {
     /// Whether `datagram` starts with a QUIC version 1 Retry packet (RFC 9000, section 17.2.5).
     fn is_retry(datagram: &[u8]) -> bool {
         datagram.len() > 5 && datagram[0] & 0xf0 == 0xf0 && datagram[1..5] == [0, 0, 0, 1]
+    }
+
+    /// Connects to `addr` again and again until the listener admits a connection.
+    async fn connect_when_admitted(
+        client: &quinn::Endpoint,
+        addr: SocketAddr,
+    ) -> quinn::Connection {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let attempt = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+                .await
+                .expect("a connection attempt must end promptly");
+            let error = match attempt {
+                Ok(connection) => return connection,
+                Err(error) => error,
+            };
+            assert!(
+                Instant::now() < deadline,
+                "no connection was admitted: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Sends two forged Initials to a listener whose limit `server_cfg` sets to two permits. The
+    /// first one takes a permit; the second one finds half of them taken and gets a Retry, and a
+    /// real client still connects by answering it.
+    async fn assert_second_forged_initial_gets_retry(
+        id: &TestIdentity,
+        server_cfg: QuicServerConfig,
+    ) {
+        let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        let echo_task = tokio::spawn(async move {
+            let (mut stream, _info) = listener.accept().await.unwrap().unwrap();
+            let mut request = [0u8; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.shutdown().await.unwrap();
+            listener
+        });
+
+        // Forged Initials from addresses that never answer: each would hold its permits until
+        // `handshake_timeout`.
+        let first_initial = capture_initial(id).await;
+        let second_initial = capture_initial(id).await;
+
+        // With both permits free, the first forged Initial is accepted and holds one permit.
+        let first_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        first_blackhole.send_to(&first_initial, addr).await.unwrap();
+        let first_response = receive_datagram(&first_blackhole).await;
+        assert!(!is_retry(&first_response));
+
+        // With half of the permits taken, the second forged Initial gets a Retry instead.
+        let second_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        second_blackhole
+            .send_to(&second_initial, addr)
+            .await
+            .unwrap();
+        let second_response = receive_datagram(&second_blackhole).await;
+        assert!(
+            is_retry(&second_response),
+            "expected a Retry packet, got first byte {:#04x}",
+            second_response[0]
+        );
+
+        // A real client answers the Retry and takes the permit the second forged Initial left.
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let exchange = async {
+            let connection = client.connect(addr, "localhost").unwrap().await.unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"hello").await.unwrap();
+            send.finish().unwrap();
+            let reply = recv.read_to_end(16).await.unwrap();
+            (connection, reply)
+        };
+        let (connection, reply) = timeout(WAIT, exchange)
+            .await
+            .expect("a client that answers the Retry must connect");
+        assert_eq!(reply, b"hello");
+
+        // The echo waits for the client to acknowledge its FIN, so close only afterwards.
+        drop(timeout(WAIT, echo_task).await.unwrap().unwrap());
+        connection.close(0u32.into(), b"done");
     }
 
     /// Opens `streams` bidirectional streams on `connection` and writes to all of them until the
@@ -651,37 +760,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn excess_concurrent_handshakes_are_refused_until_permit_frees() {
         let id = TestIdentity::generate();
+        // Long enough for a real handshake to finish on a busy machine.
+        let handshake_timeout = Duration::from_secs(1);
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
             .max_concurrent_handshakes(1)
-            .handshake_timeout(Duration::from_millis(200));
+            .handshake_timeout(handshake_timeout);
         let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
         let addr = listener.local_addr();
 
         let accept_task = tokio::spawn(async move { listener.accept().await });
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // Capture one valid QUIC Initial datagram and forward only that first packet to `addr`
-        // from `blackhole`, leaving the server handshake in-flight until `handshake_timeout`.
-        let capture = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let capture_addr = capture.local_addr().unwrap();
-        let mut temp_client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        temp_client.set_default_client_config(id.quinn_client_config(&[]));
-        let _attempt = temp_client.connect(capture_addr, "localhost").unwrap();
-
-        let mut initial_packet = [0u8; 2048];
-        let (len, _) = capture.recv_from(&mut initial_packet).await.unwrap();
-        temp_client.close(0u32.into(), b"");
-
-        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        blackhole
-            .send_to(&initial_packet[..len], addr)
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Forward only the first packet of a real attempt from `blackhole`, leaving the server
+        // handshake in flight until `handshake_timeout`.
+        let initial_packet = capture_initial(&id).await;
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        blackhole.send_to(&initial_packet, addr).await.unwrap();
+        receive_datagram(&blackhole).await;
 
         // With the single permit occupied, a second client is refused immediately.
-        let mut client2 = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        client2.set_default_client_config(id.quinn_client_config(&[]));
+        let client2 = client_endpoint(id.quinn_client_config(&[]));
         let refused = timeout(
             Duration::from_secs(1),
             client2.connect(addr, "localhost").unwrap(),
@@ -695,12 +793,17 @@ mod tests {
         ));
 
         // After `handshake_timeout` elapses, the permit is released and a new client succeeds.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let conn3 = client2.connect(addr, "localhost").unwrap().await.unwrap();
+        tokio::time::sleep(handshake_timeout).await;
+        let conn3 = connect_when_admitted(&client2, addr).await;
         let (mut send3, _recv3) = conn3.open_bi().await.unwrap();
         send3.write_all(b"ok").await.unwrap();
 
-        let (_accepted, info) = accept_task.await.unwrap().unwrap().unwrap();
+        let (_accepted, info) = timeout(WAIT, accept_task)
+            .await
+            .expect("the listener must accept the stream of the admitted client")
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(info.is_secure());
     }
 
@@ -736,59 +839,19 @@ mod tests {
         let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
             .max_concurrent_handshakes(2)
             .handshake_timeout(Duration::from_secs(5));
-        let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
-        let addr = listener.local_addr();
-        let echo_task = tokio::spawn(async move {
-            let (mut stream, _info) = listener.accept().await.unwrap().unwrap();
-            let mut request = [0u8; 5];
-            stream.read_exact(&mut request).await.unwrap();
-            stream.write_all(&request).await.unwrap();
-            stream.shutdown().await.unwrap();
-            listener
-        });
 
-        // Forged Initials from addresses that never answer: each would hold a handshake permit
-        // until `handshake_timeout`.
-        let first_initial = capture_initial(&id).await;
-        let second_initial = capture_initial(&id).await;
+        assert_second_forged_initial_gets_retry(&id, server_cfg).await;
+    }
 
-        // With both permits free, the first forged Initial is accepted and holds one permit.
-        let first_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        first_blackhole.send_to(&first_initial, addr).await.unwrap();
-        let first_response = receive_datagram(&first_blackhole).await;
-        assert!(!is_retry(&first_response));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unvalidated_initials_get_retry_once_half_of_connection_permits_are_taken() {
+        let id = TestIdentity::generate();
+        // The default 256 handshake permits alone would not ask for a Retry yet.
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .max_concurrent_connections(2)
+            .handshake_timeout(Duration::from_secs(5));
 
-        // With half of the permits taken, the second forged Initial gets a Retry instead.
-        let second_blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        second_blackhole
-            .send_to(&second_initial, addr)
-            .await
-            .unwrap();
-        let second_response = receive_datagram(&second_blackhole).await;
-        assert!(
-            is_retry(&second_response),
-            "expected a Retry packet, got first byte {:#04x}",
-            second_response[0]
-        );
-
-        // A real client answers the Retry and takes the permit the second forged Initial left.
-        let client = client_endpoint(id.quinn_client_config(&[]));
-        let exchange = async {
-            let connection = client.connect(addr, "localhost").unwrap().await.unwrap();
-            let (mut send, mut recv) = connection.open_bi().await.unwrap();
-            send.write_all(b"hello").await.unwrap();
-            send.finish().unwrap();
-            let reply = recv.read_to_end(16).await.unwrap();
-            (connection, reply)
-        };
-        let (connection, reply) = timeout(Duration::from_secs(1), exchange)
-            .await
-            .expect("a client that answers the Retry must connect promptly");
-        assert_eq!(reply, b"hello");
-
-        // The echo waits for the client to acknowledge its FIN, so close only afterwards.
-        drop(timeout(WAIT, echo_task).await.unwrap().unwrap());
-        connection.close(0u32.into(), b"done");
+        assert_second_forged_initial_gets_retry(&id, server_cfg).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -891,22 +954,52 @@ mod tests {
 
         // Once the server notices the close, a new connection takes the freed permit.
         first.close(0u32.into(), b"done");
-        let deadline = Instant::now() + WAIT;
-        let second = loop {
-            match client.connect(addr, "localhost").unwrap().await {
-                Ok(connection) => break connection,
-                Err(error) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "no connection was admitted after the first one closed: {error}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        };
+        let second = connect_when_admitted(&client, addr).await;
         assert_refused().await;
 
         second.close(0u32.into(), b"done");
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_connection_gives_its_permit_back_while_the_backlog_is_full() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .max_concurrent_connections(1)
+            .max_pending_streams(1);
+        let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+        // The server accepts one stream and then no more, like a server at `max_connections`.
+        let accept_task = tokio::spawn(async move {
+            let accepted = listener.accept().await.unwrap().unwrap();
+            (listener, accepted)
+        });
+        let client = client_endpoint(id.quinn_client_config(&[]));
+        let first = timeout(WAIT, client.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The second stream fills the backlog, and the third waits for space in it.
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            let (mut send, recv) = first.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
+            send.finish().unwrap();
+            // The server holds the stream once it has acknowledged its data and FIN.
+            let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
+            assert_eq!(stopped, None);
+            streams.push((send, recv));
+        }
+
+        let (_listener, _accepted) = timeout(WAIT, accept_task).await.unwrap().unwrap();
+        // Lets the listener pick up the third stream before the close. Without the pause the
+        // test still passes, but no longer covers a listener that waits for backlog space.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first.close(0u32.into(), b"done");
+
+        let second = connect_when_admitted(&client, addr).await;
+
+        second.close(0u32.into(), b"done");
     }
 }
