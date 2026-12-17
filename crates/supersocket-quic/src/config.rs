@@ -17,8 +17,12 @@ use rustls::{
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 100;
+#[cfg(feature = "client")]
+const DEFAULT_CLIENT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 0;
 const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 256;
 const DEFAULT_MAX_PENDING_STREAMS: usize = 128;
+/// Connection-level receive window, equal to quinn's default send window.
+const DEFAULT_RECEIVE_WINDOW: u64 = 10_000_000;
 
 #[derive(Clone)]
 struct RedactedKey(Arc<PrivateKeyDer<'static>>);
@@ -56,8 +60,10 @@ pub struct QuicServerConfig {
     max_idle_timeout: Option<Duration>,
     keep_alive_interval: Option<Duration>,
     max_concurrent_bidi_streams: u32,
+    receive_window: u64,
     pub(crate) handshake_timeout: Duration,
     pub(crate) max_concurrent_handshakes: usize,
+    pub(crate) max_concurrent_connections: Option<usize>,
     pub(crate) max_pending_streams: usize,
 }
 
@@ -94,9 +100,18 @@ impl QuicServerConfig {
     /// [`alpn_protocols`](Self::alpn_protocols), [`client_ca`](Self::client_ca),
     /// [`client_auth_optional`](Self::client_auth_optional),
     /// [`max_idle_timeout`](Self::max_idle_timeout),
-    /// [`keep_alive_interval`](Self::keep_alive_interval) or
-    /// [`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) is rejected during
-    /// validation.
+    /// [`keep_alive_interval`](Self::keep_alive_interval),
+    /// [`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) or
+    /// [`receive_window`](Self::receive_window) is rejected during validation.
+    ///
+    /// The transport defaults of the other constructors do not apply either: `config` keeps its
+    /// own [`quinn::TransportConfig`]. quinn's defaults accept QUIC DATAGRAM frames and
+    /// unidirectional streams that the listener never reads, and leave the connection-level
+    /// receive window unbounded, so limit them there when peers are untrusted. The listener
+    /// limits still apply: [`handshake_timeout`](Self::handshake_timeout),
+    /// [`max_concurrent_handshakes`](Self::max_concurrent_handshakes) and
+    /// [`max_concurrent_connections`](Self::max_concurrent_connections) with their Retry
+    /// packets, and [`max_pending_streams`](Self::max_pending_streams).
     pub fn with_quinn(config: quinn::ServerConfig) -> Self {
         Self::from_source(ServerSource::Quinn(config))
     }
@@ -111,8 +126,10 @@ impl QuicServerConfig {
             max_idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             keep_alive_interval: None,
             max_concurrent_bidi_streams: DEFAULT_MAX_CONCURRENT_BIDI_STREAMS,
+            receive_window: DEFAULT_RECEIVE_WINDOW,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_concurrent_handshakes: DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+            max_concurrent_connections: None,
             max_pending_streams: DEFAULT_MAX_PENDING_STREAMS,
         }
     }
@@ -165,22 +182,81 @@ impl QuicServerConfig {
         self
     }
 
+    /// Maximum number of bytes a client may send across all streams of one QUIC connection
+    /// beyond what the server has read. Default: 10 000 000 bytes.
+    ///
+    /// Each stream is also limited to quinn's stream receive window of 1.25 MB. Bytes count
+    /// against both windows from the moment they arrive, including bytes of streams that wait in
+    /// the [`max_pending_streams`](Self::max_pending_streams) backlog or that the listener has
+    /// not accepted yet, and stop counting once a session reads them. Once the window is full,
+    /// every stream of that connection waits until one of them is read. So while the server
+    /// accepts no new sessions, for example at
+    /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections),
+    /// streams that wait to be accepted can stall the sessions of the same connection. Must be
+    /// between 1 and 2^62 - 1.
+    pub fn receive_window(mut self, bytes: u64) -> Self {
+        self.receive_window = bytes;
+        self.transport_configured = true;
+        self
+    }
+
     /// Time allowed for an incoming QUIC connection to complete its TLS 1.3 handshake.
     /// Default: 10 seconds.
+    ///
+    /// It also bounds how long streams of a closed connection wait for room in a full
+    /// [`max_pending_streams`](Self::max_pending_streams) backlog, so lowering it to drop slow
+    /// handshakes sooner also drops those streams sooner.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self
     }
 
-    /// Maximum number of incoming QUIC handshakes in flight at once; excess attempts are refused
-    /// immediately. Default: 256.
+    /// Maximum number of incoming QUIC handshakes in flight at once. Default: 256.
+    ///
+    /// Once at least half of them, rounded up, are in flight, an Initial packet that carries no
+    /// address validation token is answered with a QUIC Retry packet instead of a handshake. Only
+    /// a client that receives packets at its source address can answer it, so Initial packets
+    /// with forged source addresses occupy at most half of the handshakes, rounded up. quinn
+    /// clients answer Retry packets automatically. An attempt that finds no handshake free is
+    /// refused, after the Retry if it carried no token.
     pub fn max_concurrent_handshakes(mut self, limit: usize) -> Self {
         self.max_concurrent_handshakes = limit;
         self
     }
 
+    /// Maximum number of QUIC connections served at once, counted from the start of their
+    /// handshake until they close. Default: unlimited.
+    ///
+    /// A closed connection still counts while its streams wait for room in a full
+    /// [`max_pending_streams`](Self::max_pending_streams) backlog, for up to
+    /// [`handshake_timeout`](Self::handshake_timeout) after the close.
+    ///
+    /// Like with [`max_concurrent_handshakes`](Self::max_concurrent_handshakes), once at least
+    /// half of these connections, rounded up, are in use, an Initial packet without an address
+    /// validation token gets a Retry packet. So Initial packets with forged source addresses
+    /// occupy at most half of the connections, rounded up, each for up to
+    /// [`handshake_timeout`](Self::handshake_timeout). While that many are in use, a new
+    /// connection takes one more round trip, unless its client presents a token that the server
+    /// gave it on an earlier connection. `QuicConnector` keeps such tokens between connections
+    /// only with a `QuicClientConfig::with_quinn` configuration, whose quinn configuration shares
+    /// one token store across them. An attempt that finds no connection free is refused, after
+    /// the Retry if it carried no token.
+    ///
+    /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections)
+    /// counts sessions, one per stream, so it does not limit connections that open no stream.
+    /// Must be between 1 and [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
+    pub fn max_concurrent_connections(mut self, limit: usize) -> Self {
+        self.max_concurrent_connections = Some(limit);
+        self
+    }
+
     /// Capacity of the accepted bidirectional stream backlog waiting for the server to poll
     /// [`Listener::accept`](supersocket_server::Listener::accept). Default: 128.
+    ///
+    /// While the backlog is full, further streams wait for room in it. Once their connection has
+    /// closed, they wait at most [`handshake_timeout`](Self::handshake_timeout) longer. Then they
+    /// are dropped together with the data the peer sent on them, and the connection gives back
+    /// its [`max_concurrent_connections`](Self::max_concurrent_connections) permit.
     pub fn max_pending_streams(mut self, limit: usize) -> Self {
         self.max_pending_streams = limit;
         self
@@ -198,14 +274,26 @@ impl QuicServerConfig {
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_concurrent_handshakes) {
             return Err(invalid("invalid QUIC max_concurrent_handshakes limit"));
         }
+        if self
+            .max_concurrent_connections
+            .is_some_and(|limit| !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit))
+        {
+            return Err(invalid("invalid QUIC max_concurrent_connections limit"));
+        }
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_pending_streams) {
             return Err(invalid("invalid QUIC max_pending_streams capacity"));
+        }
+        if self.max_concurrent_bidi_streams < 1 {
+            return Err(invalid(
+                "QUIC max_concurrent_bidi_streams must be at least 1",
+            ));
         }
 
         let transport = build_transport(
             self.max_idle_timeout,
             self.keep_alive_interval,
             self.max_concurrent_bidi_streams,
+            self.receive_window,
         )?;
 
         match &self.source {
@@ -341,6 +429,7 @@ pub struct QuicClientConfig {
     max_idle_timeout: Option<Duration>,
     keep_alive_interval: Option<Duration>,
     max_concurrent_bidi_streams: u32,
+    receive_window: u64,
     pub(crate) handshake_timeout: Duration,
 }
 
@@ -419,9 +508,14 @@ impl QuicClientConfig {
     /// Because `config` already owns TLS and QUIC transport settings, setting
     /// [`alpn_protocols`](Self::alpn_protocols),
     /// [`max_idle_timeout`](Self::max_idle_timeout),
-    /// [`keep_alive_interval`](Self::keep_alive_interval) or
-    /// [`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) is rejected during
-    /// validation.
+    /// [`keep_alive_interval`](Self::keep_alive_interval),
+    /// [`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) or
+    /// [`receive_window`](Self::receive_window) is rejected during validation.
+    ///
+    /// The transport defaults of the other constructors do not apply either: `config` keeps its
+    /// own [`quinn::TransportConfig`]. quinn's defaults accept QUIC DATAGRAM frames and let the
+    /// server open bidirectional and unidirectional streams that nobody reads, and leave the
+    /// connection-level receive window unbounded, so limit them there when servers are untrusted.
     pub fn with_quinn(config: quinn::ClientConfig) -> Self {
         Self::from_source(ClientSource::Quinn(config))
     }
@@ -433,7 +527,8 @@ impl QuicClientConfig {
             transport_configured: false,
             max_idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             keep_alive_interval: None,
-            max_concurrent_bidi_streams: DEFAULT_MAX_CONCURRENT_BIDI_STREAMS,
+            max_concurrent_bidi_streams: DEFAULT_CLIENT_MAX_CONCURRENT_BIDI_STREAMS,
+            receive_window: DEFAULT_RECEIVE_WINDOW,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
@@ -464,10 +559,26 @@ impl QuicClientConfig {
         self
     }
 
-    /// Maximum number of concurrent peer-initiated bidirectional streams per QUIC connection.
-    /// Default: 100.
+    /// Maximum number of concurrent bidirectional streams the server may open on a QUIC
+    /// connection. Default: 0.
+    ///
+    /// A client never accepts streams that the server opens, so a nonzero value only lets the
+    /// server open streams that nobody reads, whose data the client still buffers and
+    /// acknowledges up to the receive windows.
     pub fn max_concurrent_bidi_streams(mut self, limit: u32) -> Self {
         self.max_concurrent_bidi_streams = limit;
+        self.transport_configured = true;
+        self
+    }
+
+    /// Maximum number of bytes the server may send across all streams of one QUIC connection
+    /// beyond what the client has read. Default: 10 000 000 bytes.
+    ///
+    /// Each stream is also limited to quinn's stream receive window of 1.25 MB. Once the window
+    /// is full, every stream of that connection waits until one of them is read. Must be between
+    /// 1 and 2^62 - 1.
+    pub fn receive_window(mut self, bytes: u64) -> Self {
+        self.receive_window = bytes;
         self.transport_configured = true;
         self
     }
@@ -493,6 +604,7 @@ impl QuicClientConfig {
             self.max_idle_timeout,
             self.keep_alive_interval,
             self.max_concurrent_bidi_streams,
+            self.receive_window,
         )?;
 
         match &self.source {
@@ -554,6 +666,7 @@ fn build_transport(
     max_idle_timeout: Option<Duration>,
     keep_alive_interval: Option<Duration>,
     max_concurrent_bidi_streams: u32,
+    receive_window: u64,
 ) -> io::Result<quinn::TransportConfig> {
     let idle_timeout = match max_idle_timeout {
         Some(idle) => {
@@ -581,17 +694,23 @@ fn build_transport(
         }
     }
 
-    if max_concurrent_bidi_streams < 1 {
-        return Err(invalid(
-            "QUIC max_concurrent_bidi_streams must be at least 1",
-        ));
-    }
+    let receive_window = match quinn::VarInt::from_u64(receive_window) {
+        Ok(window) if window.into_inner() > 0 => window,
+        _ => {
+            return Err(invalid(
+                "QUIC receive_window must be between 1 and 2^62 - 1 bytes",
+            ));
+        }
+    };
 
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(idle_timeout);
     transport.keep_alive_interval(keep_alive_interval);
     transport.max_concurrent_bidi_streams(max_concurrent_bidi_streams.into());
     transport.max_concurrent_uni_streams(0u32.into());
+    transport.receive_window(receive_window);
+    // Neither end reads QUIC DATAGRAM frames, so do not offer to buffer them.
+    transport.datagram_receive_buffer_size(None);
     Ok(transport)
 }
 
@@ -748,11 +867,29 @@ mod tests {
             .validate()
             .unwrap();
 
+        base.clone()
+            .receive_window(1)
+            .max_concurrent_connections(1)
+            .validate()
+            .unwrap();
+
+        base.clone()
+            .receive_window(quinn::VarInt::MAX.into_inner())
+            .max_concurrent_connections(tokio::sync::Semaphore::MAX_PERMITS)
+            .validate()
+            .unwrap();
+
         assert_invalid(base.clone().handshake_timeout(Duration::ZERO).validate());
         assert_invalid(base.clone().max_concurrent_handshakes(0).validate());
         assert_invalid(
             base.clone()
                 .max_concurrent_handshakes(tokio::sync::Semaphore::MAX_PERMITS + 1)
+                .validate(),
+        );
+        assert_invalid(base.clone().max_concurrent_connections(0).validate());
+        assert_invalid(
+            base.clone()
+                .max_concurrent_connections(tokio::sync::Semaphore::MAX_PERMITS + 1)
                 .validate(),
         );
         assert_invalid(base.clone().max_pending_streams(0).validate());
@@ -762,6 +899,12 @@ mod tests {
                 .validate(),
         );
         assert_invalid(base.clone().max_concurrent_bidi_streams(0).validate());
+        assert_invalid(base.clone().receive_window(0).validate());
+        assert_invalid(
+            base.clone()
+                .receive_window(quinn::VarInt::MAX.into_inner() + 1)
+                .validate(),
+        );
         assert_invalid(
             base.clone()
                 .max_idle_timeout(Some(Duration::ZERO))
@@ -828,6 +971,17 @@ mod tests {
 
         let from_quinn = QuicServerConfig::with_quinn(quinn_cfg);
         from_quinn.validate().unwrap();
+
+        // Listener limits are not transport settings, so they combine with a quinn config.
+        from_quinn
+            .clone()
+            .handshake_timeout(Duration::from_secs(2))
+            .max_concurrent_handshakes(8)
+            .max_concurrent_connections(8)
+            .max_pending_streams(8)
+            .validate()
+            .unwrap();
+
         assert_invalid(from_quinn.clone().alpn_protocols(["h3"]).validate());
         assert_invalid(from_quinn.clone().client_ca("ca.pem").validate());
         assert_invalid(from_quinn.clone().client_auth_optional(true).validate());
@@ -843,6 +997,7 @@ mod tests {
                 .keep_alive_interval(Some(Duration::from_secs(2)))
                 .validate(),
         );
+        assert_invalid(from_quinn.clone().receive_window(64 * 1024).validate());
         assert_invalid(from_quinn.max_concurrent_bidi_streams(16).validate());
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -903,8 +1058,30 @@ mod tests {
             0xde, 0xad, 0xbe, 0xef,
         ])]));
 
+        // Unlike a server, a client may refuse every peer-initiated stream.
+        base.clone()
+            .max_concurrent_bidi_streams(0)
+            .validate()
+            .unwrap();
+
+        base.clone()
+            .max_concurrent_bidi_streams(8)
+            .receive_window(1)
+            .validate()
+            .unwrap();
+
+        base.clone()
+            .receive_window(quinn::VarInt::MAX.into_inner())
+            .validate()
+            .unwrap();
+
         assert_invalid(base.clone().handshake_timeout(Duration::ZERO).validate());
-        assert_invalid(base.clone().max_concurrent_bidi_streams(0).validate());
+        assert_invalid(base.clone().receive_window(0).validate());
+        assert_invalid(
+            base.clone()
+                .receive_window(quinn::VarInt::MAX.into_inner() + 1)
+                .validate(),
+        );
         assert_invalid(
             base.clone()
                 .max_idle_timeout(Some(Duration::ZERO))
@@ -943,6 +1120,7 @@ mod tests {
                 .keep_alive_interval(Some(Duration::from_secs(2)))
                 .validate(),
         );
+        assert_invalid(from_quinn.clone().receive_window(64 * 1024).validate());
         assert_invalid(from_quinn.max_concurrent_bidi_streams(16).validate());
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
