@@ -1170,7 +1170,9 @@ server.shutdown().await;
   open a stream and so create no session for `ServerOptions::max_connections` to count. While at
   least half of the connections are in use, a new connection takes one more round trip for the
   Retry, unless its client presents a token that the server sent it on an earlier connection;
-  `QuicConnector` keeps such tokens only with a `QuicClientConfig::with_quinn` configuration. While
+  `QuicConnector` (and its clones) reuses one `quinn::ClientConfig` and therefore keeps such
+  tokens across its connections, while separate `QuicConnector` instances share them only with a
+  `QuicClientConfig::with_quinn` configuration. While
   the `max_pending_streams` backlog is full, streams of a closed connection wait for room for at
   most `handshake_timeout`, during which the connection still counts toward
   `max_concurrent_connections`; then they are dropped with the data sent on them. On both ends,

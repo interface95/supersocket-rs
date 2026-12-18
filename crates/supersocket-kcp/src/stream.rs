@@ -94,6 +94,15 @@ pub(crate) struct KcpStream {
     mss: usize,
 }
 
+#[cfg(feature = "client")]
+pub(crate) fn client_buffer_len(limit: usize) -> usize {
+    if cfg!(windows) {
+        65_536
+    } else {
+        limit + 1
+    }
+}
+
 impl KcpStream {
     pub(crate) fn server(route: Route, config: &KcpConfig) -> Self {
         let conv = route.conv;
@@ -109,13 +118,14 @@ impl KcpStream {
         pending: Option<Bytes>,
         config: &KcpConfig,
     ) -> Self {
+        let limit = config.receive_limit();
         let link = Link::Client {
             socket,
             pending,
-            buffer: vec![0; 65_536],
+            buffer: vec![0; client_buffer_len(limit)],
             conv,
             window: config.core.rcv_wnd,
-            limit: config.receive_limit(),
+            limit,
         };
         Self::start(link, conv, config)
     }

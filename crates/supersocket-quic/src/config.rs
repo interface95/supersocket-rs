@@ -237,9 +237,10 @@ impl QuicServerConfig {
     /// occupy at most half of the connections, rounded up, each for up to
     /// [`handshake_timeout`](Self::handshake_timeout). While that many are in use, a new
     /// connection takes one more round trip, unless its client presents a token that the server
-    /// gave it on an earlier connection. `QuicConnector` keeps such tokens between connections
-    /// only with a `QuicClientConfig::with_quinn` configuration, whose quinn configuration shares
-    /// one token store across them. An attempt that finds no connection free is refused, after
+    /// gave it on an earlier connection. `QuicConnector` (and its clones) reuses one
+    /// `quinn::ClientConfig`, so it keeps such tokens across its connections; separate
+    /// `QuicConnector` instances share them only with a `QuicClientConfig::with_quinn`
+    /// configuration, whose quinn configuration shares one token store across them. An attempt that finds no connection free is refused, after
     /// the Retry if it carried no token.
     ///
     /// [`ServerOptions::max_connections`](supersocket_server::ServerOptions::max_connections)
