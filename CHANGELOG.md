@@ -7,6 +7,11 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 ### KCP (`supersocket-kcp`, feature `kcp`)
 
+- `KcpConnector::connect` now returns `TimedOut` when the handshake timeout budget is exhausted
+  across resolved addresses in `KcpHandshake::Standard` mode, and `KcpStream::client` /
+  `KcpConnector` size their UDP receive buffers to `config.receive_limit() + 1` on Unix (or
+  `65_536` on Windows) instead of allocating 64 KiB per connection.
+
 - In SuperSocket mode the listener derives each conversation ID from the client's address and a
   per-listener key, follows the hello reply with a KCP window probe, and creates the session
   only when the first data or a window size with that ID arrives from the same address. A window
@@ -74,6 +79,10 @@ Notable changes to supersocket-rs are recorded here. The format follows
   do reports after 1,024 of them in a row without a datagram.
 
 ### QUIC (`supersocket-quic`, feature `quic`)
+
+- `QuicConnector` (and its clones) now caches its built `quinn::ClientConfig` across dials,
+  avoiding per-connection `rustls::ClientConfig` reconstruction and preserving QUIC address
+  validation tokens (`NEW_TOKEN`) across connections.
 
 - Once at least half of `max_concurrent_handshakes` are in flight, `QuicListener` answers Initial
   packets without an address validation token with a QUIC Retry packet, so handshakes from forged
@@ -247,6 +256,11 @@ The first preview release on crates.io. The API may still change between preview
 
 ### KCP (`supersocket-kcp`, feature `kcp`)
 
+- `KcpConnector::connect` now returns `TimedOut` when the handshake timeout budget is exhausted
+  across resolved addresses in `KcpHandshake::Standard` mode, and `KcpStream::client` /
+  `KcpConnector` size their UDP receive buffers to `config.receive_limit() + 1` on Unix (or
+  `65_536` on Windows) instead of allocating 64 KiB per connection.
+
 - `listen_kcp`, `KcpListenerFactory` and `KcpListener` serve reliable streams over UDP.
   Sessions have bounded queues, independent retransmission and keep-alive timers, and can drain
   after `stop_accepting`. Standard KCP and the .NET SuperSocket.Kcp hello are supported.
@@ -255,6 +269,10 @@ The first preview release on crates.io. The API may still change between preview
   and `kcp_echo_client` examples.
 
 ### QUIC (`supersocket-quic`, feature `quic`)
+
+- `QuicConnector` (and its clones) now caches its built `quinn::ClientConfig` across dials,
+  avoiding per-connection `rustls::ClientConfig` reconstruction and preserving QUIC address
+  validation tokens (`NEW_TOKEN`) across connections.
 
 - `listen_quic`, `QuicListenerFactory` and `QuicListener` serve QUIC over UDP with TLS 1.3
   (`quinn` and `rustls`), turning each client-initiated bidirectional stream into a `Session`

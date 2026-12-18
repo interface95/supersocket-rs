@@ -1,7 +1,7 @@
 use std::{
-    io,
+    fmt, io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -23,11 +23,22 @@ use crate::{
 /// and opens one bidirectional stream on it. To multiplex several `EasyClient` streams over one
 /// QUIC connection, call [`connect_connection`](Self::connect_connection) and pass clones of the
 /// returned [`QuicConnection`] to `ClientBuilder::transport`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct QuicConnector {
     config: QuicClientConfig,
+    cached_config: Arc<OnceLock<quinn::ClientConfig>>,
     local_addr: Option<SocketAddr>,
     server_name: Option<String>,
+}
+
+impl fmt::Debug for QuicConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicConnector")
+            .field("config", &self.config)
+            .field("local_addr", &self.local_addr)
+            .field("server_name", &self.server_name)
+            .finish()
+    }
 }
 
 impl QuicConnector {
@@ -36,6 +47,7 @@ impl QuicConnector {
     pub fn new(config: QuicClientConfig) -> Self {
         Self {
             config,
+            cached_config: Arc::new(OnceLock::new()),
             local_addr: None,
             server_name: None,
         }
@@ -67,13 +79,23 @@ impl QuicConnector {
         self.connect_addresses(target, server_name, addresses).await
     }
 
+    fn client_config(&self) -> io::Result<quinn::ClientConfig> {
+        if let Some(config) = self.cached_config.get() {
+            return Ok(config.clone());
+        }
+
+        let config = self.config.build_quinn()?;
+        let _ = self.cached_config.set(config.clone());
+        Ok(config)
+    }
+
     async fn connect_addresses(
         &self,
         target: impl std::fmt::Display,
         server_name: &str,
         mut addresses: Vec<SocketAddr>,
     ) -> io::Result<QuicConnection> {
-        let client_config = self.config.build_quinn()?;
+        let client_config = self.client_config()?;
         let runtime = tokio_runtime()?;
         if let Some(local) = self.local_addr {
             addresses.retain(|peer| peer.is_ipv4() == local.is_ipv4());
@@ -100,8 +122,7 @@ impl QuicConnector {
                 .config
                 .handshake_timeout
                 .saturating_sub(started.elapsed());
-            let budget = remaining / (addresses.len() - index) as u32;
-            if budget.is_zero() {
+            if remaining.is_zero() {
                 if last_error.is_none() {
                     last_error = Some(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -110,6 +131,9 @@ impl QuicConnector {
                 }
                 break;
             }
+
+            let budget =
+                (remaining / (addresses.len() - index) as u32).max(Duration::from_nanos(1));
 
             let attempt = match &shared_endpoint {
                 Some((endpoint, local_addr)) => {
@@ -597,5 +621,74 @@ mod tests {
             "the client must not grant the server any bidirectional streams"
         );
         client.close(0, b"done");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connector_caches_client_config_and_reuses_address_validation_token() {
+        let id = TestIdentity::generate();
+        let server_cfg = QuicServerConfig::from_der(vec![id.cert_der.clone()], id.private_key())
+            .max_concurrent_connections(2);
+        let mut listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap();
+        let addr = listener.local_addr();
+
+        let server_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _info) = listener.accept().await.unwrap().unwrap();
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await.unwrap();
+                stream.write_all(&byte).await.unwrap();
+                held.push(stream);
+            }
+            (listener, held)
+        });
+
+        let connector = QuicConnector::new(QuicClientConfig::from_der_ca([id.cert_der]).unwrap())
+            .server_name("localhost");
+        assert!(connector.cached_config.get().is_none());
+
+        // First connection: receives a NEW_TOKEN from the server after exchanging 1 byte.
+        let mut conn1 = Connector::connect(&connector, &addr.into(), None)
+            .await
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(connector.cached_config.get().is_some());
+        conn1.write_all(b"a").await.unwrap();
+        let mut reply = [0u8; 1];
+        conn1.read_exact(&mut reply).await.unwrap();
+        conn1.shutdown().await.unwrap();
+        drop(conn1);
+
+        // Second connection via a clone shares the cached `quinn::ClientConfig` and its token store.
+        let cloned = connector.clone();
+        assert!(Arc::ptr_eq(&connector.cached_config, &cloned.cached_config));
+        let mut conn2 = Connector::connect(&cloned, &addr.into(), None)
+            .await
+            .unwrap()
+            .into_parts()
+            .0;
+        conn2.write_all(b"b").await.unwrap();
+        conn2.read_exact(&mut reply).await.unwrap();
+        conn2.shutdown().await.unwrap();
+        drop(conn2);
+
+        // Third connection via the original connector also reuses the cached config.
+        let mut conn3 = Connector::connect(&connector, &addr.into(), None)
+            .await
+            .unwrap()
+            .into_parts()
+            .0;
+        conn3.write_all(b"c").await.unwrap();
+        conn3.read_exact(&mut reply).await.unwrap();
+        conn3.shutdown().await.unwrap();
+        drop(conn3);
+
+        drop(
+            timeout(Duration::from_secs(5), server_task)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
     }
 }
