@@ -33,7 +33,7 @@
 //! - `gzip`: gzip compression of connections, `GzipLayer` for the server and, with `client`,
 //!   `GzipConnector` for the client.
 //! - `codec`: `CodecFilter`, which runs a `tokio_util::codec::Decoder` as a pipeline filter.
-//! - `command-discovery`: automatic command registration with `#[command]` and
+//! - `command-discovery`: automatic command registration with `#[command]`, `#[command_filter]` and
 //!   `Commands::discover` (plus `WebSocketCommands::discover` with `websocket`).
 //! - `json`: commands whose package body is JSON: `JsonCommand`, and with `websocket`
 //!   `JsonWebSocketCommand`.
@@ -52,7 +52,7 @@ pub use supersocket_http as http;
 #[cfg(feature = "kcp")]
 pub use supersocket_kcp as kcp;
 #[cfg(feature = "command-discovery")]
-pub use supersocket_macros::command;
+pub use supersocket_macros::{command, command_filter};
 pub use supersocket_proto as proto;
 #[cfg(feature = "codec")]
 pub use supersocket_proto::CodecFilter;
@@ -120,7 +120,7 @@ pub mod prelude {
     #[cfg(feature = "kcp")]
     pub use supersocket_kcp::KcpServerBuilderExt;
     #[cfg(feature = "command-discovery")]
-    pub use supersocket_macros::command;
+    pub use supersocket_macros::{command, command_filter};
     #[cfg(feature = "quic")]
     pub use supersocket_quic::QuicServerBuilderExt;
     #[cfg(feature = "config")]

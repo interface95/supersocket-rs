@@ -120,6 +120,19 @@ impl<P: KeyedPackage, S: Send + Sync + 'static> WebSocketCommands<P, S> {
         self
     }
 
+    /// Adapts a discovered command once before applying its stack of server filters.
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn adapt_command(
+        &mut self,
+        command: impl WebSocketCommand<P, S>,
+    ) -> (
+        &mut Commands<P, WebSocketState<S>>,
+        impl AsyncCommand<P, WebSocketState<S>>,
+    ) {
+        (&mut self.commands, Adapted(command))
+    }
+
     /// Registers every ungrouped WebSocket command discovered for this exact `(P, S)` pair.
     ///
     /// Commands annotated with a `group` are skipped; use [`discover_group`](Self::discover_group)
