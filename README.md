@@ -170,7 +170,7 @@ commands, middleware, and PROXY protocol support work without enabling any optio
 | `deflate` | Implies `websocket` | RFC 7692 `permessage-deflate` (`CompressionOptions`) for server and (with `client`) client | — |
 | `gzip` | Adds `GzipConnector` with `client` | Bidirectional gzip stream compression (`GzipLayer`) | — |
 | `codec` | — | `CodecFilter` adapting any `tokio_util::codec::Decoder` | — |
-| `command-discovery` | Adds `WebSocketCommands::discover*` with `websocket` | `#[command]` proc-macro, `Commands::discover`, `Commands::discover_group` | `command` (`#[command]`) |
+| `command-discovery` | Adds `WebSocketCommands::discover*` with `websocket` | `#[command]`, `#[command_filter]`, `Commands::discover`, `Commands::discover_group` | `command`, `command_filter` |
 | `json` | Adds `JsonWebSocketCommand` with `websocket` | `JsonCommand` / `Json` for JSON-bodied commands | — |
 | `udp` | Server-side only (`UdpClient` uses `client`) | `UdpListener`, `UdpListenerFactory`, `SessionKey`, `RouteResolver` | `UdpServerBuilderExt` |
 | `kcp` | Adds `KcpConnector` with `client` | Reliable ordered KCP streams over UDP (`KcpListener`, `KcpConfig`, `KcpHandshake`) | `KcpServerBuilderExt` |
@@ -274,7 +274,7 @@ buffers back to thread-local pools.
 | `supersocket-connection` | Shared server/client I/O core: `PackageReader`, `SendQueue` / `QueueWriter`, `Rewind`, `send_fmt!`, `catch_panic`, gzip |
 | `supersocket-server` | `Server` / `ServerBuilder`, `Session`, `Commands`, `Middleware`, `StreamLayer`, PROXY protocol, TLS, `ServerOptions`, `Bootstrap` / `ServerHost` |
 | `supersocket-client` | `EasyClient`, `UdpClient`, `Connector` / `ConnectorChain`, proxy connectors, `TypedClientSender` |
-| `supersocket-macros` | `#[command]` procedural macro for attribute-based command discovery (`command-discovery` feature) |
+| `supersocket-macros` | `#[command]` and `#[command_filter]` procedural macros for command discovery (`command-discovery` feature) |
 | `supersocket-websocket` | RFC 6455 `WebSocketServer`, `WebSocketClient`, `permessage-deflate`, custom extensions, standalone `WebSocketCodec` / `WebSocketStream` |
 | `supersocket-udp` | `UdpListener`, `UdpListenerFactory`, `SessionKey`, `RouteResolver` |
 | `supersocket-kcp` | Reliable ordered KCP streams over UDP (`KcpListener`, `KcpConfig`, `KcpHandshake`, `KcpConnector`) |
@@ -528,13 +528,21 @@ use supersocket::prelude::*;
 #[command]
 struct Add;
 
-#[command(group = "admin", filter = RequireLogin)]
+#[command(group = "admin")]
+#[command_filter(RequireLogin)]
+#[command_filter(Audit)]
 struct Secret;
 
 Server::builder(CommandLineFilter::default).commands(|commands| {
     commands.discover().discover_group("admin").filter(Timing);
 })
 ```
+
+Each `#[command_filter(expr)]` adds one `CommandFilter` to this command. Below `#[command]`,
+these attributes need no separate import. In this example,
+`RequireLogin` runs before `Audit`. If login fails, both `Audit` and `Secret` are skipped.
+On success, the callbacks run in reverse order after `Secret` finishes. If you also specify
+`#[command(filter = expr)]`, that filter wraps the entire stack.
 
 `discover()` loads only ungrouped commands, while `discover_group("admin")` loads only commands
 in that group. Groups select which commands are registered and do not enforce authorization.

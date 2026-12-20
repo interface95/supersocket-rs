@@ -722,14 +722,28 @@ impl<P: KeyedPackage, S: SessionState> Commands<P, S> {
         filter: impl CommandFilter<P, S>,
         key: P::Key,
     ) -> &mut Self {
-        self.insert_command(
-            key.clone(),
-            Filtered {
-                command,
-                filter,
-                key,
-            },
-        )
+        let command = self.wrap_filter(command, filter, Some(&key));
+        self.insert_command(key, command)
+    }
+
+    /// Wraps one layer of a discovered command, preserving its registration key at every layer.
+    #[cfg(feature = "command-discovery")]
+    #[doc(hidden)]
+    pub fn wrap_filter<C, F>(
+        &self,
+        command: C,
+        filter: F,
+        key: Option<&P::Key>,
+    ) -> Filtered<C, F, P::Key>
+    where
+        C: AsyncCommand<P, S>,
+        F: CommandFilter<P, S>,
+    {
+        Filtered {
+            key: key.cloned().unwrap_or_else(|| command.key()),
+            command,
+            filter,
+        }
     }
 
     /// Adds a filter that runs around every command. Filters run in the order they were added

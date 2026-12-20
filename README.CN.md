@@ -131,7 +131,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | `deflate` | 自动开启 `websocket` | RFC 7692 `permessage-deflate`（`CompressionOptions`），服务端与（配合 `client`）客户端均支持 | — |
 | `gzip` | 配合 `client` 解锁 `GzipConnector` | 连接双向 gzip 压缩（`GzipLayer`） | — |
 | `codec` | — | `CodecFilter`，将任意 `tokio_util::codec::Decoder` 作为协议过滤器运行 | — |
-| `command-discovery` | 配合 `websocket` 解锁 `WebSocketCommands::discover*` | `#[command]` 属性宏、`Commands::discover`、`Commands::discover_group` | `command`（`#[command]`） |
+| `command-discovery` | 配合 `websocket` 解锁 `WebSocketCommands::discover*` | `#[command]`、`#[command_filter]`、`Commands::discover`、`Commands::discover_group` | `command`、`command_filter` |
 | `json` | 配合 `websocket` 解锁 `JsonWebSocketCommand` | 正文为 JSON 的命令 `JsonCommand` / `Json` | — |
 | `udp` | 仅用于服务端（`UdpClient` 属于 `client`） | `UdpListener`、`UdpListenerFactory`、`SessionKey`、`RouteResolver` | `UdpServerBuilderExt` |
 | `kcp` | 配合 `client` 解锁 `KcpConnector` | UDP 上的可靠有序 KCP 流（`KcpListener`、`KcpConfig`、`KcpHandshake`） | `KcpServerBuilderExt` |
@@ -228,7 +228,7 @@ Listener / accept（max_connections 名额）
 | `supersocket-connection` | 底层连接读写器（`PackageReader`）、单任务内联批量 `SendQueue` / `QueueWriter`、`Rewind`、可选 `gzip` 流、`send_fmt!` 与 panic 隔离 |
 | `supersocket-server` | 核心服务端、会话、命令、中间件、调度器、TLS、PROXY protocol、配置与 `Bootstrap` / `ServerHost` |
 | `supersocket-client` | `EasyClient`、`UdpClient`、`TypedClientSender`、`Connector` / `ConnectorChain` 与代理连接器 |
-| `supersocket-macros` | `#[command]` 过程宏，用于启动期命令自动发现（`command-discovery` feature） |
+| `supersocket-macros` | `#[command]` 和 `#[command_filter]` 过程宏，用于启动期命令自动发现（`command-discovery` feature） |
 | `supersocket-websocket` | RFC 6455 WebSocket 服务端、客户端、`permessage-deflate`、自定义扩展与独立编解码器 |
 | `supersocket-udp` | `UdpListener`、`UdpListenerFactory`、`SessionKey` 与异步 `RouteResolver` |
 | `supersocket-kcp` | 基于 UDP 的 KCP 监听器、连接器与 SuperSocket.Kcp Hello 握手 |
@@ -423,13 +423,17 @@ use supersocket::prelude::*;
 #[command]
 struct Add;
 
-#[command(group = "admin", filter = RequireLogin)]
+#[command(group = "admin")]
+#[command_filter(RequireLogin)]
+#[command_filter(Audit)]
 struct Secret;
 
 Server::builder(CommandLineFilter::default).commands(|commands| {
     commands.discover().discover_group("admin").filter(Timing);
 })
 ```
+
+写在 `#[command]` 下方的 `#[command_filter(expr)]` 无需单独导入。每个属性为当前命令添加一个 `CommandFilter`，按从上到下的顺序执行。上例先执行 `RequireLogin`，未登录时跳过 `Audit` 和 `Secret`。放行后，`Secret` 执行完会依次调用 `Audit` 和 `RequireLogin` 的 `on_executed`。如果同时指定 `#[command(filter = expr)]`，该过滤器在最外层，最先进入、最后退出。
 
 - `discover()` 只加载未分组的命令，`discover_group("admin")` 只加载对应分组，分组本身不做鉴权。
 - 可以在同一闭包里与 `add(...)` 混用，以注册需要传入运行时依赖的命令；重复的 key 会在配置时触发 panic。

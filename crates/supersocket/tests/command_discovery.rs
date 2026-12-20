@@ -46,11 +46,29 @@ mod auth {
     }
 }
 
+struct Trace(&'static str);
+
+impl CommandFilter<CommandPackage> for Trace {
+    async fn on_executing(&self, session: &Session, _package: &CommandPackage) -> bool {
+        session.send(format!("enter {}\r\n", self.0)).await.unwrap();
+        true
+    }
+
+    async fn on_executed(&self, session: &Session, key: &String, _result: &HandlerResult) {
+        session
+            .send(format!("exit {} {key}\r\n", self.0))
+            .await
+            .unwrap();
+    }
+}
+
 mod grouped {
-    use super::auth::RequireLogin;
+    use super::{Trace, auth::RequireLogin};
     use supersocket::prelude::*;
 
-    #[command(group = "admin", key = "PRIVATE", filter = RequireLogin)]
+    #[command(group = "admin", key = "PRIVATE", filter = Trace("outer"))]
+    #[command_filter(RequireLogin)]
+    #[command_filter(Trace("inner"))]
     pub(super) struct Secret;
 
     impl AsyncCommand<CommandPackage> for Secret {
@@ -141,7 +159,7 @@ async fn ungrouped_discovery_mixes_with_manual_registration_and_excludes_named_g
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn group_is_exact_and_preserves_authentication_and_command_identity() {
+async fn group_is_exact_and_preserves_stacked_filter_order_and_command_identity() {
     let (server, address) = start(Server::builder(CommandLineFilter::default).commands(
         |commands| {
             commands
@@ -175,10 +193,16 @@ async fn group_is_exact_and_preserves_authentication_and_command_identity() {
         .await;
 
     for expected in [
+        "enter outer",
         "login first",
+        "exit outer PRIVATE",
         "welcome",
+        "enter outer",
+        "enter inner",
         "42",
+        "exit inner PRIVATE",
         "checked PRIVATE",
+        "exit outer PRIVATE",
         "unknown SECRET",
         "unknown ECHO",
     ] {
@@ -283,6 +307,7 @@ mod json_discovery {
     use supersocket::JsonCommand;
 
     #[command(json, filter = auth::RequireLogin)]
+    #[command_filter(Trace("json"))]
     struct JsonPing;
 
     impl JsonCommand for JsonPing {
@@ -314,7 +339,9 @@ mod json_discovery {
             .await;
         assert_eq!(client.line().await, "login first");
         assert_eq!(client.line().await, "welcome");
+        assert_eq!(client.line().await, "enter json");
         assert_eq!(client.line().await, "JSON_PONG 7");
+        assert_eq!(client.line().await, "exit json JSON_PING");
         assert_eq!(client.line().await, "checked JSON_PING");
 
         server.shutdown().await;
@@ -388,7 +415,27 @@ mod websocket_discovery {
         }
     }
 
-    #[command(websocket, group = "ws_admin", key = "WS_KICK", filter = RequireWsLogin)]
+    struct RequireTarget;
+
+    impl CommandFilter<CommandPackage, WebSocketState<()>> for RequireTarget {
+        async fn on_executing(
+            &self,
+            session: &Session<WebSocketState<()>>,
+            package: &CommandPackage,
+        ) -> bool {
+            if package.body.is_empty() {
+                let ws = WebSocketSession::from(session.clone());
+                ws.send_text("target required").await.unwrap();
+                return false;
+            }
+
+            true
+        }
+    }
+
+    #[command_filter(RequireWsLogin)]
+    #[command(websocket, group = "ws_admin", key = "WS_KICK")]
+    #[command_filter(RequireTarget)]
     struct WsKick;
 
     impl WebSocketCommand<CommandPackage> for WsKick {
@@ -447,9 +494,10 @@ mod websocket_discovery {
 
         for (msg, expected) in [
             ("LOGIN", "unknown LOGIN"),
-            ("WS_KICK user", "ws login first"),
+            ("WS_KICK", "ws login first"),
             ("WS_LOGIN", "ws welcome"),
             ("WS_SECRET", "ws-42"),
+            ("WS_KICK", "target required"),
             ("WS_KICK user", "kicked user"),
             ("WS_KICK_RAW", "unknown WS_KICK_RAW"),
             #[cfg(feature = "json")]

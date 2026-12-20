@@ -5,6 +5,12 @@ Notable changes to supersocket-rs are recorded here. The format follows
 
 ## [Unreleased]
 
+### Command discovery (feature `command-discovery`)
+
+- Stack `#[command_filter(expr)]` attributes on a `#[command]` struct, including JSON and
+  WebSocket commands. Filters enter in declaration order and exit in reverse order. An existing
+  `filter = expr` runs as the outermost per-command filter.
+
 ### KCP (`supersocket-kcp`, feature `kcp`)
 
 - `KcpConnector::connect` now returns `TimedOut` when the handshake timeout budget is exhausted
