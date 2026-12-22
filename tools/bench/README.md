@@ -127,6 +127,44 @@ The runner preserves raw JSON samples, version information, source hashes and in
 logs alongside `report.md`. Keep results from different hosts separate from the README's earlier
 Linux/Ryzen echo benchmark.
 
+## Tuning for 10,000 active connections
+
+For the 32-byte closed-loop ECHO workload, try a poll interval of 66 tasks and a cap of
+192 I/O events per poll. On the [Linux test host](results/2026-12-21-linux-x64/report.md)
+the initial six rounds reduced median p99 by 1.31% with a 0.29% throughput gain and a 1.35% lower p50.
+Only three of six paired runs met all three targets. In a separate six-round repeat,
+p99 fell by 0.27% but p50 rose by 3.09%. Keep the defaults as a control and measure
+on your own workload before adopting this setting.
+
+To try it on the ordinary release server, set the variables on that command alone.
+The load generator also reads these variables, so exporting them changes both sides.
+
+```sh
+cargo build --release --locked -p supersocket --example bench_pipeline -p supersocket-bench --bin pipeline
+BENCH_THREADS=6 RT_EVENT_INTERVAL=66 RT_MAX_IO_EVENTS=192 target/release/examples/bench_pipeline
+```
+
+To repeat the comparison, stop the standalone server and build a second server for the
+local CPU. Run from the repository root on Linux with Bash 4.4+, GNU timeout, taskset,
+access to /proc and a file descriptor limit of at least 10,100.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  RUSTFLAGS="-C target-cpu=native" CARGO_TARGET_DIR=target/fast \
+  cargo build --release --locked -p supersocket --example bench_pipeline
+bash tools/bench/bench_latency.sh 66
+bash tools/bench/bench_latency.sh 68
+```
+
+Each invocation starts 18 fresh servers in six rounds, rotating the default server,
+the tuned release server and the tuned CPU-specific build through all six orders.
+The same ordinary release client runs every sample with 4 seconds of warmup and
+6 seconds of measurement. The script prints a new directory containing one JSON
+result and server log per run. Each filename starts with the round and configuration.
+Set `SERVER_CPUS` and `CLIENT_CPUS` to disjoint sets of six physical cores
+(defaults `2-7` and `10-15`). `PORT` selects the first of 18 consecutive loopback
+ports (default 8912). Choose a free range outside the host's ephemeral port range.
+
 ## Tail latency with thousands of connections
 
 With thousands of busy connections, Tokio's default multi-thread runtime lets some of the requests
