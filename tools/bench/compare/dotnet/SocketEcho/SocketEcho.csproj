@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/LineFraming.cs" Link="Shared/LineFraming.cs" />
+    <Compile Include="../Shared/PooledBufferWriter.cs" Link="Shared/PooledBufferWriter.cs" />
+    <Compile Include="../Shared/ShutdownSignal.cs" Link="Shared/ShutdownSignal.cs" />
+  </ItemGroup>
+</Project>

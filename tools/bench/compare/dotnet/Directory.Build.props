@@ -1,0 +1,17 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- DOTNET_gcServer overrides this for the runs that compare the two GC modes. -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <!-- Source every server compiles in, so that all of them run the same application code. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Shared/BenchServer.cs" Link="Shared/BenchServer.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Shared/EchoApplication.cs" Link="Shared/EchoApplication.cs" />
+  </ItemGroup>
+</Project>

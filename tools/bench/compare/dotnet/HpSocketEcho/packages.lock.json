@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "HPSocket.Net": {
+        "type": "Direct",
+        "requested": "[6.0.9.2, 6.0.9.2]",
+        "resolved": "6.0.9.2",
+        "contentHash": "SNfONkDh5RnafwqA1yifBtJRLWGg9UZBBQ3jKQher5Y06XcAOAheE0mK/GdBP6dbQDOxwRuO1YIivIJj92adew=="
+      }
+    }
+  }
+}
