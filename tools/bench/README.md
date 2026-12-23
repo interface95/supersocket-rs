@@ -23,6 +23,25 @@ For comparable numbers, pin the server and the tool to separate cores (`taskset`
 each scenario several times and raise the open file limit (`ulimit -n 100000`) before the idle
 measurement. The server's CPU time is read from `/proc` on Linux and from `ps` elsewhere.
 
+`BENCH_WARMUP_SECONDS` runs the same load before the measured window. `BENCH_CLIENT=percore` gives
+`pingpong` one runtime per thread and keeps the threads awake, so that a fast server is not limited
+by a client whose workers have to be woken; give each of its `BENCH_THREADS` a CPU of its own.
+
+`paced` measures latency at a fixed rate instead of at saturation. Requests are sent when they are
+due, whether or not earlier replies arrived, and latency counts from that time:
+
+```sh
+# 1,000 connections, 10 seconds, 32-byte lines, 100,000 requests per second in total.
+BENCH_THREADS=8 taskset -c 8-15 target/release/supersocket-bench \
+  paced 127.0.0.1:4040 1000 10 32 100000 <server pid> rust
+```
+
+The doc comment of `src/main.rs` describes its `PACED` line. `raw_echo` serves the same line protocol
+on plain `tokio::net` or, with `BENCH_RUNTIME=threads`, on `std::net` with a thread per connection.
+
+[`compare/`](compare/README.md) runs all of this against SuperSocket, HPSocket.Net, Kestrel and plain
+sockets of .NET and Rust.
+
 ## Session + command + middleware comparison
 
 `examples/bench_pipeline` and `dotnet/Program.cs` implement the same application using their

@@ -1,0 +1,88 @@
+{
+ "server": "BENCH_THREADS=12 BENCH_RUNTIME=<mode> taskset -c 2-7,18-23 target/release/examples/bench_pipeline",
+ "client": "BENCH_THREADS=16 BENCH_WARMUP_SECONDS=2 RT_MAX_IO_EVENTS=256 RT_MAX_IO_EVENTS_BUSY=61 taskset -c 8-15,24-31 target/release/pipeline run <address> 100 4 32 1 <pid> <mode>",
+ "started": "2026-12-23",
+ "git_head": "156c2e7",
+ "samples": [
+  {
+   "mode": "multithread",
+   "rps": 347196.71828998293,
+   "p50_us": 189.076,
+   "p99_us": 800.326,
+   "server_cores": 2.157436110765734,
+   "background_cores": 9.57
+  },
+  {
+   "mode": "dedicated",
+   "rps": 695360.7323568761,
+   "p50_us": 94.147,
+   "p99_us": 623.944,
+   "server_cores": 4.612426918401692,
+   "background_cores": 8.26
+  },
+  {
+   "mode": "dedicated",
+   "rps": 673861.281790354,
+   "p50_us": 97.574,
+   "p99_us": 610.699,
+   "server_cores": 4.452358154547732,
+   "background_cores": 8.77
+  },
+  {
+   "mode": "multithread",
+   "rps": 367271.9440562473,
+   "p50_us": 171.423,
+   "p99_us": 749.921,
+   "server_cores": 2.17924906618459,
+   "background_cores": 11.34
+  },
+  {
+   "mode": "multithread",
+   "rps": 412903.57900488336,
+   "p50_us": 137.979,
+   "p99_us": 681.562,
+   "server_cores": 2.4496311584240686,
+   "background_cores": 4.36
+  },
+  {
+   "mode": "dedicated",
+   "rps": 725861.5975345281,
+   "p50_us": 90.34,
+   "p99_us": 594.91,
+   "server_cores": 4.79987665756953,
+   "background_cores": 6.5
+  },
+  {
+   "mode": "dedicated",
+   "rps": 795400.1759551797,
+   "p50_us": 85.771,
+   "p99_us": 559.142,
+   "server_cores": 5.209952026761737,
+   "background_cores": 5.53
+  },
+  {
+   "mode": "multithread",
+   "rps": 393725.19630254945,
+   "p50_us": 148.9,
+   "p99_us": 680.691,
+   "server_cores": 2.324657235683406,
+   "background_cores": 4.95
+  },
+  {
+   "mode": "multithread",
+   "rps": 425243.47017389373,
+   "p50_us": 133.621,
+   "p99_us": 670.532,
+   "server_cores": 2.477461957332914,
+   "background_cores": 3.89
+  },
+  {
+   "mode": "dedicated",
+   "rps": 905033.9822404278,
+   "p50_us": 81.935,
+   "p99_us": 518.395,
+   "server_cores": 5.779896107812437,
+   "background_cores": 2.98
+  }
+ ]
+}
